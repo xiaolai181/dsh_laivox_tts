@@ -133,18 +133,95 @@ function stripTags(text) {
   return out.join('')
 }
 
+function stripHtmlComments(text) {
+  let out = ''
+  let i = 0
+  while (i < text.length) {
+    const at = text.indexOf('<!--', i)
+    if (at < 0) return out + text.slice(i)
+    out += text.slice(i, at)
+    const end = text.indexOf('-->', at + 4)
+    if (end < 0) return out + text.slice(at)
+    i = end + 3
+  }
+  return out
+}
+
+function stripSpokenLinks(text) {
+  const out = []
+  for (let i = 0; i < text.length; i++) {
+    const image = text[i] === '!' && text[i + 1] === '['
+    if (text[i] !== '[' && !image) { out.push(text[i]); continue }
+    const labelAt = image ? i + 2 : i + 1
+    const close = text.indexOf(']', labelAt)
+    if (close < 0) {
+      out.push(text.slice(i))
+      break
+    }
+    const label = text.slice(labelAt, close)
+    const next = text[close + 1]
+    if (next === '(') {
+      const end = text.indexOf(')', close + 2)
+      if (end < 0) { out.push(text[i]); continue }
+      out.push(label)
+      i = end
+      continue
+    }
+    if (next === '[') {
+      const end = text.indexOf(']', close + 2)
+      if (end < 0 || (!image && !label)) { out.push(text[i]); continue }
+      out.push(label)
+      i = end
+      continue
+    }
+    out.push(text[i])
+  }
+  return out.join('')
+}
+
+function stripWrappedMarks(text) {
+  const tokens = ['**', '__', '~~']
+  let out = ''
+  for (let i = 0; i < text.length; i++) {
+    const token = tokens.find(item => text.startsWith(item, i))
+    if (!token) { out += text[i]; continue }
+    const from = i + token.length
+    const lineEnd = text.indexOf('\n', from)
+    const window = text.slice(from, lineEnd < 0 ? text.length : lineEnd)
+    const rel = window.indexOf(token)
+    if (rel <= 0) { out += text[i]; continue }
+    out += window.slice(0, rel)
+    i = from + rel + token.length - 1
+  }
+  return out
+}
+
+function stripSingleMarks(text, mark) {
+  const blocked = mark === '*' ? /[\w*]/u : /[\w_]/u
+  let out = ''
+  for (let i = 0; i < text.length; i++) {
+    const prev = i === 0 ? '' : text[i - 1]
+    const next = text[i + 1]
+    if (text[i] !== mark || (i > 0 && blocked.test(prev)) || next == null || /\s/u.test(next)) { out += text[i]; continue }
+    const lineEnd = text.indexOf('\n', i + 1)
+    const window = text.slice(i + 1, lineEnd < 0 ? text.length : lineEnd)
+    const rel = window.indexOf(mark)
+    const afterIndex = i + 1 + rel + 1
+    const after = rel < 0 ? '' : text[afterIndex] ?? ''
+    if (rel <= 0 || /\w/u.test(after)) { out += text[i]; continue }
+    out += window.slice(0, rel)
+    i += rel + 1
+  }
+  return out
+}
+
 export function speakableText(markdown) {
   let text = stripFences(String(markdown ?? '').replace(/\r\n?/gu, '\n'))
   text = text.split('\n').flatMap(line => {
     const spoken = speakTableLine(line)
     return spoken == null ? [] : [spoken]
   }).join('\n')
-  text = text
-    .replace(/<!--[\s\S]*?-->/gu, '')
-    .replace(/!\[([^\]]*)\]\([^)]*\)/gu, '$1')
-    .replace(/!\[([^\]]*)\]\[[^\]]*\]/gu, '$1')
-    .replace(/\[([^\]]*)\]\([^)]*\)/gu, '$1')
-    .replace(/\[([^\]]+)\]\[[^\]]*\]/gu, '$1')
+  text = stripSpokenLinks(stripHtmlComments(text))
     .replace(/^\s*\[[^\]]+\]:\s*\S+.*$/gmu, '')
   text = stripTags(text)
   text = text
@@ -154,9 +231,7 @@ export function speakableText(markdown) {
     .replace(/^\s{0,3}>\s?/gmu, '')
     .replace(/^\s*(?:[-*+]|\d+[.)])\s+(?:\[[ xX]\]\s+)?/gmu, '')
     .replace(/^\s*(?:[-*_]\s*){3,}$/gmu, '')
-    .replace(/(\*\*|__|~~)(.+?)\1/gu, '$2')
-    .replace(/(^|[^\w*])\*(?!\s)([^*\n]+?)\*(?!\w)/gu, '$1$2')
-    .replace(/(^|[^\w_])_(?!\s)([^_\n]+?)_(?!\w)/gu, '$1$2')
+  text = stripSingleMarks(stripSingleMarks(stripWrappedMarks(text), '*'), '_')
     .replace(/[ \t]+\n/gu, '\n')
     .replace(/\n{3,}/gu, '\n\n')
     .trim()

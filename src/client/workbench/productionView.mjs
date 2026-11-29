@@ -18,7 +18,7 @@ function audioOf(chapter) {
     : ready < parts.length ? t('已生成 {v1} / {v2} 段', { v1: ready, v2: parts.length }) : ''
   const mode = playback.mode ? t(MODE_NAMES[playback.mode]) : ''
   return {
-    has: true, complete: ready === parts.length, stale, staleReason: stale ? reason : null,
+    has: true, complete: ready === parts.length && !playback.open, stale, staleReason: stale ? reason : null,
     engine: playback.engine ?? null, mode: playback.mode ?? null,
     label: [mode, engineName(playback.engine)].filter(Boolean).join(' · '), note,
   }

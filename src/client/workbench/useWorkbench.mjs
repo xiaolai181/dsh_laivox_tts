@@ -256,7 +256,7 @@ export function useWorkbench(player, navigation, memory) {
     let rejoined = false
     let committed = null
     try {
-      try { committed = await post('role/save', { chapter: current.id, role: roleId, engine, voice }) }
+      try { committed = await post('role/save', { chapter: current.id, role: roleId, engine, voice, base: before }) }
       catch (error) {
         // A voice change affects the whole book: unfinished tasks of the book must stop first.
         if (error?.message !== 'TASKS_BLOCK_SAVE') throw error
@@ -264,7 +264,7 @@ export function useWorkbench(player, navigation, memory) {
         const allow = confirmedCount != null && total <= confirmedCount
         const decision = await stopBlockingTasks(error.details, allow ? { preconfirmed: true, allowBook: true } : {})
         if (!decision) throw error
-        committed = await post('role/save', { chapter: current.id, role: roleId, engine, voice })
+        committed = await post('role/save', { chapter: current.id, role: roleId, engine, voice, base: before })
         if (decision.stopped?.length) { offerRejoin(decision.stopped); rejoined = true }
       }
       const next = dropRoleVoice(memory.roles.get(current.book), roleId, engine, voice)
@@ -273,7 +273,7 @@ export function useWorkbench(player, navigation, memory) {
       if (!rejoined) flashNotice(deferText(() => t('已保存，下次合成生效')))
     } finally {
       const fresh = await refresh().catch(() => null)
-      const target = committed ?? (fresh ? { rev: fresh.rev, rolesRev: fresh.rolesRev, editorialResultJob: fresh.editorialResultJob ?? null } : null)
+      const target = committed
       if (target && fresh && fresh.text === textSnapshot && (fresh.editorialResultJob ?? null) === editorialSnapshot) {
         if (liftDraftBases(current.id, before, target)) repaint()
       }
@@ -406,6 +406,8 @@ export function useWorkbench(player, navigation, memory) {
         target.pinOlder = null
         params.job = undefined
         value = await get('chapter', { id: target.view.id }, signal)
+        if (!life.current || active.current !== target || signal?.aborted || order < (target.applied ?? 0) ||
+          (target.adopting && order < target.adopting)) return
       }
       target.pin = params.job
       const signature = signatureOf(value)
@@ -427,11 +429,15 @@ export function useWorkbench(player, navigation, memory) {
   }
 
   useEffect(() => {
-    const open = () => {
+    const open = event => {
+      let stored = false
       try {
-        if (sessionStorage.getItem('laivox-open-production') !== '1') return
-        sessionStorage.removeItem('laivox-open-production')
-      } catch { return }
+        stored = sessionStorage.getItem('laivox-open-production') === '1'
+        if (stored) sessionStorage.removeItem('laivox-open-production')
+      } catch { /* private mode has no storage */ }
+      const pending = globalThis.__laivoxOpenProduction === true
+      if (pending) globalThis.__laivoxOpenProduction = false
+      if (!pending && event?.detail?.production !== true && !stored) return
       setPanel('production')
     }
     open()
@@ -1219,6 +1225,8 @@ export function useWorkbench(player, navigation, memory) {
   }
 
   function stopExportPoll() {
+    exportRef.current.abort?.abort()
+    exportRef.current.abort = null
     if (exportRef.current.timer) { clearTimeout(exportRef.current.timer); exportRef.current.timer = null }
   }
 
@@ -1230,6 +1238,9 @@ export function useWorkbench(player, navigation, memory) {
     const subtitles = ['lrc', 'srt', 'both'].includes(opts.subtitles) ? opts.subtitles : 'none'
     stopExportPoll()
     const id = crypto.randomUUID()
+    const abort = new AbortController()
+    exportRef.current.id = id
+    exportRef.current.abort = abort
     setExportFormat(chosen)
     setExportState({ book, id, format: chosen, mode, state: 'running', done: 0, total: 0, bytes: 0, error: '' })
     const base = String(title || 'novel').trim() || 'novel'
@@ -1253,11 +1264,11 @@ export function useWorkbench(player, navigation, memory) {
     anchor.remove()
     let attempts = 0
     const tick = async () => {
-      if (!life.current) return
+      if (!life.current || exportRef.current.id !== id || abort.signal.aborted) return
       let progress
-      try { progress = await get('media/book/progress', { id }) }
+      try { progress = await get('media/book/progress', { id }, abort.signal) }
       catch (error) {
-        if (!life.current) return
+        if (!life.current || exportRef.current.id !== id || abort.signal.aborted) return
         // The download request may reach the host slightly after the first poll.
         if (error?.message === 'EXPORT_NOT_FOUND' && attempts++ < 3) {
           exportRef.current.timer = setTimeout(tick, 1000)
@@ -1267,12 +1278,16 @@ export function useWorkbench(player, navigation, memory) {
         flashNotice(deferText(() => t("导出进度读取失败：{v1}", { v1: explain(error) })))
         return
       }
-      if (!life.current) return
+      if (!life.current || exportRef.current.id !== id || abort.signal.aborted) return
       const state = progress?.state === 'done' ? 'done' : progress?.state === 'running' ? 'running'
         : progress?.state === 'cancelled' ? 'cancelled' : 'error'
       const error = state === 'error' ? deferText(() => explain({ message: progress?.error ?? 'SERVICE_UNAVAILABLE' })) : ''
       setExportState(current => current?.id === id ? { ...current, ...progress, state, error } : current)
-      if (state === 'running') { exportRef.current.timer = setTimeout(tick, 1000); return }
+      if (state === 'running') {
+        if (exportRef.current.id !== id || abort.signal.aborted) return
+        exportRef.current.timer = setTimeout(tick, 1000)
+        return
+      }
       if (state === 'done') flashNotice(deferText(() => t("导出完成 · {v1}", { v1: formatBytes(progress?.bytes) })))
       else if (state === 'cancelled') flashNotice(deferText(() => t('导出已取消')))
       else flashNotice(deferText(() => t("导出失败：{v1}", { v1: displayText(error) })))

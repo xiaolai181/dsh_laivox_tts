@@ -1,5 +1,5 @@
 import { displayText, deferText, translate as t } from '../i18n/locale.mjs'
-import React, { useEffect, useState } from 'react'
+import React, { useEffect, useRef, useState } from 'react'
 import { explain, get, post, url } from '../api.mjs'
 
 export function NotesSheet({ book, bookTitle, draftNote, navigate, close, notify, onChanged }) {
@@ -14,6 +14,8 @@ export function NotesSheet({ book, bookTitle, draftNote, navigate, close, notify
   const [body, setBody] = useState('')
   const [editingId, setEditingId] = useState(null)
   const [editBody, setEditBody] = useState('')
+  const requestId = useRef(0)
+  const loadAbort = useRef(null)
 
   useEffect(() => {
     setQuote(draftNote?.quote ?? '')
@@ -21,18 +23,31 @@ export function NotesSheet({ book, bookTitle, draftNote, navigate, close, notify
     setBody('')
   }, [draftNote?.chapter, draftNote?.partIndex, draftNote?.quote])
 
-  async function load(qText = query) {
+  useEffect(() => {
+    setQuery('')
+    setEditingId(null)
+    setEditBody('')
+  }, [book])
+
+  async function load(qText = query, nextOffset = 0) {
     if (!book) return
+    const mine = ++requestId.current
+    loadAbort.current?.abort()
+    const controller = new AbortController()
+    loadAbort.current = controller
     setLoading(true)
     setError('')
     try {
-      const data = await get('notes/list', { book, q: qText, limit: 200 })
-      setNotes(data?.notes ?? [])
+      const data = await get('notes/list', { book, q: qText, limit: 200, offset: nextOffset }, controller.signal)
+      if (mine !== requestId.current) return
+      const page = data?.notes ?? []
+      setNotes(current => nextOffset > 0 ? [...current, ...page] : page)
       setTotal(Number(data?.total) || 0)
     } catch (err) {
+      if (mine !== requestId.current || controller.signal.aborted) return
       setError(deferText(() => explain(err)))
     } finally {
-      setLoading(false)
+      if (mine === requestId.current) setLoading(false)
     }
   }
 
@@ -161,5 +176,6 @@ export function NotesSheet({ book, bookTitle, draftNote, navigate, close, notify
           : item.body && <p>{item.body}</p>}
       </article>)}
     </div>
+    {notes.length < total && <button type="button" disabled={loading} onClick={() => void load(query, notes.length)}>{t('加载更多批注')}</button>}
   </section>
 }

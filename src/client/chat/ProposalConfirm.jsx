@@ -109,8 +109,9 @@ function MakeConfirm({ proposal, session, actions, onSettled }) {
         {summary.engine === 'LaiVox' && <span className="lv-hmeta">{t("LaiVox（推荐 · 增值付费）· 消耗当前 Key 朗读额度 · 约 {v1} 字", { v1: summary.characters })}</span>}
         {summary.usesAi && model && <span className="lv-hmeta">{model}{requests == null ? '' : ' · ' + t('预计 {requests} 次常规请求', { requests })}</span>}</span>
       <span className="lv-hactions">
-        <button className="lv-hbtn lv-hprimary" disabled={busy || (summary.usesAi && (!hosted.plan?.confirmation || hosted.pending))} onClick={() => { if (keyMissing) { requestSettings(); return } settle(async () => {
+        <button className="lv-hbtn lv-hprimary" disabled={busy || (!keyMissing && summary.usesAi && (!hosted.plan?.confirmation || hosted.pending))} onClick={() => { if (keyMissing) { requestSettings(); return } settle(async () => {
           if (!summary.usesAi) return actions.confirm(session, proposal.id)
+          if (!hosted.plan?.confirmation) return
           return actions.confirm(session, proposal.id, { confirmation: hosted.plan.confirmation })
         }) }}>{busy ? t('正在加入…') : keyMissing ? t('先连接 LaiVox') : t('确认制作')}</button>
         <button className="lv-hbtn" disabled={busy} onClick={() => settle(() => actions.dismiss(session, proposal.id))}>{t("忽略")}</button>

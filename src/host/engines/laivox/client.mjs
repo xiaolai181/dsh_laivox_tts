@@ -16,6 +16,8 @@ export const PACK_PAGE = 'https://www.xiao-lai.cn/xs/login/pack/'
 const MAX_AUDIO_BYTES = 24 * 1024 * 1024
 const MAX_PREVIEW_BYTES = 4 * 1024 * 1024
 
+const withTimeout = (signal, ms) => signal ? AbortSignal.any([signal, AbortSignal.timeout(ms)]) : AbortSignal.timeout(ms)
+
 // The host code is not bundled, so the version is read once from package.json
 // (always part of the published package). The gateway uses it only for an
 // operator-set minimum version; it is never a credential.
@@ -96,7 +98,7 @@ export function createGateway(key, { onAuthFailure, hints = {} } = {}) {
       method: body ? 'POST' : 'GET',
       redirect: 'error',
       headers: { Authorization: 'Bearer ' + key, 'Content-Type': 'application/json', 'X-LaiVox-Client': CLIENT_HEADER },
-      signal: AbortSignal.any([signal, AbortSignal.timeout(45_000)]),
+      signal: withTimeout(signal, 45_000),
       body: body ? JSON.stringify(body) : undefined,
     })
     const data = await response.json().catch(() => ({}))
@@ -252,7 +254,7 @@ export function createGateway(key, { onAuthFailure, hints = {} } = {}) {
     async preview(voiceId, signal) {
       const response = await fetch(base + '/voices/' + encodeURIComponent(voiceId) + '/preview', {
         redirect: 'error', headers: { Authorization: 'Bearer ' + key, 'X-LaiVox-Client': CLIENT_HEADER },
-        signal: AbortSignal.any([signal, AbortSignal.timeout(30_000)]),
+        signal: withTimeout(signal, 30_000),
       })
       if (!response.ok) {
         const data = await response.json().catch(() => ({}))
@@ -295,20 +297,28 @@ export function createGateway(key, { onAuthFailure, hints = {} } = {}) {
       const limit = known ? Math.min(MAX_WAIT_MS, Math.max(DEFAULT_WAIT_MS / 4, known + DEADLINE_SLACK_MS - Date.now())) : DEFAULT_WAIT_MS
       const first = pollAfter.get(taskId) ?? (hints.timeoutSec ? Math.min(FIRST_POLL_MAX_MS, hints.timeoutSec * 200) : FIRST_POLL_MAX_MS)
       pollAfter.delete(taskId)
+      const scoped = signal ?? new AbortController().signal
+      const aborted = () => scoped.reason ?? Object.assign(new Error('AbortError'), { name: 'AbortError' })
       let onAbort = () => {}
       const task = await new Promise((resolve, reject) => {
-        const waiter = { resolve, reject, signal, deadline: Date.now() + limit, nextAt: Date.now() + first, polls: 0 }
+        if (scoped.aborted) { reject(aborted()); return }
+        const waiter = { resolve, reject, signal: scoped, deadline: Date.now() + limit, nextAt: Date.now() + first, polls: 0 }
         onAbort = () => {
           if (waiters.get(taskId) !== waiter) return
           waiters.delete(taskId)
-          reject(signal.reason ?? Object.assign(new Error('AbortError'), { name: 'AbortError' }))
+          reject(aborted())
           armPoll()
         }
-        signal.addEventListener('abort', onAbort, { once: true })
+        scoped.addEventListener('abort', onAbort, { once: true })
+        if (scoped.aborted) {
+          scoped.removeEventListener('abort', onAbort)
+          reject(aborted())
+          return
+        }
         waiters.set(taskId, waiter)
         armPoll()
       })
-      signal.removeEventListener('abort', onAbort)
+      scoped.removeEventListener('abort', onAbort)
       if (task.status === 'completed') {
         deadlines.delete(taskId)
         return download(task.result?.audio_url, signal)
@@ -338,8 +348,8 @@ async function download(value, signal) {
       !['.xiao-lai.cn', '.alaitts.work', '.r2.cloudflarestorage.com'].some(suffix => url.hostname.endsWith(suffix) || url.hostname === suffix.slice(1))) {
     throw new Error('LAIVOX_AUDIO_URL_INVALID')
   }
-  const response = await fetch(url, { redirect: 'error', signal: AbortSignal.any([signal, AbortSignal.timeout(60_000)]) })
-  if (response.status === 403 || response.status === 404) throw new Error('LAIVOX_AUDIO_GONE')
+  const response = await fetch(url, { redirect: 'error', signal: withTimeout(signal, 60_000) })
+  if (response.status === 403 || response.status === 404) throw new Error('LAIVOX_AUDIO_UNAVAILABLE')
   if (!response.ok || !response.body) throw new Error('LAIVOX_AUDIO_UNAVAILABLE')
   return readLimited(response, MAX_AUDIO_BYTES, 'LAIVOX_AUDIO_TOO_LARGE')
 }

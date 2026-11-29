@@ -11,7 +11,7 @@ const MAX_ROLE_CHIPS = 6
 // is said. Picking an emotion applies its first preset; each preset carries
 // its own intensity (shown as dots), so there is no separate intensity field.
 export function ScriptRowEditor({ part, roles, others = [], disabled, label, change, newRole, engine = 'edge' }) {
-  const emotion = part.emotion ?? 'neutral'
+  const emotion = INSTRUCT_PRESETS[part.emotion] ? part.emotion : 'neutral'
   const [direction, setDirection] = useState(part.instruct ?? '')
   useEffect(() => setDirection(part.instruct ?? ''), [part.instruct])
   const custom = part.instruct && !INSTRUCT_PRESETS[emotion]?.includes(part.instruct)

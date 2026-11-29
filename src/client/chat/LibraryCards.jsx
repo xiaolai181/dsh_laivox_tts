@@ -2,7 +2,7 @@ import { displayText, deferText, translate as t } from '../i18n/locale.mjs'
 import React, { useCallback, useEffect, useRef, useState, useSyncExternalStore } from 'react'
 import { explain, get, post } from '../api.mjs'
 import { addChaptersView, exportCardView, gotoCardView, importFileView } from './libraryCards.mjs'
-import { downloadsSnapshot, startBookExportDownload, subscribeDownloads } from '../workbench/downloads.mjs'
+import { bookExportKey, downloadsSnapshot, startBookExportDownload, subscribeDownloads } from '../workbench/downloads.mjs'
 
 const line = body => <div className="lv-host lv-htool"><div className="lv-hline">{body}</div></div>
 
@@ -101,9 +101,7 @@ export function ExportCard({ phase, block, openBook }) {
   const [notice, setNotice] = useState('')
   if (view.kind === 'running') return line(<span className="lv-hmeta">{t("正在计算导出内容与时长…")}</span>)
   if (view.kind === 'failed') return line(<span className="lv-halert" role="alert">{t("无法生成导出单")}{view.detail ? '：' + view.detail : '。'}</span>)
-  const format = view.params.format === 'wav' ? 'wav' : 'mp3'
-  const mode = view.params.mode === 'single' ? 'single' : 'zip'
-  const entry = downloads.get('book:' + view.book + ':' + mode + ':' + format)
+  const entry = downloads.get(bookExportKey(view.book, view.params))
   const preparing = entry?.phase === 'preparing'
   return line(<>
     <span className="lv-hgrow">

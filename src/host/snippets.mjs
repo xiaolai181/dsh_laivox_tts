@@ -20,6 +20,7 @@ function cleanTitle(value) {
 
 export function createSnippetService({ library, imports, logger }) {
   let sweeping = null
+  let guardBook = async (_book, fn) => fn()
   async function retention() {
     return (await library.settings()).values.snippetRetention ?? '7d'
   }
@@ -40,9 +41,10 @@ export function createSnippetService({ library, imports, logger }) {
       await snippet(book)
       return library.adoptSnippet(book, cleanTitle(title))
     },
+    bindExportGuard(guard) { guardBook = guard },
     async remove(book) {
       if (typeof book !== 'string' || !book) throw new Error('SNIPPET_NOT_FOUND')
-      const result = await library.deleteSnippet(book)
+      const result = await guardBook(book, () => library.deleteSnippet(book))
       if (!result) throw new Error('SNIPPET_NOT_FOUND')
       return { ...result, cancelled: 0 }
     },
@@ -51,8 +53,10 @@ export function createSnippetService({ library, imports, logger }) {
       const books = []
       let skipped = 0
       for (const { book } of await library.allSnippets()) {
-        try { if (await library.deleteSnippet(book)) books.push(book) }
-        catch (error) { if (error?.message === 'JOBS_ACTIVE') skipped++; else throw error }
+        try {
+          await guardBook(book, async () => { if (await library.deleteSnippet(book)) books.push(book) })
+        }
+        catch (error) { if (error?.message === 'JOBS_ACTIVE' || error?.message === 'BOOK_EXPORTING') skipped++; else throw error }
       }
       return { deleted: books.length, skipped, books }
     },
@@ -70,8 +74,10 @@ export function createSnippetService({ library, imports, logger }) {
           const before = retentionCutoff(await retention(), now)
           if (before !== null) {
             for (const { book } of await library.expiredSnippets(before)) {
-              try { if (await library.deleteSnippet(book, now)) result.snippets++ }
-              catch (error) { if (error?.message !== 'JOBS_ACTIVE') throw error }
+              try {
+                await guardBook(book, async () => { if (await library.deleteSnippet(book, now)) result.snippets++ })
+              }
+              catch (error) { if (error?.message !== 'JOBS_ACTIVE' && error?.message !== 'BOOK_EXPORTING') throw error }
             }
           }
           // A book being parsed holds the import lock: try the drafts next hour.

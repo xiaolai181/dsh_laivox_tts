@@ -30,7 +30,7 @@ export function ImmersiveLines({ chapter, player, listenFrom, notify, askAi }) {
     const text = selected ? currentText : partText(chapter, line)
     const role = line.roleId === 'narrator' ? t('旁白') : chapter.roles.find(role => role.id === line.roleId)?.name ?? t('待改派')
     const [wordStart, wordEnd] = selected && position.word ? position.word : [position.read, position.read]
-    const excerptJob = chapter.playbackJob?.id ?? (here ? s.job : null)
+    const excerptJob = here ? s.job : chapter.playbackJob?.id
     const exportHighlight = () => {
       if (!excerptJob || !line.ready) return
       let to = n

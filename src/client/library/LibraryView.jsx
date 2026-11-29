@@ -71,8 +71,9 @@ export function ImportPreview({ entry, close, openBook, refresh, published, deci
   function update(next) {
     const previous = dataRef.current
     const prevExclude = excludeRef.current
-    dataRef.current = next
-    setData(next)
+    const merged = Object.hasOwn(next, 'matchedBook') ? next : { ...next, matchedBook: previous.matchedBook }
+    dataRef.current = merged
+    setData(merged)
     if (next.revision !== previous.revision) {
       setPage(0)
       if (next.encoding !== previous.encoding) {
@@ -219,13 +220,24 @@ export function LibraryView({ books, chapters, selectedBook, active, mode = 'boo
     return next
   })
   const [exportPlan, setExportPlan] = useState(null)
+  const [planError, setPlanError] = useState(false)
   const [planLoading, setPlanLoading] = useState(false)
   const book = selectedBook?.id
   const exportInfo = exportState && exportState.book === book ? exportState : null
+  const selectedIdsKey = [...selection.keys()].sort().join(',')
   useEffect(() => {
-    setRenaming(false); setName(''); setExportOpen(false); setExportPlan(null)
+    setRenaming(false); setName(''); setExportOpen(false); setExportPlan(null); setPlanError(false)
     if (selectedBook?.chapters) setExportCfg(c => ({ ...c, from: 1, to: selectedBook.chapters }))
   }, [book, selectedBook?.chapters])
+  useEffect(() => {
+    if (exportCfg.scope !== 'selected' || selectedIdsKey) return
+    setExportCfg(prev => {
+      if (prev.scope !== 'selected') return prev
+      const next = { ...prev, scope: 'all' }
+      saveExportPrefs(next)
+      return next
+    })
+  }, [exportCfg.scope, selectedIdsKey])
   useEffect(() => {
     if (!exportOpen || !book) return undefined
     const controller = new AbortController()
@@ -234,15 +246,17 @@ export function LibraryView({ books, chapters, selectedBook, active, mode = 'boo
       book,
       format: exportCfg.format,
       mode: exportCfg.mode,
+      subtitles: exportCfg.subtitles,
+      speakers: exportCfg.speakers ? '1' : '0',
       ...(exportCfg.scope === 'range' ? { from: exportCfg.from, to: exportCfg.to } : {}),
-      ...(exportCfg.scope === 'selected' && selection.size ? { chapters: [...selection.keys()].join(',') } : {}),
+      ...(exportCfg.scope === 'selected' && selectedIdsKey ? { chapters: selectedIdsKey } : {}),
     }
     get('media/export-plan', params, controller.signal)
-      .then(value => { if (!controller.signal.aborted) setExportPlan(value) })
-      .catch(() => { if (!controller.signal.aborted) setExportPlan(null) })
+      .then(value => { if (!controller.signal.aborted) { setExportPlan(value); setPlanError(false) } })
+      .catch(() => { if (!controller.signal.aborted) { setExportPlan(null); setPlanError(true) } })
       .finally(() => { if (!controller.signal.aborted) setPlanLoading(false) })
     return () => controller.abort()
-  }, [exportOpen, book, exportCfg.format, exportCfg.mode, exportCfg.scope, exportCfg.from, exportCfg.to, selection.size])
+  }, [exportOpen, book, exportCfg.format, exportCfg.mode, exportCfg.scope, exportCfg.from, exportCfg.to, exportCfg.subtitles, exportCfg.speakers, selectedIdsKey])
   async function saveName() {
     if (!name.trim()) return
     const saved = await renameBook(book, name)
@@ -368,7 +382,7 @@ export function LibraryView({ books, chapters, selectedBook, active, mode = 'boo
           subtitles: exportCfg.subtitles,
           speakers: exportCfg.speakers,
           ...(exportCfg.scope === 'range' ? { from: exportCfg.from, to: exportCfg.to } : {}),
-          ...(exportCfg.scope === 'selected' && selection.size ? { chapters: [...selection.keys()].join(',') } : {}),
+          ...(exportCfg.scope === 'selected' && selectedIdsKey ? { chapters: selectedIdsKey } : {}),
         }, selectedBook.title)
         setExportOpen(false)
       }}>
@@ -401,6 +415,8 @@ export function LibraryView({ books, chapters, selectedBook, active, mode = 'boo
         </div>
         {exportCfg.subtitles !== 'none' && <label className="lv-check"><input type="checkbox" checked={exportCfg.speakers} onChange={e => updateExportCfg({ speakers: e.target.checked })}/>{" " + t("字幕中标明说话人角色名")}</label>}
         <small role="status">{planLoading ? t("正在计算预计时长…")
+          : exportPlan?.exceedsLimit ? t("导出内容超过 4GB 上限，请缩小范围。")
+          : planError ? t("这个范围无法导出，请重新选择。")
           : exportPlan ? t("可导出 {ready}/{total} 章 · 音频约 {mins} 分钟 · 预计耗时 {eta} 秒", {
             ready: exportPlan.readyCount, total: exportPlan.totalChapters,
             mins: Math.max(1, Math.round((exportPlan.totalSeconds || 0) / 60)),
@@ -408,7 +424,7 @@ export function LibraryView({ books, chapters, selectedBook, active, mode = 'boo
           }) + (exportPlan.skippedCount ? t("（跳过 {count} 章）", { count: exportPlan.skippedCount }) : '')
           : t("选择导出范围与字幕格式。")}</small>
         <div className="lv-inline">
-          <button type="submit" className="lv-primary" disabled={disabled || exportInfo?.state === 'running' || exportPlan?.readyCount === 0}>{t("开始导出")}</button>
+          <button type="submit" className="lv-primary" disabled={disabled || exportInfo?.state === 'running' || !exportPlan || exportPlan.readyCount === 0 || exportPlan.exceedsLimit}>{t("开始导出")}</button>
           <button type="button" onClick={() => setExportOpen(false)}>{t("关闭")}</button>
         </div>
       </form>}

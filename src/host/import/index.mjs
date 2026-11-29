@@ -52,23 +52,28 @@ export async function collectBytes(body, limit, signal) {
   }
 }
 
-function parseInWorker(input, signal, workers) {
+function parseInWorker(input, signal, workers, timeoutMs, workerURL) {
   return new Promise((resolve, reject) => {
     signal?.throwIfAborted()
-    const worker = new Worker(new URL('./import-worker.mjs', import.meta.url), { env: {} })
+    const worker = new Worker(workerURL, { env: {} })
     workers?.add(worker)
-    const abort = () => { void worker.terminate(); reject(signal.reason) }
-    signal?.addEventListener('abort', abort, { once: true })
-    worker.once('error', () => reject(new Error('IMPORT_FAILED')))
-    worker.once('exit', code => {
-      workers?.delete(worker)
+    let settled = false
+    let timer = null
+    const finish = (fn) => {
+      if (settled) return
+      settled = true
+      if (timer) clearTimeout(timer)
       signal?.removeEventListener('abort', abort)
-      if (code) reject(new Error('IMPORT_FAILED'))
-    })
-    worker.once('message', ({ value, error }) => {
-      if (error) reject(new Error(error))
-      else resolve(value)
-    })
+      workers?.delete(worker)
+      fn()
+    }
+    const abort = () => { void worker.terminate(); finish(() => reject(signal.reason)) }
+    signal?.addEventListener('abort', abort, { once: true })
+    timer = setTimeout(() => { void worker.terminate(); finish(() => reject(new Error('IMPORT_FAILED'))) }, timeoutMs)
+    timer.unref?.()
+    worker.once('error', () => { void worker.terminate(); finish(() => reject(new Error('IMPORT_FAILED'))) })
+    worker.once('exit', () => { setImmediate(() => finish(() => reject(new Error('IMPORT_FAILED')))) })
+    worker.once('message', ({ value, error }) => { finish(() => error ? reject(new Error(error)) : resolve(value)) })
     worker.postMessage(input)
   })
 }
@@ -82,6 +87,8 @@ export function createImportService(library, root, llm, options = {}) {
   let finished = Promise.resolve()
   let activeReview = null
   const settleMs = options.settleMs ?? 5_000
+  const parseTimeoutMs = options.parseTimeoutMs ?? 600_000
+  const workerURL = options.workerURL ?? new URL('./import-worker.mjs', import.meta.url)
   const reviewFor = (id, session) => activeReview?.id === id && activeReview.session === session ? activeReview : null
   // Parser workers in flight, terminated when the plugin shuts down so none keeps
   // running against a closed library.
@@ -119,7 +126,7 @@ export function createImportService(library, root, llm, options = {}) {
     const current = await library.importReview(layout.source)
     let version = current?.rev ?? 0
     if (!layout.candidates) {
-      layout.candidates = await parseInWorker({ format: 'review', text: layout.text, cuts: layout.cuts, structure: layout.structure }, linked, workers)
+      layout.candidates = await parseInWorker({ format: 'review', text: layout.text, cuts: layout.cuts, structure: layout.structure }, linked, workers, parseTimeoutMs, workerURL)
       linked.throwIfAborted()
       await library.saveImport(id, session, data)
     }
@@ -134,8 +141,15 @@ export function createImportService(library, root, llm, options = {}) {
       },
     })
     const view = summary(id, data, { state: result.state })
-    if (result.partial) view.ai = { ...view.ai, partial: true }
-    return view
+    const resolved = resolveLayout(data, { state: result.state })
+    const matchedBook = await library.findRelatedBook({
+      fingerprint: data.fingerprint,
+      title: data.title,
+      chapters: resolved.chapters.map(({ title: chTitle, text: chText }) => ({ title: chTitle, text: chText })),
+    })
+    const withBook = { ...view, matchedBook }
+    if (result.partial) withBook.ai = { ...withBook.ai, partial: true }
+    return withBook
   }
   return {
     // Drafts left neither imported nor discarded for 30 days.
@@ -166,22 +180,24 @@ export function createImportService(library, root, llm, options = {}) {
       if (!bytes.length) throw new Error('CHAPTER_EMPTY')
       const id = randomUUID()
       const fingerprint = createHash('sha256').update(bytes).digest('hex')
-      const data = validate(await parseInWorker({ bytes, title, format }, linked, workers))
+      const data = validate(await parseInWorker({ bytes, title, format }, linked, workers, parseTimeoutMs, workerURL))
       linked.throwIfAborted()
       if (format === 'txt') {
         await mkdir(rawRoot, { recursive: true, mode: 0o700 })
         linked.throwIfAborted()
-        await writeFile(rawPath(id), bytes, { flag: 'wx', mode: 0o600 })
       }
-      const draft = createLayout(data, fingerprint, filename, session)
+      let saved = false
       try {
+        if (format === 'txt') await writeFile(rawPath(id), bytes, { flag: 'wx', mode: 0o600, signal: linked })
+        const draft = createLayout(data, fingerprint, filename, session)
         const review = await library.importReview(draft.layout.source)
         if (review?.state?.version === REVIEW_VERSION) {
           const { text, cuts, structure } = draft.layout
-          draft.layout.candidates = await parseInWorker({ format: 'review', text, cuts, structure }, linked, workers)
+          draft.layout.candidates = await parseInWorker({ format: 'review', text, cuts, structure }, linked, workers, parseTimeoutMs, workerURL)
         }
         linked.throwIfAborted()
         await library.saveImport(id, session, draft)
+        saved = true
         const view = summary(id, draft, review)
         const resolved = resolveLayout(draft, review)
         const matchedBook = await library.findRelatedBook({
@@ -191,7 +207,16 @@ export function createImportService(library, root, llm, options = {}) {
         })
         return { ...view, matchedBook }
       } catch (error) {
-        if (format === 'txt') await rm(rawPath(id), { force: true }).catch(() => {})
+        if (format === 'txt') {
+          if (saved) {
+            try { await library.discardImport(id) }
+            catch (cleanup) {
+              error.cleanup = cleanup.message ?? String(cleanup)
+              throw error
+            }
+          }
+          await rm(rawPath(id), { force: true }).catch(() => {})
+        }
         throw error
       }
     }),
@@ -271,14 +296,21 @@ export function createImportService(library, root, llm, options = {}) {
       }
       validate(resolveLayout(data, review))
       await library.saveImport(id, session, data)
-      return summary(id, data, review)
+      const saved = summary(id, data, review)
+      const resolved = resolveLayout(data, review)
+      const matchedBook = await library.findRelatedBook({
+        fingerprint: data.fingerprint,
+        title: data.title,
+        chapters: resolved.chapters.map(({ title: chTitle, text: chText }) => ({ title: chTitle, text: chText })),
+      })
+      return { ...saved, matchedBook }
     }),
     reparse: (id, session, { encoding, split }, signal) => exclusive(async () => {
       const linked = importSignal(signal)
       const old = await find(id, session)
       if (old.format !== 'txt') throw new Error('IMPORT_TYPE_INVALID')
       const bytes = await readFile(rawPath(id), { signal: linked })
-      const data = validate(await parseInWorker({ bytes, title: old.title, format: 'txt', encoding, split }, linked, workers))
+      const data = validate(await parseInWorker({ bytes, title: old.title, format: 'txt', encoding, split }, linked, workers, parseTimeoutMs, workerURL))
       linked.throwIfAborted()
       const draft = createLayout(data, old.fingerprint, old.filename, session)
       if (draft.layout.source === old.layout.source) {
@@ -286,7 +318,15 @@ export function createImportService(library, root, llm, options = {}) {
         if (draft.split === old.split) draft.layout.candidates = old.layout.candidates
       }
       await library.saveImport(id, session, draft)
-      return summary(id, draft, await library.importReview(draft.layout.source))
+      const review = await library.importReview(draft.layout.source)
+      const saved = summary(id, draft, review)
+      const resolved = resolveLayout(draft, review)
+      const matchedBook = await library.findRelatedBook({
+        fingerprint: draft.fingerprint,
+        title: draft.title,
+        chapters: resolved.chapters.map(({ title: chTitle, text: chText }) => ({ title: chTitle, text: chText })),
+      })
+      return { ...saved, matchedBook }
     }),
     publish: (id, session, selection, duplicate, revision, appendToBook) => exclusive(async () => {
       const published = await library.publishedImport(id, session)

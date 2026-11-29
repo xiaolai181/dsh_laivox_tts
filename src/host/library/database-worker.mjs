@@ -11,14 +11,17 @@ import { retentionCutoff } from '../snippets.mjs'
 import { ROLE_AGES, VOICE_RULE_LATEST } from '../../domain/voice-assignment.mjs'
 import { SAMPLE_MIGRATION_PREFIX } from '../../domain/samples.mjs'
 import { completeAudioJobWhere } from './complete-job-sql.mjs'
-import { buildPreviewExcerpt, computeProgressPercent, extractSpeakerLines, matchChapterByQuery, matchRoleIds, resolvePlaybackCutoff } from '../../domain/companion.mjs'
+import { buildPreviewExcerpt, computeProgressPercent, extractSpeakerLines, matchChapterByQuery, matchRoleIds, resolvePlaybackCutoff, UNHEARD_OPENING } from '../../domain/companion.mjs'
 import { BOOK_NOTES_LIMIT, NOTE_BODY_LIMIT, NOTE_QUOTE_LIMIT, NOTE_SPEAKER_LIMIT } from '../../domain/notes.mjs'
 
 const db = new DatabaseSync(workerData)
 db.exec('PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON; PRAGMA busy_timeout=4000')
 db.exec('BEGIN IMMEDIATE')
 const version = db.prepare('PRAGMA user_version').get().user_version
-if (version > 13) throw new Error('LIBRARY_VERSION_UNSUPPORTED')
+if (version > 13) {
+  parentPort.postMessage({ error: 'LIBRARY_VERSION_UNSUPPORTED' })
+  process.exit(0)
+}
 if (!version) db.exec([
   'CREATE TABLE IF NOT EXISTS books(id TEXT PRIMARY KEY,title TEXT NOT NULL,fingerprint TEXT,created INTEGER NOT NULL)',
   'CREATE INDEX IF NOT EXISTS books_fingerprint ON books(fingerprint)',
@@ -218,12 +221,14 @@ function partKeys(progress) {
   return keys
 }
 
-function staleAudio({ apply = false, skipBooks = [] } = {}) {
+function staleAudio({ apply = false, skipBooks = [], onlyBook = null, listBooks = false } = {}) {
   const skip = new Set(Array.isArray(skipBooks) ? skipBooks : [])
+  const books = []
   let bytes = 0
   let chapters = 0
   let skipped = 0
   for (const chapter of all('SELECT DISTINCT c.id,c.book,c.rev,c.playback FROM chapters c JOIN audio a ON a.chapter=c.id')) {
+    if (onlyBook && chapter.book !== onlyBook) continue
     const current = new Set()
     // The revision being produced, the newest finished version at any revision,
     // and the version the listener pinned or bookmarked.
@@ -241,13 +246,16 @@ function staleAudio({ apply = false, skipBooks = [] } = {}) {
     const stale = all('SELECT key,bytes FROM audio WHERE chapter=?', chapter.id).filter(row => !current.has(row.key))
     if (!stale.length) continue
     if (skip.has(chapter.book) || get("SELECT 1 one FROM jobs WHERE chapter=? AND state IN ('queued','running','paused')", chapter.id)) { skipped++; continue }
+    if (listBooks) books.push(chapter.book)
     chapters++
     for (const row of stale) {
       bytes += row.bytes
       if (apply) run('DELETE FROM audio WHERE chapter=? AND key=?', chapter.id, row.key)
     }
   }
-  return { bytes, chapters, skipped }
+  const result = { bytes, chapters, skipped }
+  if (listBooks) result.books = [...new Set(books)]
+  return result
 }
 
 // Add chapters to a book (or a new one) in one transaction. A chapter
@@ -275,6 +283,8 @@ function appendChapters({ book, bookTitle, chapters } = {}) {
   for (const chapter of chapters) {
     const key = chapter.title + '|' + digest(chapter.text)
     if (seen.has(key) || same.all(id, chapter.title, chapter.text).some(row => row.text === chapter.text)) { skipped++; continue }
+    const total = get('SELECT count(*) total FROM chapters WHERE book=?', id)?.total ?? 0
+    if (total >= 5000) throw fault('IMPORT_TOO_MANY_CHAPTERS')
     seen.add(key)
     const chapterId = randomUUID()
     insert.run(chapterId, id, id, chapter.title, chapter.text, chapter.text)
@@ -301,6 +311,12 @@ function deleteBook({ book } = {}) {
   if (active) throw fault('JOBS_ACTIVE', { book, total: active })
   const stats = bookStats(book)
   run('DELETE FROM published_imports WHERE id=?', book)
+  const appended = all("SELECT id FROM operations WHERE kind='import-append' AND json_extract(result,'$.book')=?", book)
+  for (const row of appended) {
+    if (typeof row.id === 'string' && row.id.startsWith('import-target:')) {
+      run('DELETE FROM published_imports WHERE id=?', row.id.slice('import-target:'.length))
+    }
+  }
   run("DELETE FROM operations WHERE kind='import-append' AND json_extract(result,'$.book')=?", book)
   run('DELETE FROM books WHERE id=?', book)
   return stats
@@ -477,6 +493,8 @@ function saveProduction({ id, book, base, patch, newId, newBookId, legacy }) {
     const bookId = book ?? newBookId
     if (!book) run('INSERT INTO books(id,title,fingerprint,created,voice_rule) VALUES(?,?,NULL,?,?)', bookId, titleOf(patch.bookTitle, title), Date.now(), VOICE_RULE_LATEST)
     else if (!get('SELECT id FROM books WHERE id=?', bookId)) throw fault('BOOK_NOT_FOUND')
+    else if (get('SELECT 1 FROM chat_readings WHERE book=?', bookId)) throw fault('INVALID_INPUT')
+    else if ((get('SELECT count(*) total FROM chapters WHERE book=?', bookId)?.total ?? 0) >= 5000) throw fault('IMPORT_TOO_MANY_CHAPTERS')
     run(`INSERT INTO chapters(id,book,ordinal,title,text,characters)
       VALUES(?,?,(SELECT coalesce(max(ordinal),0)+1 FROM chapters WHERE book=?),?,?,length(?))`,
     newId, bookId, bookId, title, patch.text, patch.text)
@@ -540,6 +558,7 @@ function saveSettings({ expected, changes }) {
   result.values.laivoxNarratorDefault ??= defaultSettings.laivoxNarratorDefault
   run('INSERT INTO settings VALUES(1,?,?) ON CONFLICT(id) DO UPDATE SET revision=excluded.revision,value=excluded.value',
     result.revision, json(result.values))
+  if (Object.hasOwn(changes, 'audioLimit') && Number.isSafeInteger(changes.audioLimit)) audioLimit = changes.audioLimit
   return result
 }
 
@@ -676,7 +695,7 @@ function chapterReadingContext({ book, chapter, mode = 'recent', limit = 3000, a
   let maxEnd = target.text.length
   if (!allowSpoilers) {
     if (state.progressOrdinal > 0 && target.ordinal === state.progressOrdinal) maxEnd = state.cutoff
-    else if (state.progressOrdinal === 0 && target.ordinal === 1) maxEnd = Math.min(target.text.length, Math.min(cap, 400))
+    else if (state.progressOrdinal === 0 && target.ordinal === 1) maxEnd = Math.min(target.text.length, Math.min(cap, UNHEARD_OPENING))
   }
   const within = target.text.slice(0, maxEnd)
   const excerpt = within.length > cap ? within.slice(within.length - cap) : within
@@ -748,8 +767,14 @@ function searchBookContent({ book, query = '', roleName = '', limit = 40, allowS
   const stmt = db.prepare('SELECT id,ordinal,title,text,editorial FROM chapters WHERE book=? ORDER BY ordinal')
   for (const row of stmt.iterate(targetBook.id)) {
     if (hits.length >= capLimit || totalChars >= 12000) break
-    const isAhead = offset => state.progressOrdinal === 0 ? row.ordinal > 1
-      : (row.ordinal > state.progressOrdinal || (row.ordinal === state.progressOrdinal && offset >= state.cutoff))
+    const opening = Math.min(row.text.length, UNHEARD_OPENING)
+    const heardEnd = !allowSpoilers
+      ? (state.progressOrdinal === 0 ? (row.ordinal === 1 ? opening : 0)
+        : row.ordinal < state.progressOrdinal ? row.text.length
+        : row.ordinal === state.progressOrdinal ? state.cutoff : 0)
+      : row.text.length
+    const isAhead = offset => offset >= heardEnd
+    const visible = row.text.slice(0, heardEnd)
     if (cleanRole) {
       let matchedAnySpeaker = false
       if (row.editorial && roleNeedles.some(needle => row.editorial.includes(needle))) {
@@ -759,8 +784,10 @@ function searchBookContent({ book, query = '', roleName = '', limit = 40, allowS
         for (const line of lines) {
           if (!matchedRoles.has(line.roleId)) continue
           if (cleanQuery && !line.text.toLowerCase().includes(needleLower)) continue
-          const ahead = isAhead(line.start)
-          const excerpt = !allowSpoilers && ahead ? '' : line.text.slice(0, 200)
+          const safeText = line.text.slice(0, Math.max(0, heardEnd - line.start))
+          const queryInSafe = !cleanQuery || safeText.toLowerCase().includes(needleLower)
+          const ahead = isAhead(line.start) || !queryInSafe
+          const excerpt = !allowSpoilers && ahead ? '' : (allowSpoilers ? line.text : safeText).slice(0, 200)
           hits.push({ chapterId: row.id, ordinal: row.ordinal, chapterTitle: row.title, start: line.start, speaker: line.speaker, excerpt, aheadOfProgress: ahead })
           totalChars += excerpt.length
           if (hits.length >= capLimit || totalChars >= 12000) break
@@ -769,7 +796,7 @@ function searchBookContent({ book, query = '', roleName = '', limit = 40, allowS
       if (!matchedAnySpeaker && !cleanQuery && row.text.includes(cleanRole)) {
         const idx = row.text.indexOf(cleanRole)
         const ahead = isAhead(idx)
-        const excerpt = !allowSpoilers && ahead ? '' : buildPreviewExcerpt(row.text, idx, 60)
+        const excerpt = !allowSpoilers && ahead ? '' : buildPreviewExcerpt(visible, idx, 60)
         hits.push({ chapterId: row.id, ordinal: row.ordinal, chapterTitle: row.title, start: idx, speaker: cleanRole, excerpt, aheadOfProgress: ahead })
         totalChars += excerpt.length
       }
@@ -781,16 +808,29 @@ function searchBookContent({ book, query = '', roleName = '', limit = 40, allowS
     let speaker = null
     if (row.editorial) {
       const editorial = parse(row.editorial)
-      const lines = extractSpeakerLines(row.text, editorial, roleMap, row.text.length, 500)
+      const lines = extractSpeakerLines(visible, editorial, roleMap, visible.length, 500)
       const hitLine = lines.find(line => idx >= line.start && idx < line.end)
       if (hitLine) speaker = hitLine.speaker
     }
     const ahead = isAhead(idx)
-    const excerpt = !allowSpoilers && ahead ? '' : buildPreviewExcerpt(row.text, idx, 60)
+    const excerpt = !allowSpoilers && ahead ? '' : buildPreviewExcerpt(visible, idx, 60)
     hits.push({ chapterId: row.id, ordinal: row.ordinal, chapterTitle: row.title, start: idx, speaker, excerpt, aheadOfProgress: ahead })
     totalChars += excerpt.length
   }
   return { book: targetBook.id, bookTitle: targetBook.title, progressOrdinal: state.progressOrdinal, percent: state.percent, hits, totalHits: hits.length }
+}
+
+function heardCap(row, state) {
+  if (state.progressOrdinal === 0) return row.ordinal === 1 ? Math.min(row.text.length, UNHEARD_OPENING) : 0
+  if (row.ordinal < state.progressOrdinal) return row.text.length
+  if (row.ordinal === state.progressOrdinal) return state.cutoff
+  return 0
+}
+
+function safePreview(row, start, state) {
+  const cap = heardCap(row, state)
+  if (start >= cap) return ''
+  return buildPreviewExcerpt(row.text.slice(0, cap), start, 60)
 }
 
 function locateChapterPosition({ book, chapter, query } = {}) {
@@ -809,7 +849,7 @@ function locateChapterPosition({ book, chapter, query } = {}) {
       const idx = row.text.toLowerCase().indexOf(cleanQuery.toLowerCase())
       if (idx >= 0) start = idx
     }
-    preview = buildPreviewExcerpt(row.text, start, 60)
+    preview = safePreview(row, start, progressStateForBook(targetBook.id))
     return { book: targetBook.id, bookTitle: targetBook.title, chapter: row.id, chapterTitle: row.title, ordinal: row.ordinal, start, preview }
   }
   if (cleanQuery) {
@@ -818,7 +858,7 @@ function locateChapterPosition({ book, chapter, query } = {}) {
     for (const row of stmt.iterate(targetBook.id)) {
       const idx = row.text.toLowerCase().indexOf(needle)
       if (idx >= 0) {
-        return { book: targetBook.id, bookTitle: targetBook.title, chapter: row.id, chapterTitle: row.title, ordinal: row.ordinal, start: idx, preview: buildPreviewExcerpt(row.text, idx, 60) }
+        return { book: targetBook.id, bookTitle: targetBook.title, chapter: row.id, chapterTitle: row.title, ordinal: row.ordinal, start: idx, preview: safePreview(row, idx, progressStateForBook(targetBook.id)) }
       }
     }
     throw fault('CHAPTER_NOT_FOUND')
@@ -826,7 +866,7 @@ function locateChapterPosition({ book, chapter, query } = {}) {
   const state = progressStateForBook(targetBook.id)
   const currentMeta = state.chapters.find(row => row.ordinal === state.progressOrdinal) ?? chapters[0]
   const row = get('SELECT id,ordinal,title,text FROM chapters WHERE id=?', currentMeta.id)
-  return { book: targetBook.id, bookTitle: targetBook.title, chapter: row.id, chapterTitle: row.title, ordinal: row.ordinal, start: 0, preview: buildPreviewExcerpt(row.text, 0, 60) }
+  return { book: targetBook.id, bookTitle: targetBook.title, chapter: row.id, chapterTitle: row.title, ordinal: row.ordinal, start: 0, preview: safePreview(row, 0, state) }
 }
 
 const normImportKey = value => String(value ?? '').normalize('NFKC').replace(/\s+/gu, '').toLowerCase()
@@ -925,15 +965,18 @@ function listNotes({ book, chapter, q = '', limit = 100, offset = 0 } = {}) {
   return { notes, total }
 }
 
-function saveNote({ id, book, chapter, partIndex = 0, charOffset = 0, quote, speaker = '', body = '' } = {}) {
+function saveNote({ id, book, chapter, partIndex = 0, charOffset = 0, quote, speaker, body } = {}) {
   const now = Date.now()
   if (typeof id === 'string' && id.trim()) {
     const noteId = id.trim()
     const existing = get('SELECT * FROM notes WHERE id=?', noteId)
     if (!existing) throw fault('NOTE_NOT_FOUND')
-    const nextQuote = quote !== undefined ? String(quote ?? '').trim() : existing.quote
-    const nextBody = body !== undefined ? String(body ?? '').trim() : existing.body
-    const nextSpeaker = speaker !== undefined ? String(speaker ?? '').trim() : existing.speaker
+    if (quote !== undefined && typeof quote !== 'string') throw fault('INVALID_INPUT')
+    if (body !== undefined && typeof body !== 'string') throw fault('INVALID_INPUT')
+    if (speaker !== undefined && typeof speaker !== 'string') throw fault('INVALID_INPUT')
+    const nextQuote = quote === undefined ? existing.quote : quote.trim()
+    const nextBody = body === undefined ? existing.body : body.trim()
+    const nextSpeaker = speaker === undefined ? existing.speaker : speaker.trim()
     if (!nextQuote || [...nextQuote].length > NOTE_QUOTE_LIMIT || [...nextBody].length > NOTE_BODY_LIMIT || [...nextSpeaker].length > NOTE_SPEAKER_LIMIT) {
       throw fault('INVALID_INPUT')
     }

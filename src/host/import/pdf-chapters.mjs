@@ -43,14 +43,16 @@ function hasLargeOutlineGap(text, outlineCuts, localCuts) {
   return false
 }
 
-function pdfContentsRanges(text, lines, pageSlices) {
+export function pdfContentsRanges(text, lines, pageSlices) {
   if (!pageSlices.length) return mergeRanges(contentsRanges(lines, text.length))
   const ranges = []
+  let cursor = 0
   for (const slice of pageSlices) {
     if (slice.end <= slice.start) continue
-    const pageLines = lines.filter(line => line.offset >= slice.start && line.offset < slice.end)
-    if (!pageLines.length) continue
-    ranges.push(...contentsRanges(pageLines, slice.end))
+    while (cursor < lines.length && lines[cursor].offset < slice.start) cursor++
+    const start = cursor
+    while (cursor < lines.length && lines[cursor].offset < slice.end) cursor++
+    if (cursor > start) ranges.push(...contentsRanges(lines.slice(start, cursor), slice.end))
   }
   return mergeRanges(ranges)
 }

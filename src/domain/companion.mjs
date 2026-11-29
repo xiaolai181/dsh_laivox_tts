@@ -93,12 +93,11 @@ export function computeProgressPercent(chapters, progressOrdinal, currentCutoff,
   return Math.max(0, Math.min(100, Math.round((heardChars / totalChars) * 100)))
 }
 
+export const UNHEARD_OPENING = 400
+
 export function resolvePlaybackCutoff(text, playback, editorial, jobParts) {
   const length = typeof text === 'string' ? text.length : 0
   if (!playback || typeof playback !== 'object') return 0
-  if (Number.isSafeInteger(playback.start) && playback.start >= 0) {
-    return Math.min(length, playback.start)
-  }
   const n = Number.isInteger(playback.n) && playback.n >= 0 ? playback.n : null
   if (n !== null && Array.isArray(jobParts) && jobParts[n]) {
     const end = Number(jobParts[n].end)
@@ -108,6 +107,7 @@ export function resolvePlaybackCutoff(text, playback, editorial, jobParts) {
     const segments = segmentChapter(text, editorial?.removed ?? [], segmentVersion(editorial))
     if (segments[n]) return Math.min(length, segments[n].end)
   }
+  if (Number.isSafeInteger(playback.start) && playback.start >= 0) return Math.min(length, playback.start)
   return 0
 }
 

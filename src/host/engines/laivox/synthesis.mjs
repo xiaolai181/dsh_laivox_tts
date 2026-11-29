@@ -88,6 +88,7 @@ export async function synthesizeLaivoxPart(part, instruct, gateway, save, signal
       // 'task': the queue may merge this write with others. Losing it is safe: the
       // same request id gets the same task id back from the gateway.
       await save('task')
+      signal?.throwIfAborted()
     }
     try {
       const bytes = await gateway.audio(part.taskId, signal)

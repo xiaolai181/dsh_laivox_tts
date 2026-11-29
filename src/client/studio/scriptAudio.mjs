@@ -26,6 +26,27 @@ export function rowAudio(part, plan) {
   return { hits, audio }
 }
 
+// The audio range for a highlight. A script row can cover several synthesized
+// parts; every one of them has to be present, ready and adjacent.
+export function excerptSelection(groups, media, selectedIds) {
+  const selected = (groups ?? []).filter(part => selectedIds?.has(part.id))
+  if (!selected.length || !media?.length) return null
+  const wanted = new Set()
+  for (const part of selected) {
+    for (const id of part.sourceIds ?? [part.id]) {
+      const index = media.findIndex(item => item.id === id)
+      if (index < 0) return { error: 'gap' }
+      wanted.add(index)
+    }
+  }
+  const indices = [...wanted].sort((a, b) => a - b)
+  const contiguous = indices.every((index, position) => position === 0 || index === indices[position - 1] + 1)
+  if (!contiguous || indices.some(index => !media[index].ready)) return { error: 'gap' }
+  const seconds = indices.reduce((sum, index) => sum + (media[index].seconds || 0), 0)
+  if (indices.length > 60 || seconds > 90) return { error: 'limit' }
+  return { from: indices[0], to: indices.at(-1) }
+}
+
 export function rowQueued(part, operation, mode, engine) {
   if (!operation || operation.state !== 'running' || (operation.mode && mode && operation.mode !== mode)) return false
   if (operation.engine && engine && operation.engine !== engine) return false

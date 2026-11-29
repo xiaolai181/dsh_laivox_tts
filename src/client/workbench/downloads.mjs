@@ -1,5 +1,5 @@
 import { deferText, translate as t } from '../i18n/locale.mjs'
-import { explain, formatBytes, get, url } from '../api.mjs'
+import { explain, formatBytes, get, post, url } from '../api.mjs'
 
 // Chapter downloads (WAV/MP3). The host prepares the whole file before the
 // browser can save it, which takes a while for a long chapter, so every
@@ -23,13 +23,29 @@ export const subscribeDownloads = listener => { listeners.add(listener); return 
 export const downloadsSnapshot = () => snapshot
 export const downloadKey = (job, format) => job + ':' + format
 
-function save(blob, disposition, fallback) {
+export function bookExportKey(book, params = {}) {
+  const format = params.format === 'wav' ? 'wav' : 'mp3'
+  const mode = params.mode === 'single' ? 'single' : 'zip'
+  const subtitles = ['lrc', 'srt', 'both'].includes(params.subtitles) ? params.subtitles : 'none'
+  const speakers = params.speakers === '0' || params.speakers === false ? '0' : '1'
+  const chapters = (Array.isArray(params.chapters) ? params.chapters.join(',') : String(params.chapters ?? ''))
+    .split(',').map(item => item.trim()).filter(Boolean).sort().join(',')
+  return ['book', book, mode, format, subtitles, speakers, params.from ?? '', params.to ?? '', chapters].join(':')
+}
+
+export function downloadFilename(disposition, fallback) {
   const encoded = /filename\*=UTF-8''([^;]+)/u.exec(disposition ?? '')?.[1]
+  if (!encoded) return fallback
+  try { return decodeURIComponent(encoded) } catch { return fallback }
+}
+
+function save(blob, disposition, fallback) {
+  const name = downloadFilename(disposition, fallback)
   const link = document.createElement('a')
-  link.href = URL.createObjectURL(blob)
-  link.download = encoded ? decodeURIComponent(encoded) : fallback
-  link.click()
-  setTimeout(() => URL.revokeObjectURL(link.href), 60_000)
+  const href = URL.createObjectURL(blob)
+  link.href = href
+  link.download = name
+  try { link.click() } finally { setTimeout(() => URL.revokeObjectURL(href), 60_000) }
 }
 
 // Starts (or joins) the download of one chapter's audio. Resolves with '' or
@@ -54,7 +70,9 @@ export function startChapterDownload({ job, format, title, speakers = true, noti
   let timer
   const update = changes => {
     if (downloads.get(key) !== entry) return
-    Object.assign(entry, changes)
+    const total = Number.isFinite(changes.total) ? changes.total : entry.total
+    const done = Number.isFinite(changes.done) ? changes.done : entry.done
+    Object.assign(entry, changes, total > 0 ? { done: Math.min(done, total) } : {})
     publish()
   }
   async function follow() {
@@ -110,7 +128,7 @@ export function startChapterDownload({ job, format, title, speakers = true, noti
 export function startBookExportDownload({ book, title = '', params = {}, notify = () => {}, fetchImpl = fetch, getImpl = get, saveImpl = save, poll = POLL_MS }) {
   const format = params.format === 'wav' ? 'wav' : 'mp3'
   const mode = params.mode === 'single' ? 'single' : 'zip'
-  const key = 'book:' + book + ':' + mode + ':' + format
+  const key = bookExportKey(book, params)
   const current = downloads.get(key)
   if (current?.phase === 'preparing') {
     notify(deferText(() => t('正在准备中')))
@@ -119,14 +137,22 @@ export function startBookExportDownload({ book, title = '', params = {}, notify 
   const id = crypto.randomUUID()
   const abort = new AbortController()
   const label = mode === 'single' && (!params.subtitles || params.subtitles === 'none') ? format.toUpperCase() : 'ZIP'
-  const entry = { key, book, format, title, phase: 'preparing', done: 0, total: 0, cancel: () => abort.abort() }
+  const entry = {
+    key, book, format, title, phase: 'preparing', done: 0, total: 0, unit: 'chapters',
+    cancel: () => {
+      abort.abort()
+      void post('media/book/cancel', { export: id }).catch(() => {})
+    },
+  }
   downloads.set(key, entry)
   publish()
   notify(deferText(() => t('正在准备 {format}，完成后会自动下载', { format: label })))
   let timer
   const update = changes => {
     if (downloads.get(key) !== entry) return
-    Object.assign(entry, changes)
+    const total = Number.isFinite(changes.total) ? changes.total : entry.total
+    const done = Number.isFinite(changes.done) ? changes.done : entry.done
+    Object.assign(entry, changes, total > 0 ? { done: Math.min(done, total) } : {})
     publish()
   }
   async function follow() {
@@ -147,7 +173,7 @@ export function startBookExportDownload({ book, title = '', params = {}, notify 
   }
   entry.promise = (async () => {
     try {
-      const response = await fetchImpl(url('media/book', { book, ...params, export: id }), { cache: 'no-store', signal: abort.signal })
+      const response = await fetchImpl(url('media/book', { ...params, book, export: id }), { cache: 'no-store', signal: abort.signal })
       if (!response.ok) {
         let code = 'SERVICE_UNAVAILABLE'
         try { code = (await response.json()).error ?? code } catch {}
@@ -204,6 +230,7 @@ export async function startExcerptDownload({ job, from, to, format = 'mp3', subt
 export function downloadLabel(entry) {
   if (entry?.phase !== 'preparing') return ''
   const label = entry.format.toUpperCase()
-  return entry.total ? t('正在准备 {format} · {done}/{total} 段', { format: label, done: entry.done, total: entry.total })
-    : t('正在准备 {format}…', { format: label })
+  if (!entry.total) return t('正在准备 {format}…', { format: label })
+  if (entry.unit === 'chapters') return t('正在准备 {format} · {done}/{total} 章', { format: label, done: entry.done, total: entry.total })
+  return t('正在准备 {format} · {done}/{total} 段', { format: label, done: entry.done, total: entry.total })
 }

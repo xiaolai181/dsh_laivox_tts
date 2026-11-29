@@ -144,17 +144,25 @@ export function createPlayerController({
     const job = chapter?.playbackJob
     return media.length > 0 && media.every(part => part.ready) && job?.state !== 'running' && job?.state !== 'queued' && !job?.open
   }
+  function keptSegments(media, chapterId) {
+    if (state.chapter !== chapterId || !Array.isArray(media)) return media
+    const previous = new Map()
+    for (const part of state.segments ?? []) if (part?.id != null && part.text !== undefined) previous.set(part.id, part.text)
+    return media.map(part => part?.text === undefined && part?.id != null && previous.has(part.id) ? { ...part, text: previous.get(part.id) } : part)
+  }
   function swapTo(chapter, at, wasPlaying) {
     pendingSwap = null
     const job = chapter.playbackJob?.id ?? null
     const jobState = chapter.playbackJob?.state
+    const finished = Number.isSafeInteger(at) && !(chapter.media ?? []).some(part => Number.isSafeInteger(part.end) && part.end > at)
     suspend()
     source = ''
     clearStandby()
     revokeActiveBlob()
     publish({
       chapter: chapter.id, title: chapter.title ?? '', bookTitle: chapter.bookTitle ?? '', job, nextId: chapter.nextId ?? null,
-      segments: chapter.media, roleNames: rolesRecord(chapter.roles, state.roleNames), n: partIndex(chapter.media, at), offset: 0, phase: 'idle',
+      segments: keptSegments(chapter.media, chapter.id), roleNames: rolesRecord(chapter.roles, state.roleNames),
+      n: finished ? Math.max(0, (chapter.media?.length ?? 1) - 1) : partIndex(chapter.media, at), offset: 0, phase: finished ? 'ended' : 'idle',
       settled: jobState !== 'running' && jobState !== 'queued',
       generationStopped: jobState === 'paused' || jobState === 'cancelled',
       autoResuming: jobState === 'paused' && Number.isFinite(chapter.playbackJob?.autoResume?.at),
@@ -162,6 +170,7 @@ export function createPlayerController({
       swapped: { engine: chapter.playbackJob?.engine ?? '' },
     })
     persist()
+    if (finished) { chapterEnded(); return }
     if (wasPlaying) { intent = true; start() }
   }
   function takeSwap() {
@@ -489,7 +498,7 @@ export function createPlayerController({
           const saved = chapter.playback?.job === job ? chapter.playback : null
           position = { ...resumePoint(saved, chapter.media), phase: 'idle' }
         }
-        publish({ title: chapter.title ?? state.title, nextId: chapter.nextId ?? null, segments: chapter.media, roleNames: rolesRecord(chapter.roles, state.roleNames), settled, generationStopped, autoResuming, growing,
+        publish({ title: chapter.title ?? state.title, nextId: chapter.nextId ?? null, segments: keptSegments(chapter.media, chapter.id), roleNames: rolesRecord(chapter.roles, state.roleNames), settled, generationStopped, autoResuming, growing,
           stale: chapter.playbackStale, ...(takeFocus || state.chapter !== chapter.id ? { swapped: '' } : {}),
           ...position, ...(takeFocus && !record?.failed ? { saveMessage: '', saveFailed: false } : {}) })
         // blocked waits for audio that a stopped job could not make. Once the job
@@ -515,11 +524,13 @@ export function createPlayerController({
       if (chapter.id && (!record || record.conflict)) {
         record = { chapter: chapter.id, revision: chapter.playbackRev, queue: [] }
         saves.set(chapter.id, record)
+      } else if (record && !record.conflict && !record.running && !record.queue.length) {
+        record.revision = chapter.playbackRev
       }
       // "Stop at the end of this chapter" belongs to the chapter it was set on.
       if (state.sleep?.mode === 'chapter' && state.sleep.chapter !== chapter.id) publish({ sleep: null })
       publish({
-        chapter: chapter.id, title: chapter.title, bookTitle: chapter.bookTitle ?? '', job, nextId: chapter.nextId ?? null, segments: chapter.media,
+        chapter: chapter.id, title: chapter.title, bookTitle: chapter.bookTitle ?? '', job, nextId: chapter.nextId ?? null, segments: keptSegments(chapter.media, chapter.id),
         roleNames: rolesRecord(chapter.roles, {}),
         ...placed,
         rate: saved?.rate ?? state.rate, volume: state.volume, phase: 'idle',
@@ -534,6 +545,7 @@ export function createPlayerController({
     },
     toggle() {
       if (intent) {
+        pendingSwap = null
         suspend()
         publish({ phase: 'paused' })
         persist()

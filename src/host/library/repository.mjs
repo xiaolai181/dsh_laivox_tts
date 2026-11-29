@@ -69,8 +69,16 @@ export async function openLibrary(root, { audioLimit: initialAudioLimit = AUDIO_
   worker.on('error', stop)
   worker.on('exit', () => stop(new Error('LIBRARY_CLOSED')))
   await new Promise((resolve, reject) => {
-    worker.once('error', reject)
-    worker.once('message', resolve)
+    let settled = false
+    const finish = (error, value) => {
+      if (settled) return
+      settled = true
+      if (error) reject(error)
+      else resolve(value)
+    }
+    worker.once('error', finish)
+    worker.once('message', message => finish(message?.error ? new Error(message.error) : null, message))
+    worker.once('exit', () => finish(new Error('LIBRARY_CLOSED')))
   })
   worker.on('message', ({ id, value, error, details }) => {
     const item = pending.get(id)
@@ -152,7 +160,11 @@ export async function openLibrary(root, { audioLimit: initialAudioLimit = AUDIO_
     chapterHeader: id => get(header + ' WHERE c.id=?', id),
     operation: (id, receipt) => command('operation', receipt ?? { id }),
     settings: () => command('settings'),
-    saveSettings: (expected, changes) => command('saveSettings', { expected, changes }, true),
+    saveSettings: async function (expected, changes) {
+      const saved = await command('saveSettings', { expected, changes }, true)
+      if (Object.hasOwn(changes ?? {}, 'audioLimit')) await this.configureAudioLimit(changes.audioLimit)
+      return saved
+    },
     prepareBatch: (ids, input) => command('prepareBatch', { ids, input }, 'read'),
     estimateGroup: (ids, input, windows) => command('estimateGroup', { ids, input, cleanWindow: windows.cleanWindow, castWindow: windows.castWindow }, 'read'),
     async saveProduction(args) {
@@ -183,6 +195,7 @@ export async function openLibrary(root, { audioLimit: initialAudioLimit = AUDIO_
       const book = bookId ?? randomUUID()
       if (bookId && !await get('SELECT id FROM books WHERE id=?', bookId)) throw new Error('BOOK_NOT_FOUND')
       if (bookId && await get('SELECT 1 FROM chat_readings WHERE book=?', bookId)) throw new Error('INVALID_INPUT')
+      if (bookId && (await get('SELECT count(*) total FROM chapters WHERE book=?', bookId))?.total >= 5000) throw new Error('IMPORT_TOO_MANY_CHAPTERS')
       if (bookId) await run('INSERT INTO chapters(id,book,ordinal,title,text,characters) VALUES(?,?,coalesce((SELECT max(ordinal) FROM chapters WHERE book=?),0)+1,?,?,length(?))', id, book, book, title, text, text)
       else await tx([newBook(book, title, null), newChapter(id, book, 1, title, text)])
       return this.chapter(id)
@@ -293,7 +306,7 @@ export async function openLibrary(root, { audioLimit: initialAudioLimit = AUDIO_
           CASE WHEN state='queued' THEN priority END DESC, created DESC,rowid DESC LIMIT 1`, chapter, rev))
     },
     reserveJobPriority: async () => (await get('UPDATE job_priorities SET value=value+1 RETURNING value')).value,
-    async enqueue(entries, priority = 0, receipt = null) {
+    async enqueue(entries, priority = 0, receipt = null, claim = null) {
       if (!entries.length) return []
       const created = Date.now()
       const commands = entries.map(entry => sql(
@@ -306,9 +319,17 @@ export async function openLibrary(root, { audioLimit: initialAudioLimit = AUDIO_
         [entry.chapter, entry.rev, entry.editorialResultJob, entry.rolesRev], 'run', 1))
       const reads = entries.map(entry => sql("SELECT * FROM jobs WHERE chapter=? AND rev=? AND session IS ? AND spec=? AND state IN ('queued','running','paused') ORDER BY rowid DESC LIMIT 1",
         [entry.chapter, entry.rev, entry.session, json(entry.spec)], 'get'))
-      const statements = [...guards, ...commands, ...reads]
+      const statements = [
+        ...(claim ? [sql("UPDATE proposals SET state='accepted',payload=? WHERE id=? AND session=? AND state='pending'",
+          [json(claim.payload), claim.id, claim.session], 'run', 1)] : []),
+        ...guards, ...commands, ...reads,
+      ]
       const result = receipt ? await execute(statements, true, false, { receipt, args: { count: reads.length } }) : await tx(statements)
-      if (result.replay) return { replay: true, jobs: await Promise.all(result.result.map(id => this.job(id))) }
+      if (result.replay) {
+        const jobs = await Promise.all(result.result.map(id => this.job(id)))
+        if (jobs.some(job => !job)) throw new Error('JOB_NOT_FOUND')
+        return { replay: true, jobs }
+      }
       const jobs = (receipt ? result.value : result).slice(-reads.length).map(row => {
         if (!row) throw new Error('VERSION_CONFLICT')
         return unpack(row)
@@ -446,9 +467,10 @@ export async function openLibrary(root, { audioLimit: initialAudioLimit = AUDIO_
       ])
     },
     async playback(id, value, expected) {
-      if (expected === undefined) return run("UPDATE chapters SET playback=json_patch(coalesce(playback,'{}'),?),playback_rev=playback_rev+1 WHERE id=?", json(value), id)
+      const body = value && typeof value === 'object' && !Object.hasOwn(value, 'start') ? { ...value, start: null } : value
+      if (expected === undefined) return run("UPDATE chapters SET playback=json_patch(coalesce(playback,'{}'),?),playback_rev=playback_rev+1 WHERE id=?", json(body), id)
       const row = await get(`UPDATE chapters SET playback=json_patch(coalesce(playback,'{}'),?),playback_rev=playback_rev+1
-        WHERE id=? AND playback_rev=? RETURNING playback_rev revision`, json(value), id, expected)
+        WHERE id=? AND playback_rev=? RETURNING playback_rev revision`, json(body), id, expected)
       if (!row) throw new Error('PLAYBACK_CONFLICT')
       return row
     },
@@ -639,7 +661,7 @@ export async function openLibrary(root, { audioLimit: initialAudioLimit = AUDIO_
     isSnippet: async book => Boolean(await get('SELECT 1 one FROM chat_readings WHERE book=?', book)),
     // Import drafts left neither published nor discarded.
     staleImports: before => all('SELECT id FROM imports WHERE created<?', before),
-    staleAudio: (apply = false, skipBooks = []) => command('staleAudio', { apply, skipBooks }, apply),
+    staleAudio: (apply = false, skipBooks = [], options = {}) => command('staleAudio', { apply, skipBooks, ...options }, apply),
     // A dismissed proposal keeps its summary only: the user did not want the text kept.
     async dismissProposal(id, session) {
       const row = await get("SELECT payload FROM proposals WHERE id=? AND session=? AND state='pending'", id, session)

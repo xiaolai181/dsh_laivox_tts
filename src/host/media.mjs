@@ -13,12 +13,12 @@ const PCM_SLICE_SECONDS = 5
 const unsafeName = /[\\/:*?"<>|\u0000-\u001f]/gu
 const exportIdPattern = /^[A-Za-z0-9_-]{8,64}$/u
 
-function sanitizeName(value, fallback) {
+export function sanitizeName(value, fallback) {
   const text = String(value ?? '').replace(unsafeName, ' ').replace(/\s+/gu, ' ').trim().toWellFormed()
   return text.slice(0, 120).replace(/[\uD800-\uDBFF]$/u, '').trimEnd() || fallback
 }
 
-function attachment(name) {
+export function attachment(name) {
   const ascii = name.replace(/[^\x20-\x7e]/gu, '_').replace(/["\\]/gu, '_')
   return `attachment; filename="${ascii}"; filename*=UTF-8''${encodeURIComponent(name)}`
 }
@@ -100,6 +100,26 @@ async function playableJob(library, row, keys) {
   if (found) return found
   const historical = await library.historicalAudioJob(row.id)
   return historical && historical.rev === row.rev && usable(historical, keys) ? historical : null
+}
+
+export function estimateZip(plan, format, { mode = 'zip', subtitles = 'none' } = {}) {
+  let total = 22 + 4096
+  for (const entry of plan.ready) {
+    const name = Buffer.byteLength(entry.row.title, 'utf8') + 16
+    const seconds = entry.seconds
+    const body = format === 'wav' ? entry.bytes + 44 : Math.ceil(seconds * (entry.channels === 2 ? 96 : 64) * 1000 / 8 * 1.1) + 4096
+    const subMargin = !subtitles || subtitles === 'none' ? 0
+      : Math.min(65_536, Math.max(4096, (entry.row.characters ?? 0) * (subtitles === 'both' ? 8 : 4)))
+    total += 30 + name + body + subMargin + 16 + 46 + name
+  }
+  if (mode === 'single' && plan.ready.length > 1) {
+    const gapSeconds = (plan.ready.length - 1) * CHAPTER_GAP_SECONDS
+    const first = plan.ready[0]
+    total += format === 'wav'
+      ? Math.round(gapSeconds * first.rate) * first.channels * 2
+      : Math.ceil(gapSeconds * (first.channels === 2 ? 96 : 64) * 1000 / 8 * 1.1)
+  }
+  return total
 }
 
 export async function planBookExport(library, book, format, signal, { chapterSet = null, from = null, to = null, requireSameFormat = false } = {}) {
@@ -204,27 +224,6 @@ export function registerMediaRoutes(route, library, encodePcm = sharedEncodePcm,
     return planBookExport(library, book, format, signal, options)
   }
 
-  // Upper bound of the archive size, checked before any byte is sent so an
-  // oversized book fails with a message instead of a broken download.
-  function estimateZip(plan, format, { mode = 'zip', subtitles = 'none' } = {}) {
-    let total = 22 + 4096
-    for (const entry of plan.ready) {
-      const name = Buffer.byteLength(entry.row.title, 'utf8') + 16
-      const seconds = entry.seconds
-      const body = format === 'wav' ? entry.bytes + 44 : Math.ceil(seconds * (entry.channels === 2 ? 96 : 64) * 1000 / 8 * 1.1) + 4096
-      const subMargin = subtitles && subtitles !== 'none' ? 4096 : 0
-      total += 30 + name + body + subMargin + 16 + 46 + name
-    }
-    if (mode === 'single' && plan.ready.length > 1) {
-      const gapSeconds = (plan.ready.length - 1) * CHAPTER_GAP_SECONDS
-      const first = plan.ready[0]
-      total += format === 'wav'
-        ? Math.round(gapSeconds * first.rate) * first.channels * 2
-        : Math.ceil(gapSeconds * (first.channels === 2 ? 96 : 64) * 1000 / 8 * 1.1)
-    }
-    return total
-  }
-
   async function rolesMapFor(book) {
     const map = new Map()
     const list = await library.roles?.(book)
@@ -264,6 +263,7 @@ export function registerMediaRoutes(route, library, encodePcm = sharedEncodePcm,
     const keys = new Map((await library.audioKeys(entry.row.id)).map(item => [item.key, item]))
     const rows = (job?.progress?.parts ?? []).map(part => keys.get(part.key))
     if (!rows.length || rows.some(row => !row)) throw new Error('AUDIO_MISSING')
+    if (rows.some(row => row.rate !== entry.rate || row.channels !== entry.channels)) throw new Error('WAV_FORMAT_MISMATCH')
     return rows
   }
 
@@ -282,16 +282,16 @@ export function registerMediaRoutes(route, library, encodePcm = sharedEncodePcm,
     return lines.join('\n') + '\n'
   }
 
-  async function* wavContent(entry) {
+  async function* wavContent(entry, signal) {
     if (entry.bytes > EXPORT_LIMIT - 36) throw new Error('WAV_FORMAT_MISMATCH')
     const rows = await chapterRows(entry)
     yield wavHeader(entry.bytes, entry.rate, entry.channels)
-    yield* pcmRows(entry.row.id, rows)
+    yield* pcmRows(entry.row.id, rows, signal)
   }
 
-  async function* mp3Content(entry, encode = encodePcm) {
+  async function* mp3Content(entry, encode = encodePcm, signal) {
     const rows = await chapterRows(entry)
-    yield* encode(entry.rate, entry.channels, pcmRows(entry.row.id, rows))
+    yield* encode(entry.rate, entry.channels, pcmRows(entry.row.id, rows, signal))
   }
 
   async function* progressContent(inner, state) {
@@ -299,12 +299,12 @@ export function registerMediaRoutes(route, library, encodePcm = sharedEncodePcm,
     state.done += 1
   }
 
-  function entriesFor(plan, format, state, subtitlePack = null, encode = encodePcm) {
+  function entriesFor(plan, format, state, subtitlePack = null, encode = encodePcm, signal) {
     const entries = []
     for (let index = 0; index < plan.ready.length; index++) {
       const entry = plan.ready[index]
       const stem = `${String(entry.row.ordinal).padStart(3, '0')}-${sanitizeName(entry.row.title, '章节')}`
-      const content = format === 'wav' ? wavContent(entry) : mp3Content(entry, encode)
+      const content = format === 'wav' ? wavContent(entry, signal) : mp3Content(entry, encode, signal)
       entries.push({ name: `${stem}.${format}`, content: progressContent(content, state) })
       if (subtitlePack) entries.push(...subtitlePack.buildFiles([subtitlePack.chapters[index]], stem))
     }
@@ -395,11 +395,12 @@ export function registerMediaRoutes(route, library, encodePcm = sharedEncodePcm,
     // sentence written so far.
     if (job.spec?.purpose !== 'generate' || !planComplete(job.progress)) throw new Error('AUDIO_INCOMPLETE')
     const { book } = await library.chapterHeader(job.chapter)
+    const id = params.has('export') ? exportIdOf(params.get('export')) : null
+    if (id && exportCancels.has(id)) throw new Error('INVALID_INPUT')
     const release = occupy({ book, chapter: job.chapter })
     // With an export id the page can follow the preparation (parts read so far)
     // through media/book/progress, as for a whole book. The response may only
     // reach the page once it is complete, so its bytes are no progress signal.
-    const id = params.has('export') ? exportIdOf(params.get('export')) : null
     const state = id ? { state: 'running', done: 0, total: parts.length, bytes: 0, error: null } : null
     if (id) exports.set(id, state)
     function settle(next, error) {
@@ -407,7 +408,7 @@ export function registerMediaRoutes(route, library, encodePcm = sharedEncodePcm,
       if (!state) return
       state.state = next
       if (error) state.error = error.message ?? String(error)
-      const timer = setTimeout(() => exports.delete(id), EXPORT_TTL)
+      const timer = setTimeout(() => { if (exports.get(id) === state) exports.delete(id) }, EXPORT_TTL)
       timer.unref?.()
     }
     const onRowDone = state ? () => { state.done += 1 } : undefined
@@ -475,7 +476,7 @@ export function registerMediaRoutes(route, library, encodePcm = sharedEncodePcm,
     const mode = params.get('mode') === 'single' ? 'single' : 'zip'
     const filter = parseSelectionFilter(params)
     const plan = await planBook(book, format, request.signal, { ...filter, requireSameFormat: mode === 'single' })
-    const estimatedBytes = estimateZip(plan, format)
+    const estimatedBytes = estimateZip(plan, format, { mode, subtitles: params.get('subtitles') ?? 'none' })
     const estimatedBuildSeconds = plan.ready.length
       ? Math.max(1, Math.round(plan.totalSeconds * (format === 'mp3' ? 0.04 : 0.01)))
       : 0
@@ -490,6 +491,7 @@ export function registerMediaRoutes(route, library, encodePcm = sharedEncodePcm,
       totalSeconds: Math.round(plan.totalSeconds),
       estimatedBytes,
       estimatedBuildSeconds,
+      exceedsLimit: estimatedBytes > ZIP_LIMIT,
     }
   })
 
@@ -517,6 +519,7 @@ export function registerMediaRoutes(route, library, encodePcm = sharedEncodePcm,
     const includeSpeaker = params.get('speakers') !== '0'
     const filter = parseSelectionFilter(params)
     const id = exportIdOf(params.get('export'))
+    if (exportCancels.has(id)) throw new Error('INVALID_INPUT')
     const state = { state: 'running', done: 0, total: 0, bytes: 0, error: null }
     // Occupy first: a refused export must not leave a progress entry that stays
     // `running` forever.
@@ -536,10 +539,10 @@ export function registerMediaRoutes(route, library, encodePcm = sharedEncodePcm,
     function finish(next, error) {
       disposeIsolated()
       release()
-      exportCancels.delete(id)
+      if (exportCancels.get(id) === cancel) exportCancels.delete(id)
       state.state = next
       if (error) state.error = error.message ?? String(error)
-      const timer = setTimeout(() => exports.delete(id), EXPORT_TTL)
+      const timer = setTimeout(() => { if (exports.get(id) === state) exports.delete(id) }, EXPORT_TTL)
       timer.unref?.()
     }
     try {
@@ -570,7 +573,7 @@ export function registerMediaRoutes(route, library, encodePcm = sharedEncodePcm,
             ...subtitlePack.buildFiles(subtitlePack.chapters, baseName),
             { name: 'README.txt', content: Buffer.from(readmeFor(plan, format)) },
           ]
-        : entriesFor(plan, format, state, subtitlePack, bookEncode)
+        : entriesFor(plan, format, state, subtitlePack, bookEncode, signal)
       const name = baseName + '.zip'
       const disposition = attachment(name)
       const zip = createZipStream(entries)

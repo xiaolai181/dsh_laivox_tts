@@ -90,47 +90,52 @@ async function* chunksOf(content) {
   }
 }
 
-async function* archive(entries) {
+async function* archive(entries, limit = LIMIT) {
   if (entries.length > ENTRIES) throw new Error('ZIP_TOO_LARGE')
   const date = stamp()
   const central = []
   let offset = 0
+  const advance = bytes => {
+    if (offset + bytes > limit) throw new Error('ZIP_TOO_LARGE')
+    offset += bytes
+  }
   for (const entry of entries) {
     const name = Buffer.from(String(entry?.name ?? ''), 'utf8')
     if (!name.length || name.length > 0xffff) throw new Error('INVALID_INPUT')
     const localOffset = offset
     const header = localHeader(name, date)
+    advance(header.length)
     yield header
-    offset += header.length
     let checksum = 0
     let size = 0
     for await (const chunk of chunksOf(entry.content)) {
       if (!chunk.length) continue
-      if (offset + chunk.length > LIMIT) throw new Error('ZIP_TOO_LARGE')
+      advance(chunk.length)
       checksum = crc32(chunk, checksum)
       size += chunk.length
       yield chunk
-      offset += chunk.length
     }
     const descriptor = dataDescriptor(checksum, size)
+    advance(descriptor.length)
     yield descriptor
-    offset += descriptor.length
     central.push({ name, checksum, size, offset: localOffset })
   }
   const centralOffset = offset
   let centralSize = 0
   for (const item of central) {
     const header = centralHeader(item, date)
+    advance(header.length)
     yield header
-    offset += header.length
     centralSize += header.length
   }
-  yield endRecord(central.length, centralSize, centralOffset)
+  const ending = endRecord(central.length, centralSize, centralOffset)
+  advance(ending.length)
+  yield ending
 }
 
-export function createZipStream(entries) {
+export function createZipStream(entries, { limit = LIMIT } = {}) {
   if (!Array.isArray(entries)) throw new Error('INVALID_INPUT')
-  const iterator = archive(entries)[Symbol.asyncIterator]()
+  const iterator = archive(entries, limit)[Symbol.asyncIterator]()
   return new ReadableStream({
     async pull(controller) {
       try {

@@ -36,7 +36,11 @@ export async function laivoxCatalog(gateway, signal, { refresh = false, now = Da
   return voices
 }
 
-export function forgetCatalogs() { catalogs.clear() }
+export function forgetCatalogs() {
+  catalogs.clear()
+  previews.clear()
+  previewBytes = 0
+}
 
 // Previews from the gateway (presets and the user's own voices), cached by voice
 // and revision so a changed reference voice is heard as it now sounds.
@@ -46,6 +50,10 @@ let previewBytes = 0
 
 function remember(key, wav) {
   if (wav.length > PREVIEW_BYTES) return
+  if (previews.has(key)) {
+    previewBytes = Math.max(0, previewBytes - previews.get(key).length)
+    previews.delete(key)
+  }
   while (previewBytes + wav.length > PREVIEW_BYTES && previews.size) {
     const [oldest, value] = previews.entries().next().value
     previews.delete(oldest)
@@ -64,7 +72,7 @@ export async function laivoxPreview(voice, signal, { gatewayFor } = {}) {
   if (!gateway || gateway.status?.features?.preview !== true) return laivoxBundledPreview(voice, signal)
   const catalog = await laivoxCatalog(gateway, signal).catch(() => [])
   const revision = catalog.find(item => item.id === voice)?.revision ?? ''
-  const key = voice + '\u0000' + revision
+  const key = (gateway.account ?? '') + '\u0000' + voice + '\u0000' + revision
   if (previews.has(key)) return previews.get(key)
   try {
     const wav = await gateway.client.preview(voice, signal)

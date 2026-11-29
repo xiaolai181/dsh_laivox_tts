@@ -44,14 +44,24 @@ export async function readWorkspaceFile({ fs, cwd, path, signal }) {
 // A file the agent delivered. The host already resolved the path, so it is not
 // required to sit inside the session's working directory. realpath, the size
 // cap and a read-only stat stay.
-export async function readDeliveredFile({ fs, cwd, path, signal }) {
+async function deliveredFile({ fs, cwd, path, signal }) {
   if (!fs) throw new Error('FILE_ACCESS_UNAVAILABLE')
   if (!fileKind(path).importable) throw new Error('IMPORT_TYPE_INVALID')
+  const target = await fs.resolve(path, { cwd, signal })
+  const info = await fs.stat(target, signal)
+  if (!info || info.type !== 'file') throw new Error('FILE_NOT_FOUND')
+  if (Number.isFinite(info.size) && info.size > IMPORT_LIMIT) throw new Error('IMPORT_TOO_LARGE')
+  return { target, info }
+}
+
+export async function statDeliveredFile({ fs, cwd, path, signal }) {
+  try { return (await deliveredFile({ fs, cwd, path, signal })).info }
+  catch (error) { throw fileError(error) }
+}
+
+export async function readDeliveredFile({ fs, cwd, path, signal }) {
   try {
-    const target = await fs.resolve(path, { cwd, signal })
-    const info = await fs.stat(target, signal)
-    if (!info || info.type !== 'file') throw new Error('FILE_NOT_FOUND')
-    if (Number.isFinite(info.size) && info.size > IMPORT_LIMIT) throw new Error('IMPORT_TOO_LARGE')
+    const { target } = await deliveredFile({ fs, cwd, path, signal })
     return await fs.readBytes(target, signal, IMPORT_LIMIT)
   } catch (error) { throw fileError(error) }
 }

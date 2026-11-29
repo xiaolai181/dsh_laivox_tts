@@ -5,12 +5,12 @@ const DEFAULT_TIMEOUT = 30_000
 
 export const mp3RateSupported = rate => RATES.has(rate)
 
-function toPcm(chunk) {
+function toPcm(chunk, channels = 1) {
   const view = chunk instanceof Int16Array
     ? new Uint8Array(chunk.buffer, chunk.byteOffset, chunk.byteLength)
     : chunk instanceof Uint8Array ? chunk : null
   if (!view) throw new Error('INVALID_INPUT')
-  if (view.byteLength % 2) throw new Error('INVALID_INPUT')
+  if (view.byteLength % (channels * 2)) throw new Error('INVALID_INPUT')
   // Buffers and subarrays may share a backing store: copy so the transfer is safe.
   const copy = new Uint8Array(view.byteLength)
   copy.set(view)
@@ -90,7 +90,7 @@ export function createMp3Encoder({ timeout = DEFAULT_TIMEOUT } = {}) {
     try {
       await request('start', { rate, channels, kbps: channels === 2 ? 96 : 64 })
       for await (const chunk of chunks) {
-        const pcm = toPcm(chunk)
+        const pcm = toPcm(chunk, channels)
         if (!pcm.length) continue
         const data = await request('chunk', { pcm }, [pcm.buffer])
         if (data?.length) yield Buffer.from(data.buffer, data.byteOffset, data.byteLength)

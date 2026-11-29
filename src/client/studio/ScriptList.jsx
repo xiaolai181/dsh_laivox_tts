@@ -11,7 +11,7 @@ import { groupSpeech, segmentChapter, segmentVersion } from '../../domain/segmen
 import { explain, get, post, url } from '../api.mjs'
 import { startExcerptDownload } from '../workbench/downloads.mjs'
 import { chapterRoles } from '../workbench/state.mjs'
-import { rowAudio, rowChanged, rowQueued, rowRetakeState } from './scriptAudio.mjs'
+import { excerptSelection, rowAudio, rowChanged, rowQueued, rowRetakeState } from './scriptAudio.mjs'
 import { productionView } from '../workbench/productionView.mjs'
 import { previewChannel } from '../player/previewChannel.mjs'
 import { rovingIndex } from './roving.mjs'
@@ -259,16 +259,11 @@ export function ScriptList({ chapter, roles, draft, setDraft, stale, textDirty, 
     const jobId = chapter.playbackJob?.id
     const media = chapter.media ?? []
     if (!jobId || !media.length || !selection.size) return
-    const selectedParts = groups.filter(part => selection.has(part.id))
-    if (!selectedParts.length) return
-    const minStart = Math.min(...selectedParts.map(p => p.start))
-    const maxEnd = Math.max(...selectedParts.map(p => p.end))
-    const indices = []
-    media.forEach((m, idx) => {
-      if (m.ready && m.end > minStart && m.start < maxEnd) indices.push(idx)
-    })
-    if (!indices.length) return
-    void startExcerptDownload({ job: jobId, from: indices[0], to: indices.at(-1), format: 'mp3', subtitles: 'srt', speakers: true, title: chapter.title, notify })
+    const picked = excerptSelection(groups, media, selection)
+    if (!picked) return
+    if (picked.error === 'limit') { notify(deferText(() => t('高光片段最多 60 段、90 秒。'))); return }
+    if (picked.error) { notify(deferText(() => t('请选择连续且都已合成的段落。'))); return }
+    void startExcerptDownload({ job: jobId, from: picked.from, to: picked.to, format: 'mp3', subtitles: 'srt', speakers: true, title: chapter.title, notify })
   }
   const canExcerpt = Boolean(chapter.playbackJob?.id && chapter.media?.some(m => m.ready) && selection.size > 0)
   return <section className="lv-editor" aria-label={t("角色与台词")}>
@@ -291,7 +286,7 @@ export function ScriptList({ chapter, roles, draft, setDraft, stale, textDirty, 
       <div className="lv-inline"><label className="lv-check"><input type="checkbox" checked={dialogueOnly} onChange={e=>setDialogueOnly(e.target.checked)}/>{t("只看对白")}</label><input aria-label={t("搜索台词")} value={search} onChange={e=>setSearch(e.target.value)} placeholder={t("搜索台词")}/><button aria-pressed={selecting} onClick={()=>{setSelecting(!selecting);setSelection(new Set())}}>{t("批量选择")}</button></div>
       {selecting && <div className="lv-inline"><span>{t("已选") + " "}{selection.size}{" " + t("段")}</span><button disabled={readOnly} onClick={()=>setSelection(new Set(filtered.map(part=>part.id)))}>{t("全选筛选结果")}</button>
         <select aria-label={t("批量改派说话人")} disabled={readOnly || !selection.size} value="" onChange={e=>batchChange({roleId:e.target.value})}><option value="">{t("改派说话人")}</option>{roles.map(role=><option key={role.id} value={role.id}>{roleDisplayName(role)}</option>)}</select>
-        <select aria-label={t("批量设置情绪")} disabled={readOnly || !selection.size} value="" onChange={e=>batchChange({emotion:e.target.value,intensity:presetIntensity(e.target.value),instruct:INSTRUCT_PRESETS[e.target.value][0]})}><option value="">{t("设置情绪")}</option>{Object.entries(labels).map(([id,label])=><option key={id} value={id}>{t(label)}</option>)}</select>
+        <select aria-label={t("批量设置情绪")} disabled={readOnly || !selection.size} value="" onChange={e => { const value = e.target.value; if (!INSTRUCT_PRESETS[value]) return; batchChange({ emotion: value, intensity: presetIntensity(value), instruct: INSTRUCT_PRESETS[value][0] }) }}><option value="">{t("设置情绪")}</option>{Object.entries(labels).map(([id,label])=><option key={id} value={id}>{t(label)}</option>)}</select>
         <button disabled={readOnly || !selection.size} onClick={()=>batchChange({instruct:undefined})}>{t("清除语气")}</button>
         {canExcerpt && <button type="button" onClick={batchExcerpt}>{t("导出高光片段")}</button>}</div>}
     </div>
@@ -307,7 +302,7 @@ export function ScriptList({ chapter, roles, draft, setDraft, stale, textDirty, 
       const pauseSpec = facts.retakeState === 'paused' ? pauseActionSpec(op?.laivoxPause, packPage) : null
       return <article key={part.id} tabIndex={selecting ? undefined : (index === focusIndex ? 0 : -1)} style={{'--lv-role-color':roleColor(part.roleId)}} data-dialogue={part.roleId !== 'narrator'} onFocus={() => setRowFocus(index)}>
         {selecting && <input className="lv-script-check" type="checkbox" aria-label={t("选择第 {v1} 段", { v1: number })} checked={selection.has(part.id)} onChange={e=>setSelection(current=>{const next=new Set(current);if(e.target.checked) next.add(part.id);else next.delete(part.id);return next})}/>}
-        <div className="lv-script-who"><span>{number} · {speaker}</span><small>{part.intensity===2?t('强烈 · '):''}{t(labels[emotion])}</small><small>{lineVoice(roleId)}{canPickVoice(roleId) && <button type="button" className="lv-link" disabled={busy} onClick={() => setPicking(roleId)}>{t('换音色')}</button>}</small></div>
+        <div className="lv-script-who"><span>{number} · {speaker}</span><small>{part.intensity===2?t('强烈 · '):''}{t(labels[emotion] ?? labels.neutral)}</small><small>{lineVoice(roleId)}{canPickVoice(roleId) && <button type="button" className="lv-link" disabled={busy} onClick={() => setPicking(roleId)}>{t('换音色')}</button>}</small></div>
         <div className="lv-script-main">
           <p>{part.text}</p>
           <button className="lv-direction" onClick={()=>setEditing(part.id)}>{part.instruct ? '— '+part.instruct : t('旧版语气')}</button>

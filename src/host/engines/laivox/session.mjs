@@ -46,11 +46,15 @@ export function createLaivoxSession({ credentials, now = Date.now }) {
     const generation = keyGeneration
     const entry = { digest, hints: cached?.digest === digest ? cached.hints : {} }
     const client = clientFor(key, entry)
+    const previousAccount = cached?.account
     const status = await client.status(new AbortController().signal)
     const account = status?.account_id
     if (typeof account !== 'string' || !account) throw new Error('LAIVOX_INVALID_ACCOUNT')
     Object.assign(entry, { account, status, checkedAt: now() })
-    if (remember && generation === keyGeneration) cached = entry
+    if (remember && generation === keyGeneration) {
+      if (previousAccount && previousAccount !== account) forgetCatalogs()
+      cached = entry
+    }
     return entry
   }
 

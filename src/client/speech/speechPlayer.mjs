@@ -21,7 +21,7 @@ export function createSpeechPlayer({ post, partUrl, player, createAudio = () => 
   let resumeTimer = null
   const played = new Set()
   const claiming = new Set()
-  player?.subscribe?.(() => { if (audio) audio.volume = player.getSnapshot().volume ?? 1 })
+  const unsubscribeVolume = player?.subscribe?.(() => { if (audio) audio.volume = player.getSnapshot().volume ?? 1 })
   let lastWarm = 0
 
   function publish(changes) {
@@ -64,17 +64,21 @@ export function createSpeechPlayer({ post, partUrl, player, createAudio = () => 
     publish({ resume })
   }
 
+  function fail(code) {
+    quiet()
+    publish({ phase: 'error', error: code })
+  }
+
   async function playPart(mine, n) {
     if (mine !== version) return
-    if (n >= state.parts) { controller = null; publish({ phase: 'idle', n }); return }
+    if (n >= state.parts) { quiet(); publish({ phase: 'idle', n }); return }
     publish({ n, phase: state.phase === 'playing' ? 'playing' : 'loading' })
     let blob
     try {
       blob = await (prefetched?.n === n ? prefetched.promise : fetchPart(partUrl(state.speechId, n), controller.signal))
     } catch (error) {
       if (mine !== version || error?.name === 'AbortError') return
-      controller = null
-      publish({ phase: 'error', error: error?.message ?? 'SERVICE_UNAVAILABLE' })
+      fail(error?.message ?? 'SERVICE_UNAVAILABLE')
       return
     }
     if (mine !== version) return
@@ -90,7 +94,7 @@ export function createSpeechPlayer({ post, partUrl, player, createAudio = () => 
     objectUrl = URL.createObjectURL(blob)
     media.src = objectUrl
     media.onended = () => { if (mine === version) void playPart(mine, n + 1) }
-    media.onerror = () => { if (mine === version) { controller = null; publish({ phase: 'error', error: 'AUDIO_PLAYBACK_FAILED' }) } }
+    media.onerror = () => { if (mine === version) fail('AUDIO_PLAYBACK_FAILED') }
     try {
       await media.play()
       if (mine === version) publish({ phase: 'playing' })
@@ -98,7 +102,7 @@ export function createSpeechPlayer({ post, partUrl, player, createAudio = () => 
       if (mine !== version) return
       // The browser wants a click first (autoplay policy): show a play button.
       if (error?.name === 'NotAllowedError') publish({ phase: 'blocked' })
-      else { controller = null; publish({ phase: 'error', error: 'AUDIO_PLAYBACK_FAILED' }) }
+      else fail('AUDIO_PLAYBACK_FAILED')
     }
   }
 
@@ -125,8 +129,7 @@ export function createSpeechPlayer({ post, partUrl, player, createAudio = () => 
       try { started = await post('speech/start', { text, voice: voice ?? null, session, owner: pageId }, false, controller.signal) }
       catch (error) {
         if (mine !== version || error?.name === 'AbortError') return
-        controller = null
-        publish({ phase: 'error', error: error?.message ?? 'SERVICE_UNAVAILABLE' })
+        fail(error?.message ?? 'SERVICE_UNAVAILABLE')
         return
       }
       if (mine !== version) { void post('speech/cancel', { speechId: started.speechId }).catch(() => {}); return }
@@ -138,12 +141,19 @@ export function createSpeechPlayer({ post, partUrl, player, createAudio = () => 
     // reading plays by itself at most once; replays go through speak().
     async play({ speechId, parts, source = null, text = null }) {
       if (!speechId || played.has(speechId) || claiming.has(speechId)) return false
+      const beforeVersion = version
+      const previous = state.speechId
       claiming.add(speechId)
       let claimed = false
       try { claimed = (await post('speech/claim', { speechId, page: pageId }))?.ok === true }
       catch { /* a failed claim does not autoplay */ }
       finally { claiming.delete(speechId) }
+      if (version !== beforeVersion) {
+        if (claimed) void post('speech/cancel', { speechId }).catch(() => {})
+        return false
+      }
       if (!claimed || played.has(speechId)) return false
+      if (previous && previous !== speechId) void post('speech/cancel', { speechId: previous }).catch(() => {})
       previewChannel()?.stop()
       played.add(speechId)
       request = text ? { text, source } : null
@@ -165,10 +175,10 @@ export function createSpeechPlayer({ post, partUrl, player, createAudio = () => 
     },
     stop() {
       const speechId = state.speechId
-      const active = state.phase !== 'idle' && state.phase !== 'error'
+      const cancel = Boolean(speechId && state.phase !== 'idle')
       version++
       quiet()
-      if (speechId && active) void post('speech/cancel', { speechId }).catch(() => {})
+      if (cancel) void post('speech/cancel', { speechId }).catch(() => {})
       publish({ phase: 'idle', error: null })
     },
     // "Continue listening" after a reading: the user decides, never automatic.
@@ -186,7 +196,7 @@ export function createSpeechPlayer({ post, partUrl, player, createAudio = () => 
       lastWarm = Date.now()
       void post('speech/warm', { text: String(text).slice(0, 2000) }).catch(() => {})
     },
-    dispose() { version++; quiet(); clearTimeout(resumeTimer); listeners.clear(); unsubscribe?.() },
+    dispose() { version++; quiet(); clearTimeout(resumeTimer); listeners.clear(); unsubscribe?.(); unsubscribeVolume?.() },
   }
 
   // Playing the novel stops the reading; the "continue" hint is no longer needed.

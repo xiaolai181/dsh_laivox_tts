@@ -5,7 +5,7 @@
 // through the session's filesystem, inside its working directory — the same
 // checks as laivox_import_file. Missing services or an unknown route format
 // just mean no button.
-import { fileKind, fileError, readDeliveredFile } from './workspace-file.mjs'
+import { fileKind, fileError, readDeliveredFile, statDeliveredFile } from './workspace-file.mjs'
 
 const DIGITS = /^\d{1,12}$/u
 
@@ -44,7 +44,7 @@ export function createDeliverableImports({ services, imports }) {
       const { path, cwd } = await locate(actionUrl, signal)
       const { name } = fileKind(path)
       try {
-        await readDeliveredFile({ fs: services.fs?.(), cwd, path, signal })
+        await statDeliveredFile({ fs: services.fs?.(), cwd, path, signal })
         return { name, importable: true }
       } catch { return { name, importable: false } }
     },

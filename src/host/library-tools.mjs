@@ -6,7 +6,8 @@ import { randomBytes, randomUUID } from 'node:crypto'
 import { basename, extname } from 'node:path'
 import { checkedText, firstTitle } from './input.mjs'
 import { fileKind, readWorkspaceFile } from './workspace-file.mjs'
-import { planBookExport } from './media.mjs'
+import { estimateZip, planBookExport } from './media.mjs'
+import { ZIP_LIMIT } from './zip.mjs'
 
 export const ADD_TEXT_LIMIT = 20_000
 export const PAGE = 30
@@ -226,10 +227,11 @@ export function createLibraryTools({ library, jobs, imports, services = {} }) {
   async function confirmMake(proposal, session, signal, confirmation) {
     const { payload } = proposal
     const input = confirmation ? { ...payload.input, confirmation, planSubject: proposal.id } : payload.input
-    const queued = await jobs.enqueuePrepared(payload.chapters, input, signal, { priority: 0, session, planSubject: proposal.id })
-    const first = queued[0]
     const { input: _input, chapters, ...summary } = payload
-    await library.acceptProposal(proposal.id, session, { ...summary, chapters: chapters.length, job: first?.id ?? null, chapter: first?.chapter ?? null })
+    const queued = await jobs.enqueuePrepared(payload.chapters, input, signal, {
+      priority: 0, session, planSubject: proposal.id,
+      claim: { id: proposal.id, session, summary: { ...summary, chapters: chapters.length } },
+    })
     return queued
   }
 
@@ -283,6 +285,7 @@ export function createLibraryTools({ library, jobs, imports, services = {} }) {
           details: { ready: 0, total: plan.chapters.length, skipped: plan.skipped.slice(0, 10).map(item => ({ ordinal: item.row.ordinal, title: item.row.title, reason: item.reason })) },
         })
       }
+      if (estimateZip(plan, format, { mode, subtitles }) > ZIP_LIMIT) throw new Error('ZIP_TOO_LARGE')
       const query = new URLSearchParams({
         format, mode, subtitles, speakers: speakers ? '1' : '0',
         ...(from !== null ? { from: String(from) } : {}),

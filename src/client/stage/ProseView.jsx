@@ -34,9 +34,17 @@ function Paragraph({ line, span }) {
 }
 
 export function ProseView({ chapter, player, notify, onSeek, jumpAnchor, notes, openNotes }) {
-  const [tab, setTab] = useState(() => chapter?.editorial?.cleaned || chapter?.editorial?.removed?.length ? 'cleaned' : 'reader')
+  const preferredTab = chapter?.editorial?.cleaned || chapter?.editorial?.removed?.length ? 'cleaned' : 'reader'
+  const [tab, setTab] = useState(preferredTab)
   const [follow, setFollow] = useState(true)
   const [page, setPage] = useState(0)
+  const [seenChapter, setSeenChapter] = useState(chapter?.id ?? '')
+  if ((chapter?.id ?? '') !== seenChapter) {
+    setSeenChapter(chapter?.id ?? '')
+    setTab(preferredTab)
+    setFollow(true)
+    setPage(0)
+  }
   const linesRef = useRef(null)
   const playing = useSyncExternalStore(player.subscribe, player.getSnapshot)
   const preview = chapter?.cleanPreview

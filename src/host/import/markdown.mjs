@@ -22,10 +22,30 @@ function detectEncoding(bytes) {
   throw new Error('IMPORT_ENCODING_INVALID')
 }
 
+function stripInlineLinks(line) {
+  const out = []
+  for (let i = 0; i < line.length; i++) {
+    const image = line[i] === '!' && line[i + 1] === '['
+    if (line[i] !== '[' && !image) { out.push(line[i]); continue }
+    const labelAt = image ? i + 2 : i + 1
+    let close = line.indexOf(']', labelAt)
+    if (close < 0) {
+      out.push(line.slice(i))
+      break
+    }
+    if (line[close + 1] !== '(') { out.push(line[i]); continue }
+    const end = line.indexOf(')', close + 2)
+    if (end < 0) { out.push(line[i]); continue }
+    const label = line.slice(labelAt, close)
+    if (!image && !label) { out.push(line[i]); continue }
+    out.push(label)
+    i = end
+  }
+  return out.join('')
+}
+
 function stripMarkdownNoise(line) {
-  return line
-    .replace(/!\[([^\]]*)\]\([^)]*\)/gu, '$1')
-    .replace(/\[([^\]]+)\]\([^)]*\)/gu, '$1')
+  return stripInlineLinks(line)
     .replace(/<https?:\/\/[^>\s]+>/giu, '')
     .replace(/`([^`]+)`/gu, '$1')
     .replace(/^\s*(?:>\s*)+/u, '')
@@ -62,10 +82,12 @@ export function parseMarkdown(bytes, fallbackTitle, encoding, split = true) {
       offset += 1
       continue
     }
-    const h = /^(#{1,6})\s+(.+?)\s*#*\s*$/u.exec(trimmed)
+    const h = /^(#{1,6})\s+(.*)$/u.exec(trimmed)
     if (!inFence && h) {
+      let body = h[2].trimEnd()
+      if (body.endsWith('#')) body = body.replace(/(?:^|\s)#+$/u, '').trimEnd()
       const level = h[1].length
-      const headingText = stripMarkdownNoise(h[2]).trim()
+      const headingText = stripMarkdownNoise(body).trim()
       if (headingText) {
         if (level === 1 || level === 2) headings.push({ offset, tag: level === 1 ? 'h1' : 'h2' })
         lines.push(headingText)

@@ -231,7 +231,12 @@ export function apply(ctx) {
   const openWorkbench = () => { playback.cancel(); ctx.layout.selectPanel(PANEL) }
   const openConversation = () => { try { ctx.layout.selectPanel('conversation') } catch {} }
   ctx.effect(() => {
-    const open = () => { openWorkbench(); window.dispatchEvent(new Event('laivox-open-settings')) }
+    const open = () => {
+      globalThis.__laivoxOpenProduction = true
+      try { sessionStorage.setItem('laivox-open-production', '1') } catch { /* private mode has no storage */ }
+      openWorkbench()
+      window.dispatchEvent(new CustomEvent('laivox-open-settings', { detail: { production: true } }))
+    }
     window.addEventListener('laivox-request-settings', open)
     return () => window.removeEventListener('laivox-request-settings', open)
   })

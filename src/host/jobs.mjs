@@ -75,6 +75,7 @@ function retakeStored(row, part) {
 }
 
 export function createJobQueue({ library, editorial, llm, gatewayFor, errorCode, logger, synthesize = synthesizePart, edgeConcurrency = EDGE_CONCURRENCY, autoResumeWaits = EDGE_AUTO_RESUME_WAITS, transientWindow = LAIVOX_TRANSIENT_WINDOW }) {
+  let exportBusy = () => false
   let flight
   let dispatcher
   let claiming
@@ -430,7 +431,7 @@ export function createJobQueue({ library, editorial, llm, gatewayFor, errorCode,
     // pulls the first allowed unclaimed part at or after it forward. Parts
     // outside an only-range stay unclaimed so a later include can still take them.
     // A requeued slot is skipped while it cools down; it stays ahead of the cursor.
-    const coolingNow = slot => cooling.size > 0 && cooling.get(slot) > Date.now()
+    const coolingNow = (slot, now = Date.now()) => cooling.size > 0 && cooling.get(slot) > now
     function claim() {
       const focus = focusByJob.get(job.id)
       if (Number.isInteger(focus)) {
@@ -535,6 +536,7 @@ export function createJobQueue({ library, editorial, llm, gatewayFor, errorCode,
         }
         timing(part).synthesized = Date.now()
         try {
+          if (part.retake && exportBusy(chapter.book)) throw new Error('BOOK_EXPORTING')
           await library.putAudio(chapter.id, job.rev, part.key, stored, { replace: part.retake === true, writeId: part.retake ? part.localWriteId : null })
         } catch (error) {
           if (scoped.aborted || error?.message === 'AUDIO_LIMIT' || error?.message === 'VERSION_CONFLICT') throw error
@@ -603,9 +605,9 @@ export function createJobQueue({ library, editorial, llm, gatewayFor, errorCode,
         wakeTimer = setTimeout(() => { wakeAt = Infinity; wake() }, wait + 5)
         wakeTimer.unref?.()
       }
-      const rearm = () => {
+      const rearm = (now = Date.now()) => {
         const deadlines = pending.flatMap((entry, slot) => !claimed.has(slot) && cooling.has(slot) && permitted(entry[0]) ? [cooling.get(slot)] : [])
-        if (deadlines.length) requeued(Math.max(1, Math.min(...deadlines) - Date.now()))
+        if (deadlines.length) requeued(Math.max(1, Math.min(...deadlines) - now))
       }
       // Parts already switched to Edge (finish with Edge) keep Edge's own lane limit.
       const edgeParts = pending.some(([part]) => part.engine === 'edge')
@@ -616,19 +618,19 @@ export function createJobQueue({ library, editorial, llm, gatewayFor, errorCode,
       const unsubscribe = gateway?.client?.onLanesChange?.(wake) ?? (() => {})
       // A stop (pause, cancel, a failed cast) must also end a wait for new parts.
       signal.addEventListener('abort', wake, { once: true })
-      const takeable = () => pending.some((entry, slot) => !claimed.has(slot) && !coolingNow(slot) && permitted(entry[0]))
-      const cooled = () => pending.some((entry, slot) => !claimed.has(slot) && coolingNow(slot) && permitted(entry[0]))
+      const takeable = (now = Date.now()) => pending.some((entry, slot) => !claimed.has(slot) && !coolingNow(slot, now) && permitted(entry[0]))
+      const cooled = (now = Date.now()) => pending.some((entry, slot) => !claimed.has(slot) && coolingNow(slot, now) && permitted(entry[0]))
       try {
         for (;;) {
           if (signal.aborted) break
-          while (!failure && running.size < target() && takeable()) {
+          const now = Date.now()
+          while (!failure && running.size < target() && takeable(now)) {
             const run = lane(() => running.size > target()).catch(failWith).finally(() => { running.delete(run); wake() })
             running.add(run)
           }
           if (failure) break
-          // While the chapter is still being scripted, more parts are on their way.
-          if (!running.size && !takeable() && !cooled() && !open()) break
-          if (!running.size && !takeable()) rearm()
+          if (!running.size && !takeable(now) && !cooled(now) && !open()) break
+          if (!running.size && !takeable(now)) rearm(now)
           await new Promise(resolve => { wakeUp = resolve })
         }
         await Promise.allSettled([...running])
@@ -904,7 +906,11 @@ export function createJobQueue({ library, editorial, llm, gatewayFor, errorCode,
     }
     const receipt = receiptFor('start', input)
     const previous = await library.operation(receipt.id, receipt)
-    if (previous) return Promise.all(previous.map(id => library.job(id)))
+    if (previous) {
+      const jobs = await Promise.all(previous.map(id => library.job(id)))
+      if (jobs.some(job => !job)) throw new Error('JOB_NOT_FOUND')
+      return jobs
+    }
     const priority = Number.isSafeInteger(options.priority) ? options.priority : await library.reserveJobPriority()
     const { rows } = await prepare(ids, input)
     if (!Array.isArray(input.bases) || input.bases.length !== rows.length) throw new Error('INVALID_INPUT')
@@ -939,7 +945,11 @@ export function createJobQueue({ library, editorial, llm, gatewayFor, errorCode,
       }
     })
     signal?.throwIfAborted()
-    const result = await library.enqueue(entries, priority, receipt)
+    const claim = options.claim ? {
+      id: options.claim.id, session: options.claim.session,
+      payload: { ...options.claim.summary, job: entries[0]?.id ?? null, chapter: entries[0]?.chapter ?? null },
+    } : null
+    const result = await library.enqueue(entries, priority, receipt, claim)
     if (!result.replay) {
       const { jobs, woke } = await resumeMatchedPaused(result.jobs, entries, priority)
       if (woke || jobs.some((job, index) => job.id === entries[index].id)) await prefer(priority)
@@ -1130,6 +1140,7 @@ export function createJobQueue({ library, editorial, llm, gatewayFor, errorCode,
     enqueuePrepared,
     bulkTargets,
     cancelForBook,
+    bindExportGuard(isBusy) { exportBusy = typeof isBusy === 'function' ? isBusy : () => false },
     async enqueue(ids, input, signal) {
       if (input.mode !== undefined || input.operationId !== undefined) return enqueuePrepared(ids, input, signal)
       if (!Array.isArray(ids) || !ids.length || ids.length > 500) throw new Error('INVALID_INPUT')

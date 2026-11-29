@@ -129,10 +129,8 @@ function extractParagraphs(bytes, styleNames) {
   try { xml = utf8.decode(bytes) } catch { throw new Error('IMPORT_ENCODING_INVALID') }
   const paragraphs = []
   let depth = 0
-  let inParagraph = false
+  const stack = []
   let inText = false
-  let currentText = ''
-  let currentStyle = null
 
   const parser = new SaxesParser({ xmlns: true })
   parser.on('doctype', () => { throw new Error('DOCX_INVALID') })
@@ -140,31 +138,23 @@ function extractParagraphs(bytes, styleNames) {
   parser.on('opentag', tag => {
     depth++
     if (depth > 160) throw new Error('DOCX_INVALID')
-    if (tag.local === 'p' && !inParagraph) {
-      inParagraph = true
-      currentText = ''
-      currentStyle = null
-    } else if (inParagraph && tag.local === 'pStyle') {
-      currentStyle = tag.attributes.val?.value ?? tag.attributes['w:val']?.value ?? null
-    } else if (inParagraph && (tag.local === 't' || tag.local === 'delText')) {
-      if (tag.local === 't') inText = true
-    } else if (inParagraph && tag.local === 'tab') {
-      currentText += ' '
-    } else if (inParagraph && (tag.local === 'br' || tag.local === 'cr')) {
-      currentText += '\n'
-    }
+    if (tag.local === 'p') stack.push({ text: '', style: null })
+    else if (stack.length && tag.local === 'pStyle') {
+      stack.at(-1).style = tag.attributes.val?.value ?? tag.attributes['w:val']?.value ?? null
+    } else if (stack.length && tag.local === 't') inText = true
+    else if (stack.length && tag.local === 'tab') stack.at(-1).text += ' '
+    else if (stack.length && (tag.local === 'br' || tag.local === 'cr')) stack.at(-1).text += '\n'
   })
   parser.on('text', value => {
-    if (inParagraph && inText) currentText += value
+    if (stack.length && inText) stack.at(-1).text += value
   })
   parser.on('closetag', tag => {
     depth--
     if (tag.local === 't') inText = false
-    else if (tag.local === 'p' && inParagraph) {
-      const clean = currentText.replace(/\r\n?/g, '\n').trim()
-      if (clean) paragraphs.push({ text: clean, heading: headingTagFor(currentStyle, styleNames) })
-      inParagraph = false
-      inText = false
+    else if (tag.local === 'p' && stack.length) {
+      const current = stack.pop()
+      const clean = current.text.replace(/\r\n?/g, '\n').trim()
+      if (clean) paragraphs.push({ text: clean, heading: headingTagFor(current.style, styleNames) })
     }
   })
   parser.write(xml).close()

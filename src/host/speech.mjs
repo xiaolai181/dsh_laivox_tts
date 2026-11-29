@@ -66,10 +66,15 @@ export function createSpeechService({ synthesize, voices = async () => defaultSp
   // One synthesis at a time: parts of the newest reading first, lowest part first.
   function pump() {
     if (running || disposed) return
+    const activeIds = new Set()
+    for (const active of currents.values()) activeIds.add(active.id)
+    const rank = task => {
+      for (const id of task.speeches) if (activeIds.has(id)) return [0, task.n]
+      return [1, task.n]
+    }
     let next = null
     for (const task of tasks.values()) {
       if (task.started) continue
-      const rank = task => [task.speeches.has(current?.id) ? 0 : 1, task.n]
       if (!next) { next = task; continue }
       const [a, b] = [rank(task), rank(next)]
       if (a[0] < b[0] || (a[0] === b[0] && a[1] < b[1])) next = task

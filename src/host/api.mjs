@@ -7,7 +7,7 @@ import { modelDirectory, modelReasoning } from './editorial.mjs'
 import { modelUsageTotals } from './model-usage.mjs'
 import { collectBytes, IMPORT_LIMIT } from './import/index.mjs'
 import { checkedText, firstTitle, titleOf } from './input.mjs'
-import { mediaProjection, registerMediaRoutes } from './media.mjs'
+import { attachment, mediaProjection, registerMediaRoutes, sanitizeName } from './media.mjs'
 import { createMp3Encoder } from './mp3.mjs'
 import { segmentChapter, segmentVersion } from '../domain/segment.mjs'
 import { resolveGenerationOptions } from '../domain/workflow.mjs'
@@ -86,7 +86,7 @@ function sessionJob(job) {
   return { ...jobSummary(job), ...(typeof job.nextId === 'string' && job.nextId ? { nextId: job.nextId } : {}) }
 }
 
-export async function chapterAudioPlan(library, id, engine, mode, gatewayFor) {
+export async function chapterAudioPlan(library, id, engine, mode, gatewayFor, signal) {
   if (!['edge', 'laivox'].includes(engine) || !['reading', 'multi'].includes(mode)) throw new Error('INVALID_INPUT')
   const chapter = await library.chapter(id)
   if (!chapter) throw new Error('CHAPTER_NOT_FOUND')
@@ -116,9 +116,9 @@ export async function chapterAudioPlan(library, id, engine, mode, gatewayFor) {
   if (engine === 'laivox') {
     try {
       if (typeof gatewayFor !== 'function') return { status: 'needs-engine', reason: 'LAIVOX_KEY_REQUIRED' }
-      const session = await gatewayFor(undefined)
+      const session = await gatewayFor(undefined, signal)
       sessionAccount = session.account
-      catalog = await laivoxCatalog(session)
+      catalog = await laivoxCatalog(session, signal)
     } catch (error) {
       return { status: 'needs-engine', reason: errorCode(error) }
     }
@@ -241,6 +241,8 @@ export function registerAPI(ctx, { library, jobs, imports, chat, gatewayFor, key
     })
   }
   const media = registerMediaRoutes(route, library, mp3?.encodePcm, createMp3Encoder)
+  if (jobs && 'bindExportGuard' in jobs) jobs.bindExportGuard(book => media.busyBooks().includes(book))
+  if (snippets && 'bindExportGuard' in snippets) snippets.bindExportGuard(async (book, fn) => media.guardBook(book, fn))
   route('models', 'GET', request => modelDirectory(ctx.llm, { signal: request.signal }))
   route('models/reasoning', 'GET', async (request, params) => {
     const provider = params.get('provider')
@@ -318,11 +320,11 @@ export function registerAPI(ctx, { library, jobs, imports, chat, gatewayFor, key
       if (!page?.notes?.length || allNotes.length >= (page?.total ?? 0)) break
     }
     const md = formatNotesMarkdown(book.title, allNotes)
-    const ascii = book.title.replace(/[^\x20-\x7e]/gu, '_') || 'notes'
+    const name = `${sanitizeName(book.title, 'notes')}-笔记.md`
     return new Response(md, {
       headers: {
         'Content-Type': 'text/markdown; charset=utf-8',
-        'Content-Disposition': `attachment; filename="${ascii}-notes.md"; filename*=UTF-8''${encodeURIComponent(book.title + '-笔记.md')}`,
+        'Content-Disposition': attachment(name),
       },
     })
   })
@@ -353,7 +355,7 @@ export function registerAPI(ctx, { library, jobs, imports, chat, gatewayFor, key
   route('library/compact', 'POST', () => library.compact())
   route('chapter', 'GET', (_request, params) => chapterProjection(library, params.get('id'), params.get('job')))
   route('chapter/progress', 'GET', (_request, params) => chapterProjection(library, params.get('id'), params.get('job'), false))
-  route('chapter/audio-plan', 'GET', (_request, params) => chapterAudioPlan(library, params.get('id'), params.get('engine'), params.get('mode'), gatewayFor))
+  route('chapter/audio-plan', 'GET', (request, params) => chapterAudioPlan(library, params.get('id'), params.get('engine'), params.get('mode'), gatewayFor, request.signal))
   route('chapter/resume', 'GET', async (_request, params) => {
     const row = await library.chapterResume(params.get('id'))
     if (!row) throw new Error('CHAPTER_NOT_FOUND')
@@ -384,7 +386,10 @@ export function registerAPI(ctx, { library, jobs, imports, chat, gatewayFor, key
     idOf(body.chapter)
     const row = await library.chapterHeader(body.chapter)
     if (!row) throw new Error('CHAPTER_NOT_FOUND')
-    return production.save({ id: body.chapter, base: row,
+    const base = body.base && typeof body.base === 'object'
+      ? { rev: body.base.rev, rolesRev: body.base.rolesRev, editorialResultJob: body.base.editorialResultJob ?? null }
+      : row
+    return production.save({ id: body.chapter, base,
       patch: { roles: [{ id: body.role, voices: { [body.engine]: body.voice } }] } }, request.signal, true)
   })
   route('import/upload', 'POST', (request, params) => {
@@ -485,7 +490,28 @@ export function registerAPI(ctx, { library, jobs, imports, chat, gatewayFor, key
   })
   // Audio from earlier versions of a chapter: measure, then remove on request.
   route('storage/stale-audio', 'GET', () => library.staleAudio(false, media.busyBooks()))
-  route('storage/stale-audio/clear', 'POST', () => library.staleAudio(true, media.busyBooks()))
+  route('storage/stale-audio/clear', 'POST', async () => {
+    const preview = await library.staleAudio(false, [], { listBooks: true })
+    let bytes = 0
+    let chapters = 0
+    let skipped = preview.skipped ?? 0
+    const seen = new Set()
+    for (const book of preview.books ?? []) {
+      if (seen.has(book)) continue
+      seen.add(book)
+      try {
+        const part = await media.guardBook(book, () => library.staleAudio(true, [], { onlyBook: book }))
+        bytes += part.bytes
+        chapters += part.chapters
+        skipped += part.skipped
+      } catch (error) {
+        if (error?.message !== 'BOOK_EXPORTING') throw error
+        const held = await library.staleAudio(false, [], { onlyBook: book })
+        skipped += held.chapters
+      }
+    }
+    return { bytes, chapters, skipped }
+  })
   // Instant speech: accept a text, then serve its parts as MP3.
   route('speech/start', 'POST', (_request, _params, body) => speech.start({ text: body.text, voice: body.voice ?? undefined, session: session(body.session) || null, owner: typeof body.owner === 'string' ? body.owner : undefined }))
   route('speech/claim', 'POST', (_request, _params, body) => speech.claim(body.speechId, body.page))

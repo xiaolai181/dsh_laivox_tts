@@ -366,7 +366,7 @@ export function Shell({ player, navigation, memory, isPanelActive, useSessions, 
         run={async(id,action)=>{const result=await w.jobAction(id,action);bumpActivity(n=>n+1);return result}} close={closePanel} open={(chapter,job)=>nav({chapter,job})} openStorage={()=>scene.openSheet('settings','storage')}/>
     </Sheet>}
     {scene.sheet==='settings' && <Sheet title={t("设置")} close={closePanel}>{w.error && <p role="alert">{w.error}</p>}<SettingsSheet focus={scene.focus} w={w} space={books.value?.space} player={player}/></Sheet>}
-    {scene.sheet==='notes' && notesTarget?.book && <Sheet title={t("听书批注")} close={closePanel}><NotesSheet book={notesTarget.book} bookTitle={notesTarget.bookTitle} draftNote={notesTarget.draft} navigate={target => void nav(target)} close={closePanel} notify={notify} onChanged={() => void w.reloadNotes()}/></Sheet>}
+    {scene.sheet==='notes' && notesTarget?.book && <Sheet title={t("听书批注")} close={closePanel}><NotesSheet key={notesTarget.book || 'none'} book={notesTarget.book} bookTitle={notesTarget.bookTitle} draftNote={notesTarget.draft} navigate={target => void nav(target)} close={closePanel} notify={notify} onChanged={() => void w.reloadNotes()}/></Sheet>}
     {w.dialog?.kind==='plan' && <Sheet key="plan" title={t("制作单")} className="lv-sheet-plan" suspended={Boolean(scene.sheet)} close={()=>w.answer(null)}><PlanSheet dialog={w.dialog} answer={w.answer} narratorSetting={w.settings.values.laivoxNarratorDefault} account={w.keyInfo?.account}/></Sheet>}
     {w.dialog && w.dialog.kind!=='plan' && <Decision dialog={w.dialog} answer={w.answer} {...appearance}/>}
   </main>

@@ -67,41 +67,133 @@ function localPath(base, href) {
   return path
 }
 
+function safeZipEntryName(name) {
+  const clean = String(name ?? '').replaceAll('\\', '/')
+  if (!clean || clean.includes('\u0000') || clean.startsWith('/')) throw new Error('EPUB_PATH_INVALID')
+  const normalized = posix.normalize(clean)
+  if (!normalized || normalized === '..' || normalized.startsWith('../')) throw new Error('EPUB_PATH_INVALID')
+  return normalized
+}
+
+const textTypes = new Set(['application/xhtml+xml', 'text/html', 'application/x-dtbncx+xml', 'application/oebps-package+xml', 'text/xml', 'application/xml'])
+const documentExt = new Set(['.xhtml', '.html', '.htm', '.xml', '.ncx', '.opf'])
+
+function isDocument(path, mediaType) {
+  return documentExt.has(posix.extname(path).toLowerCase()) || textTypes.has(mediaType ?? '')
+}
+
+function zipFailure(error) {
+  const message = error?.message ?? ''
+  if (/encrypt/iu.test(message)) return new Error('EPUB_ENCRYPTED')
+  if (/too many bytes|uncompressed size/iu.test(message)) return new Error('IMPORT_TOO_LARGE')
+  return new Error('EPUB_INVALID')
+}
+
 function unpack(bytes, signal) {
   return new Promise((resolve, reject) => {
     yauzl.fromBuffer(Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength), { lazyEntries: true, strictFileNames: true }, (error, zip) => {
-      if (error) return reject(new Error('EPUB_INVALID'))
+      if (error) return reject(zipFailure(error))
       let active
+      let settled = false
       let total = 0
       const files = new Map()
+      const catalog = new Map()
       function fail(error) {
+        if (settled) return
+        settled = true
         active?.destroy()
         zip.close()
         signal?.removeEventListener('abort', abort)
-        reject(error)
+        reject(error instanceof Error ? error : new Error('EPUB_INVALID'))
       }
       const abort = () => fail(signal.reason)
-      zip.on('error', () => fail(new Error('EPUB_INVALID')))
-      zip.on('end', () => { signal?.removeEventListener('abort', abort); resolve(files) })
-      zip.on('entry', entry => {
-        if (entry.generalPurposeBitFlag & 1) return fail(new Error('EPUB_ENCRYPTED'))
-        if (entry.fileName.endsWith('/')) { zip.readEntry(); return }
-        if (entry.uncompressedSize > MAX_ENTRY || entry.uncompressedSize + total > ZIP_LIMIT || files.has(entry.fileName)) {
-          fail(new Error('IMPORT_TOO_LARGE')); return
-        }
-        total += entry.uncompressedSize
-        zip.openReadStream(entry, (error, stream) => {
-          if (error) return fail(new Error('EPUB_INVALID'))
-          active = stream
-          const chunks = []
-          stream.on('data', data => chunks.push(data))
-          stream.on('error', () => fail(new Error('EPUB_INVALID')))
-          stream.on('end', () => {
-            files.set(entry.fileName, Buffer.concat(chunks))
-            active = undefined
-            if (!signal?.aborted) zip.readEntry()
+      function readEntry(name) {
+        return new Promise((done, failed) => {
+          if (settled) return failed(new Error('EPUB_INVALID'))
+          const entry = catalog.get(name)
+          if (!entry || files.has(name)) return done(Boolean(entry))
+          if (entry.uncompressedSize > MAX_ENTRY) return failed(new Error('IMPORT_TOO_LARGE'))
+          zip.openReadStream(entry, (streamError, stream) => {
+            if (settled) { stream?.destroy(); return }
+            if (streamError) return failed(zipFailure(streamError))
+            active = stream
+            const chunks = []
+            let entryBytes = 0
+            stream.on('data', chunk => {
+              if (settled) return
+              entryBytes += chunk.byteLength
+              total += chunk.byteLength
+              if (entryBytes > MAX_ENTRY || total > ZIP_LIMIT) {
+                const tooLarge = new Error('IMPORT_TOO_LARGE')
+                fail(tooLarge)
+                failed(tooLarge)
+                return
+              }
+              chunks.push(chunk)
+            })
+            stream.on('error', err => {
+              if (settled) return
+              const error = zipFailure(err)
+              fail(error)
+              failed(error)
+            })
+            stream.on('end', () => {
+              if (settled) return
+              files.set(name, Buffer.concat(chunks))
+              active = undefined
+              done(true)
+            })
           })
         })
+      }
+      zip.on('error', err => fail(zipFailure(err)))
+      zip.on('end', () => {
+        void (async () => {
+          try {
+            await readEntry('META-INF/container.xml')
+            await readEntry('META-INF/encryption.xml')
+            const containerBytes = files.get('META-INF/container.xml')
+            if (containerBytes) {
+              const container = xmlTree(containerBytes, 'container')
+              const opf = localPath('', find(container, 'rootfile')[0]?.attr['full-path'])
+              await readEntry(opf)
+              const opfBytes = files.get(opf)
+              if (opfBytes) {
+                const packageNode = xmlTree(opfBytes, 'package').children[0]
+                const manifestNode = packageNode?.children.find(node => node.tag === 'manifest')
+                const spineNode = packageNode?.children.find(node => node.tag === 'spine')
+                const items = manifestNode?.children.filter(node => node.tag === 'item') ?? []
+                const base = posix.dirname(opf)
+                const spineIds = new Set((spineNode?.children ?? []).filter(item => item.tag === 'itemref').map(item => item.attr.idref))
+                for (const item of items) {
+                  if (settled) return
+                  const path = localPath(base, item.attr.href)
+                  const type = item.attr['media-type'] ?? ''
+                  const nav = (item.attr.properties ?? '').split(/\s+/u).includes('nav')
+                  const ncx = type === 'application/x-dtbncx+xml' || item.attr.id === spineNode?.attr.toc
+                  const inSpine = spineIds.has(item.attr.id)
+                  if (nav || ncx || (inSpine && isDocument(path, type))) await readEntry(path)
+                  else if (inSpine && !files.has(path)) files.set(path, Buffer.alloc(0))
+                }
+              }
+            }
+            if (settled) return
+            settled = true
+            signal?.removeEventListener('abort', abort)
+            zip.close()
+            resolve(files)
+          } catch (error) { fail(error) }
+        })()
+      })
+      zip.on('entry', entry => {
+        if (settled) return
+        if (entry.generalPurposeBitFlag & 0x41) return fail(new Error('EPUB_ENCRYPTED'))
+        let name
+        try { name = safeZipEntryName(entry.fileName) } catch (err) { return fail(err) }
+        if (entry.fileName.endsWith('/') || name.endsWith('/')) { zip.readEntry(); return }
+        if (catalog.has(name)) return fail(new Error('EPUB_INVALID'))
+        catalog.set(name, entry)
+        zip.readEntry()
       })
       if (signal?.aborted) return abort()
       if (zip.entryCount > 15_000) return fail(new Error('IMPORT_TOO_LARGE'))
