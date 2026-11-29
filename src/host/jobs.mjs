@@ -75,7 +75,7 @@ function retakeStored(row, part) {
 }
 
 export function createJobQueue({ library, editorial, llm, gatewayFor, errorCode, logger, synthesize = synthesizePart, edgeConcurrency = EDGE_CONCURRENCY, autoResumeWaits = EDGE_AUTO_RESUME_WAITS, transientWindow = LAIVOX_TRANSIENT_WINDOW }) {
-  let exportBusy = () => false
+  let guardBookExport = async (_book, run) => run()
   let flight
   let dispatcher
   let claiming
@@ -536,10 +536,11 @@ export function createJobQueue({ library, editorial, llm, gatewayFor, errorCode,
         }
         timing(part).synthesized = Date.now()
         try {
-          if (part.retake && exportBusy(chapter.book)) throw new Error('BOOK_EXPORTING')
-          await library.putAudio(chapter.id, job.rev, part.key, stored, { replace: part.retake === true, writeId: part.retake ? part.localWriteId : null })
+          const saveAudio = () => library.putAudio(chapter.id, job.rev, part.key, stored, { replace: part.retake === true, writeId: part.retake ? part.localWriteId : null })
+          if (part.retake) await guardBookExport(chapter.book, saveAudio)
+          else await saveAudio()
         } catch (error) {
-          if (scoped.aborted || error?.message === 'AUDIO_LIMIT' || error?.message === 'VERSION_CONFLICT') throw error
+          if (scoped.aborted || error?.message === 'BOOK_EXPORTING' || error?.message === 'AUDIO_LIMIT' || error?.message === 'VERSION_CONFLICT') throw error
           const existing = await library.audio(chapter.id, part.key)
           const kept = existing && (!part.retake || retakeStored(existing, part))
           if (!kept) throw error
@@ -1140,7 +1141,18 @@ export function createJobQueue({ library, editorial, llm, gatewayFor, errorCode,
     enqueuePrepared,
     bulkTargets,
     cancelForBook,
-    bindExportGuard(isBusy) { exportBusy = typeof isBusy === 'function' ? isBusy : () => false },
+    bindExportGuard(fn) {
+      if (typeof fn !== 'function') {
+        guardBookExport = async (_book, run) => run()
+        return
+      }
+      guardBookExport = fn.length >= 2
+        ? fn
+        : async (book, run) => {
+          if (fn(book)) throw new Error('BOOK_EXPORTING')
+          return run()
+        }
+    },
     async enqueue(ids, input, signal) {
       if (input.mode !== undefined || input.operationId !== undefined) return enqueuePrepared(ids, input, signal)
       if (!Array.isArray(ids) || !ids.length || ids.length > 500) throw new Error('INVALID_INPUT')

@@ -28,16 +28,27 @@ function stripInlineLinks(line) {
     const image = line[i] === '!' && line[i + 1] === '['
     if (line[i] !== '[' && !image) { out.push(line[i]); continue }
     const labelAt = image ? i + 2 : i + 1
-    let close = line.indexOf(']', labelAt)
+    const close = line.indexOf(']', labelAt)
     if (close < 0) {
       out.push(line.slice(i))
       break
     }
-    if (line[close + 1] !== '(') { out.push(line[i]); continue }
+    if (line[close + 1] !== '(') {
+      out.push(line.slice(i, close + 1))
+      i = close
+      continue
+    }
     const end = line.indexOf(')', close + 2)
-    if (end < 0) { out.push(line[i]); continue }
+    if (end < 0) {
+      out.push(line.slice(i))
+      break
+    }
     const label = line.slice(labelAt, close)
-    if (!image && !label) { out.push(line[i]); continue }
+    if (!image && !label) {
+      out.push(line.slice(i, close + 1))
+      i = close
+      continue
+    }
     out.push(label)
     i = end
   }

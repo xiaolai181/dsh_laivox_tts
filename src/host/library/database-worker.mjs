@@ -784,7 +784,7 @@ function searchBookContent({ book, query = '', roleName = '', limit = 40, allowS
         for (const line of lines) {
           if (!matchedRoles.has(line.roleId)) continue
           if (cleanQuery && !line.text.toLowerCase().includes(needleLower)) continue
-          const safeText = line.text.slice(0, Math.max(0, heardEnd - line.start))
+          const safeText = row.text.slice(line.start, Math.min(line.end, heardEnd)).trim()
           const queryInSafe = !cleanQuery || safeText.toLowerCase().includes(needleLower)
           const ahead = isAhead(line.start) || !queryInSafe
           const excerpt = !allowSpoilers && ahead ? '' : (allowSpoilers ? line.text : safeText).slice(0, 200)
@@ -808,7 +808,7 @@ function searchBookContent({ book, query = '', roleName = '', limit = 40, allowS
     let speaker = null
     if (row.editorial) {
       const editorial = parse(row.editorial)
-      const lines = extractSpeakerLines(visible, editorial, roleMap, visible.length, 500)
+      const lines = extractSpeakerLines(row.text, editorial, roleMap, visible.length, 500)
       const hitLine = lines.find(line => idx >= line.start && idx < line.end)
       if (hitLine) speaker = hitLine.speaker
     }

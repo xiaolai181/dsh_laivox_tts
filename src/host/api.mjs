@@ -241,7 +241,7 @@ export function registerAPI(ctx, { library, jobs, imports, chat, gatewayFor, key
     })
   }
   const media = registerMediaRoutes(route, library, mp3?.encodePcm, createMp3Encoder)
-  if (jobs && 'bindExportGuard' in jobs) jobs.bindExportGuard(book => media.busyBooks().includes(book))
+  if (jobs && 'bindExportGuard' in jobs) jobs.bindExportGuard((book, fn) => media.guardBook(book, fn))
   if (snippets && 'bindExportGuard' in snippets) snippets.bindExportGuard(async (book, fn) => media.guardBook(book, fn))
   route('models', 'GET', request => modelDirectory(ctx.llm, { signal: request.signal }))
   route('models/reasoning', 'GET', async (request, params) => {

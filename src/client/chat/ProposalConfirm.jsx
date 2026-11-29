@@ -3,7 +3,7 @@ import React, { useEffect, useRef, useState } from 'react'
 import { explain, get } from '../api.mjs'
 import { Icon } from '../components/Icon.jsx'
 import { modelIdentity, ModelOptions } from '../editorial/ModelOptions.jsx'
-import { makeSummary, proposalSummary } from './proposalConfirm.mjs'
+import { confirmButtonDisabled, makeSummary, proposalSummary } from './proposalConfirm.mjs'
 
 // A proposal under the reply, in the dock or on its tool card: a text to read
 // (laivox_propose, /laivox) or a production batch for a book (laivox_make).
@@ -109,7 +109,7 @@ function MakeConfirm({ proposal, session, actions, onSettled }) {
         {summary.engine === 'LaiVox' && <span className="lv-hmeta">{t("LaiVox（推荐 · 增值付费）· 消耗当前 Key 朗读额度 · 约 {v1} 字", { v1: summary.characters })}</span>}
         {summary.usesAi && model && <span className="lv-hmeta">{model}{requests == null ? '' : ' · ' + t('预计 {requests} 次常规请求', { requests })}</span>}</span>
       <span className="lv-hactions">
-        <button className="lv-hbtn lv-hprimary" disabled={busy || (!keyMissing && summary.usesAi && (!hosted.plan?.confirmation || hosted.pending))} onClick={() => { if (keyMissing) { requestSettings(); return } settle(async () => {
+        <button className="lv-hbtn lv-hprimary" disabled={confirmButtonDisabled({ busy, keyMissing, usesAi: summary.usesAi, hosted })} onClick={() => { if (keyMissing) { requestSettings(); return } settle(async () => {
           if (!summary.usesAi) return actions.confirm(session, proposal.id)
           if (!hosted.plan?.confirmation) return
           return actions.confirm(session, proposal.id, { confirmation: hosted.plan.confirmation })
@@ -199,6 +199,7 @@ function TextConfirm({ proposal, session, actions, onSettled }) {
   }
   const confirm = () => settle(async () => {
     if (!summary.usesAi) return actions.confirm(session, proposal.id, previewOptions)
+    if (!hosted.plan?.confirmation) return
     return actions.confirm(session, proposal.id, { ...(previewOptions ?? {}), confirmation: hosted.plan.confirmation })
   })
   const dismiss = () => settle(() => actions.dismiss(session, proposal.id))
@@ -210,7 +211,7 @@ function TextConfirm({ proposal, session, actions, onSettled }) {
         {proposal.engine === 'laivox' && <span className="lv-hmeta">{pitched === 'multi' ? t('推荐使用 LaiVox（增值付费）：按每句语气拟人演绎，消耗当前 Key 朗读额度') : t('推荐使用 LaiVox（增值付费）：拟人自然朗读，消耗当前 Key 朗读额度')}</span>}
         {summary.usesAi && model && <span className="lv-hmeta">{model}{requests == null ? '' : ' · ' + t('预计 {requests} 次常规请求', { requests })}</span>}</span>
       <span className="lv-hactions">
-        <button className="lv-hbtn lv-hprimary" disabled={busy || (open && text !== null && !text.trim()) || (summary.usesAi && (!hosted.plan?.confirmation || hosted.pending))} onClick={() => { if (keyMissing) { requestSettings(); return } confirm() }}>{busy ? t('正在加入…') : keyMissing ? t('先连接 LaiVox') : t('确认生成')}</button>
+        <button className="lv-hbtn lv-hprimary" disabled={confirmButtonDisabled({ busy, keyMissing, usesAi: summary.usesAi, hosted, emptyText: open && text !== null && !text.trim() })} onClick={() => { if (keyMissing) { requestSettings(); return } confirm() }}>{busy ? t('正在加入…') : keyMissing ? t('先连接 LaiVox') : t('确认生成')}</button>
         <button className="lv-hbtn" disabled={busy} onClick={dismiss}>{t("忽略")}</button>
         <button className="lv-hbtn" disabled={busy} aria-expanded={open} onClick={() => setOpen(value => !value)}>
           {open ? t('收起') : t('调整')}<Icon name={open ? 'ChevronUp' : 'ChevronDown'} size={14}/></button>

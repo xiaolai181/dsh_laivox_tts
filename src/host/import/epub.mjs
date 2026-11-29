@@ -167,11 +167,17 @@ function unpack(bytes, signal) {
                 const spineIds = new Set((spineNode?.children ?? []).filter(item => item.tag === 'itemref').map(item => item.attr.idref))
                 for (const item of items) {
                   if (settled) return
-                  const path = localPath(base, item.attr.href)
                   const type = item.attr['media-type'] ?? ''
                   const nav = (item.attr.properties ?? '').split(/\s+/u).includes('nav')
                   const ncx = type === 'application/x-dtbncx+xml' || item.attr.id === spineNode?.attr.toc
                   const inSpine = spineIds.has(item.attr.id)
+                  if (!nav && !ncx && !inSpine) continue
+                  let path
+                  try { path = localPath(base, item.attr.href) }
+                  catch (error) {
+                    if (!inSpine && error?.message === 'EPUB_PATH_INVALID') continue
+                    throw error
+                  }
                   if (nav || ncx || (inSpine && isDocument(path, type))) await readEntry(path)
                   else if (inSpine && !files.has(path)) files.set(path, Buffer.alloc(0))
                 }

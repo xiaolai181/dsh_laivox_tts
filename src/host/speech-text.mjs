@@ -149,6 +149,7 @@ function stripHtmlComments(text) {
 
 function stripSpokenLinks(text) {
   const out = []
+  let noParen = false
   for (let i = 0; i < text.length; i++) {
     const image = text[i] === '!' && text[i + 1] === '['
     if (text[i] !== '[' && !image) { out.push(text[i]); continue }
@@ -161,58 +162,96 @@ function stripSpokenLinks(text) {
     const label = text.slice(labelAt, close)
     const next = text[close + 1]
     if (next === '(') {
+      if (noParen) {
+        out.push(text.slice(i, close + 1))
+        i = close
+        continue
+      }
       const end = text.indexOf(')', close + 2)
-      if (end < 0) { out.push(text[i]); continue }
+      if (end < 0) {
+        noParen = true
+        out.push(text.slice(i, close + 1))
+        i = close
+        continue
+      }
       out.push(label)
       i = end
       continue
     }
     if (next === '[') {
       const end = text.indexOf(']', close + 2)
-      if (end < 0 || (!image && !label)) { out.push(text[i]); continue }
+      if (end < 0) {
+        out.push(text.slice(i))
+        break
+      }
+      if (!image && !label) {
+        out.push(text.slice(i, close + 1))
+        i = close
+        continue
+      }
       out.push(label)
       i = end
       continue
     }
-    out.push(text[i])
+    out.push(text.slice(i, close + 1))
+    i = close
   }
   return out.join('')
 }
 
 function stripWrappedMarks(text) {
   const tokens = ['**', '__', '~~']
-  let out = ''
+  const missed = { '**': -1, '__': -1, '~~': -1 }
+  const out = []
+  let lineEnd = -1
   for (let i = 0; i < text.length; i++) {
+    if (i >= lineEnd) {
+      const nl = text.indexOf('\n', i)
+      lineEnd = nl < 0 ? text.length : nl
+    }
     const token = tokens.find(item => text.startsWith(item, i))
-    if (!token) { out += text[i]; continue }
+    if (!token) { out.push(text[i]); continue }
+    if (missed[token] === lineEnd) { out.push(text[i]); continue }
     const from = i + token.length
-    const lineEnd = text.indexOf('\n', from)
-    const window = text.slice(from, lineEnd < 0 ? text.length : lineEnd)
-    const rel = window.indexOf(token)
-    if (rel <= 0) { out += text[i]; continue }
-    out += window.slice(0, rel)
-    i = from + rel + token.length - 1
+    const close = text.indexOf(token, from)
+    if (close < 0 || close >= lineEnd) {
+      missed[token] = lineEnd
+      out.push(text[i])
+      continue
+    }
+    if (close === from) { out.push(text[i]); continue }
+    out.push(text.slice(from, close))
+    i = close + token.length - 1
   }
-  return out
+  return out.join('')
 }
 
 function stripSingleMarks(text, mark) {
   const blocked = mark === '*' ? /[\w*]/u : /[\w_]/u
-  let out = ''
+  const out = []
+  let lineEnd = -1
+  let missedLineEnd = -1
   for (let i = 0; i < text.length; i++) {
+    if (i >= lineEnd) {
+      const nl = text.indexOf('\n', i)
+      lineEnd = nl < 0 ? text.length : nl
+    }
     const prev = i === 0 ? '' : text[i - 1]
     const next = text[i + 1]
-    if (text[i] !== mark || (i > 0 && blocked.test(prev)) || next == null || /\s/u.test(next)) { out += text[i]; continue }
-    const lineEnd = text.indexOf('\n', i + 1)
-    const window = text.slice(i + 1, lineEnd < 0 ? text.length : lineEnd)
-    const rel = window.indexOf(mark)
-    const afterIndex = i + 1 + rel + 1
-    const after = rel < 0 ? '' : text[afterIndex] ?? ''
-    if (rel <= 0 || /\w/u.test(after)) { out += text[i]; continue }
-    out += window.slice(0, rel)
-    i += rel + 1
+    if (text[i] !== mark || (i > 0 && blocked.test(prev)) || next == null || /\s/u.test(next)) { out.push(text[i]); continue }
+    if (missedLineEnd === lineEnd) { out.push(text[i]); continue }
+    const close = text.indexOf(mark, i + 1)
+    if (close < 0 || close >= lineEnd) {
+      missedLineEnd = lineEnd
+      out.push(text[i])
+      continue
+    }
+    const after = text[close + 1] ?? ''
+    if (close === i + 1 || /\w/u.test(after)) { out.push(text[i]); continue }
+    out.push(text.slice(i + 1, close))
+    i = close
   }
-  return out
+  return out.join('')
 }
 
 export function speakableText(markdown) {

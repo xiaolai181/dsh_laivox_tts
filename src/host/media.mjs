@@ -396,7 +396,7 @@ export function registerMediaRoutes(route, library, encodePcm = sharedEncodePcm,
     if (job.spec?.purpose !== 'generate' || !planComplete(job.progress)) throw new Error('AUDIO_INCOMPLETE')
     const { book } = await library.chapterHeader(job.chapter)
     const id = params.has('export') ? exportIdOf(params.get('export')) : null
-    if (id && exportCancels.has(id)) throw new Error('INVALID_INPUT')
+    if (id && (exportCancels.has(id) || exports.get(id)?.state === 'running')) throw new Error('INVALID_INPUT')
     const release = occupy({ book, chapter: job.chapter })
     // With an export id the page can follow the preparation (parts read so far)
     // through media/book/progress, as for a whole book. The response may only
@@ -519,7 +519,7 @@ export function registerMediaRoutes(route, library, encodePcm = sharedEncodePcm,
     const includeSpeaker = params.get('speakers') !== '0'
     const filter = parseSelectionFilter(params)
     const id = exportIdOf(params.get('export'))
-    if (exportCancels.has(id)) throw new Error('INVALID_INPUT')
+    if (exportCancels.has(id) || exports.get(id)?.state === 'running') throw new Error('INVALID_INPUT')
     const state = { state: 'running', done: 0, total: 0, bytes: 0, error: null }
     // Occupy first: a refused export must not leave a progress entry that stays
     // `running` forever.
