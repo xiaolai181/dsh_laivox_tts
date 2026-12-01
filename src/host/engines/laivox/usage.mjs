@@ -147,14 +147,32 @@ export function forgetPackCatalog() { catalogCache = null }
 export function packCatalogView(data) {
   const cents = Number(data?.amount_cents)
   if (data?.available !== true || data?.currency !== 'CNY' || !Number.isSafeInteger(cents) || cents <= 0) return { available: false }
-  return {
+  const windowDays = Number(data.window_days) > 0 ? Number(data.window_days) : 60
+  const tiers = Array.isArray(data.tiers)
+    ? data.tiers.flatMap(tier => {
+        const tCents = Number(tier?.amount_cents)
+        const tHours = Number(tier?.tts_hours) > 0 ? Number(tier.tts_hours) : Math.round((Number(tier?.tts_seconds) || 0) / 3600)
+        const tID = typeof tier?.id === 'string' ? tier.id.trim() : ''
+        if (!tID || !Number.isSafeInteger(tCents) || tCents <= 0 || !Number.isFinite(tHours) || tHours <= 0) return []
+        return [{
+          id: tID,
+          hours: tHours,
+          amountCents: tCents,
+          windowDays: Number(tier?.window_days) > 0 ? Number(tier.window_days) : windowDays,
+          default: tier?.default === true,
+        }]
+      })
+    : []
+  const view = {
     available: true,
     currency: 'CNY',
     amountCents: cents,
     hours: Number(data.tts_hours) > 0 ? Number(data.tts_hours) : Math.round((Number(data.tts_seconds) || 0) / 3600),
-    windowDays: Number(data.window_days) > 0 ? Number(data.window_days) : 60,
+    windowDays,
     thresholdPct: Number(data.renew_threshold_pct) > 0 ? Number(data.renew_threshold_pct) : 90,
   }
+  if (tiers.length > 0) view.tiers = tiers
+  return view
 }
 
 export async function laivoxHandoff(gatewayFor, signal, now = Date.now()) {

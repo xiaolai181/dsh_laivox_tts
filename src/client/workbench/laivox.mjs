@@ -1,7 +1,7 @@
 import { deferText, translate as t } from '../i18n/locale.mjs'
 import { get, post } from '../api.mjs'
 
-const PLAN_NAMES = { trial: '试用', basic: '基础版', pro: '进阶版', admin: '管理员', pack: '朗读时长包', none: '未开通' }
+const PLAN_NAMES = { trial: '试用', basic: '基础版', pro: 'Pro', admin: '管理员', pack: '朗读时长包', none: '未开通' }
 
 function shortTime(value) {
   const date = value ? new Date(value) : null
@@ -99,6 +99,16 @@ export function usageBlock(usage) {
 // The pack's price sentence for the settings card; no numbers when the price could not be read.
 export function packPriceLine(catalog) {
   if (!catalog?.available) return t('时长包价格暂时无法读取。')
+  const tiers = Array.isArray(catalog.tiers)
+    ? catalog.tiers.filter(tier => Number.isSafeInteger(tier?.amountCents) && tier.amountCents > 0 && Number(tier?.hours) > 0)
+    : []
+  if (tiers.length > 1) {
+    const min = tiers.reduce((best, tier) => (tier.amountCents < best.amountCents ? tier : best), tiers[0])
+    const hoursList = tiers.map(tier => String(tier.hours)).join(' / ')
+    return t("时长包 {v1} 起（{v2} 小时可选），购买后 {v3} 天内有效。用到 {v4}% 后可再买。", {
+      v1: '¥' + (min.amountCents / 100).toFixed(2), v2: hoursList, v3: catalog.windowDays, v4: catalog.thresholdPct,
+    })
+  }
   return t("时长包 {v1}，{v2} 小时朗读，购买后 {v3} 天内有效。用到 {v4}% 后可再买。", {
     v1: '¥' + (catalog.amountCents / 100).toFixed(2), v2: catalog.hours, v3: catalog.windowDays, v4: catalog.thresholdPct,
   })
