@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto'
 import { normalizeInstruct } from '../domain/voice-direction.mjs'
 import { ROLE_AGES } from '../domain/voice-assignment.mjs'
-import { dialogueMatches } from '../domain/segment.mjs'
+import { dialogueMatches, hasSpeakable } from '../domain/segment.mjs'
 import { alignLine, uncoveredSpeakable } from '../domain/script-lines.mjs'
 
 export const EMOTIONS = ['neutral', 'happy', 'sad', 'angry', 'afraid', 'tense', 'gentle']
@@ -213,7 +213,7 @@ export const EXTRACT = [
   '【说话人】',
   '1. 只有角色说出口的话，或明确的内心独白，归该角色。动作、神态、环境和“他说”“她问道”归 narrator。',
   '2. 没有写名字的引号对白不能标成 narrator。根据上一句动作或对话的另一方判断；不知道真名时新建“男人”“女人”“陌生人”。',
-  '3. 段首如果只是纯名字加冒号，丢掉这个名字，后面的话以及同一人紧接着说的后文都归这个人。名字后面还带着动作或修饰时，那半句（含冒号）归 narrator。',
+  '3. 段首 AAAA：BBBB。AAAA 只是纯名字、没有动作神态和环境时，丢掉这个名字，BBBB 以及同一人紧接着说的后文都归这个人；名字在 roles 里就用对应 ref，不在才新建。禁止把「审问者：姓名？」整句标成 narrator。AAAA 带动作则归旁白：这半句连冒号归 narrator，后面的话另成一条。',
   '4. 复用 roles 里的 ref。新角色先声明 {"ref":"new1","name":"角色名","gender":"female|male|","age":"child|teen|young|middle|elder|"}，最多 12 个。',
   '',
   '【正文与语气】',
@@ -306,22 +306,58 @@ function narrationInstruct(lines, at) {
   return before?.instruct || after?.instruct || '客观叙述，语气平稳。'
 }
 
-// Quote-free holes are the original narration the model skipped. Copy them back
-// as narrator lines. Only a quoted hole is worth another model request.
-function fillNarrationGaps(windowText, windowStart, lines) {
+// "叶文洁：我没走。" is a labeled turn. "雷志成压低了声音说：" is not: nothing speakable follows the colon.
+function colonTail(text) {
+  const match = /^([^\s，。！？；：、]{1,12})[：:][ \t]*([\s\S]*)$/u.exec(String(text ?? '').trim())
+  if (!match || !hasSpeakable(match[2])) return null
+  return { name: match[1].normalize('NFKC'), speech: match[2].trim() }
+}
+
+// A known role wins even when the name contains 问 or 说, as in 审问者.
+function labeledByRole(text, roles) {
+  const trimmed = String(text ?? '').trim()
+  let found = null
+  const seen = new Set()
+  for (const role of roles ?? []) {
+    if (!role || role.id === NARRATOR.id || seen.has(role.id)) continue
+    seen.add(role.id)
+    const name = roleName(role.name)
+    if (!name || [...name].length > 12 || !trimmed.startsWith(name)) continue
+    const rest = trimmed.slice(name.length).trimStart()
+    if (!/^[：:]/u.test(rest)) continue
+    const speech = rest.replace(/^[：:][ \t]*/u, '').trim()
+    if (!hasSpeakable(speech)) continue
+    if (!found || [...name].length > [...found.name].length) found = { role, name, speech }
+  }
+  return found
+}
+
+// Quote-free narration the model skipped is copied back as narrator. A line that
+// still says "名字：台词" goes back to the model. splitKnown is only for the pass
+// after that one repair: a known speaker is split instead of being read as narrator.
+function fillNarrationGaps(windowText, windowStart, lines, roles = [], splitKnown = false) {
   const local = line => ({ start: line.start - windowStart, end: line.end - windowStart })
   const gaps = uncoveredSpeakable(windowText, lines.map(local))
   const dialogue = []
   const next = [...lines]
   for (const gap of gaps) {
     const text = windowText.slice(gap.start, gap.end)
-    if (hasQuotedSpeech(text)) {
+    const labeled = labeledByRole(text, roles)
+    if (labeled && splitKnown) {
+      const start = windowStart + gap.start
+      next.push({
+        roleId: labeled.role.id, content: labeled.speech, source: text, start, end: windowStart + gap.end,
+        emotion: 'neutral', intensity: 0,
+      })
+      continue
+    }
+    if (labeled || hasQuotedSpeech(text) || colonTail(text)) {
       dialogue.push({ start: gap.start, end: gap.end, text })
       continue
     }
+    const start = windowStart + gap.start
     const spoken = text.replace(/^[「」『』“”\s]+/u, '').replace(/[「」『』“”\s]+$/u, '')
     if (!spoken) continue
-    const start = windowStart + gap.start
     const instruct = normalizeInstruct(narrationInstruct(next, start))
     next.push({
       roleId: NARRATOR.id, content: spoken, source: text, start, end: windowStart + gap.end,
@@ -332,11 +368,10 @@ function fillNarrationGaps(windowText, windowStart, lines) {
   return { lines: next, dialogue }
 }
 
-// A hole left inside a window that already succeeded. Quote-free text is copied
-// back here, so resume does not ask the model for it.
-export function narrationSlice(text, start) {
-  if (hasQuotedSpeech(text)) return null
-  const filled = fillNarrationGaps(text, start, [])
+// A hole inside a window that already succeeded. Only plain narration is copied
+// back here. A labeled or quoted hole returns null so the caller asks the model.
+export function narrationSlice(text, start, roles = []) {
+  const filled = fillNarrationGaps(text, start, [], roles, false)
   return filled.dialogue.length ? null : filled.lines
 }
 
@@ -356,8 +391,10 @@ export async function extractWindow(windowText, windowStart, bookRoles, context,
     if (error?.message === 'MODEL_OUTPUT_INVALID') return { truncated: true, lines: [], gaps: [], roles: [], complete: false }
     throw error
   }
-  const absorbed = fillNarrationGaps(windowText, windowStart, first.lines)
+  const knownRoles = [...bookRoles, ...first.roles]
+  const absorbed = fillNarrationGaps(windowText, windowStart, first.lines, knownRoles, false)
   if (!absorbed.dialogue.length) return { lines: absorbed.lines, roles: first.roles, gaps: [], complete: true, truncated: false }
+  const settle = (lines, roleList) => fillNarrationGaps(windowText, windowStart, lines, roleList, true)
   let repair
   try {
     repair = await request(EXTRACT + '\n' + REPAIR_EXTRACT, {
@@ -366,7 +403,8 @@ export async function extractWindow(windowText, windowStart, bookRoles, context,
     })
   } catch (error) {
     if (error?.message === 'MODEL_RESPONSE_TRUNCATED' || error?.message === 'MODEL_OUTPUT_INVALID') {
-      return { lines: absorbed.lines, roles: first.roles, gaps: absorbed.dialogue, complete: false, truncated: false }
+      const settled = settle(absorbed.lines, knownRoles)
+      return { lines: settled.lines, roles: first.roles, gaps: settled.dialogue, complete: settled.dialogue.length === 0, truncated: false }
     }
     throw error
   }
@@ -387,6 +425,6 @@ export async function extractWindow(windowText, windowStart, bookRoles, context,
     }
     for (const role of extra.roles) roles.set(role.id, role)
   }
-  const filled = fillNarrationGaps(windowText, windowStart, lines)
+  const filled = settle(lines, [...knownRoles, ...roles.values()])
   return { lines: filled.lines, roles: [...roles.values()], gaps: filled.dialogue, complete: filled.dialogue.length === 0, truncated: false }
 }

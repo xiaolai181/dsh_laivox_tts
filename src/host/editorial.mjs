@@ -497,8 +497,8 @@ export function createEditorialService(llm, library, {
           const context = doneLines.slice(-2).map(line => ({ source: line.source, roleName: names.get(line.roleId) ?? '' }))
           const knownIds = new Set(known.map(role => role.id))
           const nested = progress.windows.some(row => row !== item && row.state === 'done' && row.start <= item.start && row.end >= item.end)
-          const local = nested ? narrationSlice(item.text, item.start) : null
-          const output = local ? { lines: local, roles: [], truncated: false } : await extractWindow(item.text, item.start, known, context, (prompt, payload) => request(prompt, payload, index), withSeed(paletteFrom(progress.cast, known), progress.seed, knownIds), [NARRATOR, ...allRoles])
+          const local = nested ? narrationSlice(item.text, item.start, allRoles) : null
+          const output = local != null ? { lines: local, roles: [], truncated: false } : await extractWindow(item.text, item.start, known, context, (prompt, payload) => request(prompt, payload, index), withSeed(paletteFrom(progress.cast, known), progress.seed, knownIds), [NARRATOR, ...allRoles])
           if (output.truncated) {
             if ((item.splits ?? 0) >= 1) {
               item.state = 'gap'
