@@ -6,6 +6,14 @@ export const SCRIPT_VERSION = 3
 
 const openers = { '「': '」', '『': '』', '“': '”' }
 const bareName = /^[^\s，。！？；：、]{1,6}$/u
+const bareSpeakerTag = /^[^\s，。！？；：、]{1,6}[：:]$/u
+const spokenAttribution = /[说問问答道喊叫答叹嘆]/u
+
+// A chat label such as "林夏：" is not spoken. "他说：" still is: it names how the line was said.
+export function isBareSpeakerTag(text) {
+  const trimmed = String(text ?? '').trim()
+  return bareSpeakerTag.test(trimmed) && !spokenAttribution.test(trimmed)
+}
 
 function foldIndex(text) {
   const chars = []
@@ -270,7 +278,10 @@ export function uncoveredSpeakable(text, lines, removed = []) {
     }
     if (hole) gaps.push(hole)
   }
-  return gaps.filter(gap => hasSpeakable(body.slice(gap.start, gap.end))).map(gap => ({
+  return gaps.filter(gap => {
+    const slice = body.slice(gap.start, gap.end)
+    return hasSpeakable(slice) && !isBareSpeakerTag(slice)
+  }).map(gap => ({
     start: gap.start,
     end: gap.end,
     preview: [...body.slice(gap.start, gap.end)].slice(0, 20).join(''),

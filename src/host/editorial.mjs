@@ -7,7 +7,7 @@ import { voiceAssignments } from '../domain/voice-assignment.mjs'
 import { messageFor } from '../domain/messages.mjs'
 import { addModelUsage, normalizeModelUsage } from './model-usage.mjs'
 
-import { NARRATOR, extractWindow, recoverCastBatch } from './cast.mjs'
+import { NARRATOR, extractWindow, narrationSlice, recoverCastBatch } from './cast.mjs'
 import { EXTRACT_SCRIPT, partsFromLines, splitOversized, uncoveredSpeakable } from '../domain/script-lines.mjs'
 import { assertModelProviderReady, createStreamGate, MODEL_IDLE_MS, MODEL_TOTAL_MS, readModelStream } from './model-stream.mjs'
 
@@ -264,20 +264,26 @@ function editorialSignature(value) {
   return JSON.stringify([segmentVersion(value), removed, value.cast === true, annotations])
 }
 
+// A hole does not reopen the window that already produced lines. Resume asks only
+// for the missing slice. A window that never produced lines is that slice itself.
 export function reopenGappedWindows(progress) {
   if (progress?.script !== 'extract-v1' || !progress.gaps?.length || !Array.isArray(progress.windows)) return
-  const reopened = []
-  for (const item of progress.windows) {
-    if (progress.gaps.some(gap => item.start < gap.end && item.end > gap.start)) {
-      item.state = 'pending'
-      item.splits = 0
-      reopened.push(item)
+  const added = []
+  for (const gap of progress.gaps) {
+    if (!Number.isSafeInteger(gap?.start) || !Number.isSafeInteger(gap?.end) || gap.end <= gap.start) continue
+    if (progress.windows.some(item => item.state === 'pending' && item.start === gap.start && item.end === gap.end)) continue
+    const parent = progress.windows.find(item => item.start <= gap.start && item.end >= gap.end && typeof item.text === 'string')
+    if (!parent) continue
+    if (parent.state === 'gap' && parent.start === gap.start && parent.end === gap.end) {
+      parent.state = 'pending'
+      parent.splits = 0
+      continue
     }
+    const text = parent.text.slice(gap.start - parent.start, gap.end - parent.start)
+    if (!text) continue
+    added.push({ start: gap.start, end: gap.end, text, state: 'pending', splits: 0 })
   }
-  if (reopened.length) {
-    const inReopened = line => reopened.some(item => line.start < item.end && line.end > item.start)
-    progress.cast = (progress.cast ?? []).map(batch => (batch ?? []).filter(line => line && !inReopened(line))).filter(batch => batch.length)
-  }
+  progress.windows.push(...added)
   progress.gaps = []
 }
 
@@ -490,7 +496,9 @@ export function createEditorialService(llm, library, {
           names.set(NARRATOR.id, NARRATOR.name)
           const context = doneLines.slice(-2).map(line => ({ source: line.source, roleName: names.get(line.roleId) ?? '' }))
           const knownIds = new Set(known.map(role => role.id))
-          const output = await extractWindow(item.text, item.start, known, context, (prompt, payload) => request(prompt, payload, index), withSeed(paletteFrom(progress.cast, known), progress.seed, knownIds), [NARRATOR, ...allRoles])
+          const nested = progress.windows.some(row => row !== item && row.state === 'done' && row.start <= item.start && row.end >= item.end)
+          const local = nested ? narrationSlice(item.text, item.start) : null
+          const output = local ? { lines: local, roles: [], truncated: false } : await extractWindow(item.text, item.start, known, context, (prompt, payload) => request(prompt, payload, index), withSeed(paletteFrom(progress.cast, known), progress.seed, knownIds), [NARRATOR, ...allRoles])
           if (output.truncated) {
             if ((item.splits ?? 0) >= 1) {
               item.state = 'gap'

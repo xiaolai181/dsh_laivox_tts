@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto'
 import { normalizeInstruct } from '../domain/voice-direction.mjs'
 import { ROLE_AGES } from '../domain/voice-assignment.mjs'
+import { dialogueMatches } from '../domain/segment.mjs'
 import { alignLine, uncoveredSpeakable } from '../domain/script-lines.mjs'
 
 export const EMOTIONS = ['neutral', 'happy', 'sad', 'angry', 'afraid', 'tense', 'gentle']
@@ -289,6 +290,56 @@ export function extractResult(reply, windowText, windowStart, bookRoles, occupie
   return { lines, roles: [...added.values()] }
 }
 
+function hasQuotedSpeech(text) {
+  for (const _match of dialogueMatches(text)) return true
+  return false
+}
+
+function narrationInstruct(lines, at) {
+  let before = null
+  let after = null
+  for (const line of lines) {
+    if (line?.roleId !== NARRATOR.id || !line.instruct) continue
+    if (line.end <= at && (!before || line.end > before.end)) before = line
+    else if (line.start >= at && (!after || line.start < after.start)) after = line
+  }
+  return before?.instruct || after?.instruct || '客观叙述，语气平稳。'
+}
+
+// Quote-free holes are the original narration the model skipped. Copy them back
+// as narrator lines. Only a quoted hole is worth another model request.
+function fillNarrationGaps(windowText, windowStart, lines) {
+  const local = line => ({ start: line.start - windowStart, end: line.end - windowStart })
+  const gaps = uncoveredSpeakable(windowText, lines.map(local))
+  const dialogue = []
+  const next = [...lines]
+  for (const gap of gaps) {
+    const text = windowText.slice(gap.start, gap.end)
+    if (hasQuotedSpeech(text)) {
+      dialogue.push({ start: gap.start, end: gap.end, text })
+      continue
+    }
+    const spoken = text.replace(/^[「」『』“”\s]+/u, '').replace(/[「」『』“”\s]+$/u, '')
+    if (!spoken) continue
+    const start = windowStart + gap.start
+    const instruct = normalizeInstruct(narrationInstruct(next, start))
+    next.push({
+      roleId: NARRATOR.id, content: spoken, source: text, start, end: windowStart + gap.end,
+      emotion: 'neutral', intensity: 0, ...(instruct ? { instruct } : {}),
+    })
+  }
+  next.sort((a, b) => a.start - b.start || a.end - b.end)
+  return { lines: next, dialogue }
+}
+
+// A hole left inside a window that already succeeded. Quote-free text is copied
+// back here, so resume does not ask the model for it.
+export function narrationSlice(text, start) {
+  if (hasQuotedSpeech(text)) return null
+  const filled = fillNarrationGaps(text, start, [])
+  return filled.dialogue.length ? null : filled.lines
+}
+
 export async function extractWindow(windowText, windowStart, bookRoles, context, request, palette = { narrator: [], roles: [] }, lookupRoles = bookRoles) {
   const base = { roles: promptRoles(bookRoles), palette, context: Array.isArray(context) ? context.slice(-2) : [] }
   let reply
@@ -305,28 +356,26 @@ export async function extractWindow(windowText, windowStart, bookRoles, context,
     if (error?.message === 'MODEL_OUTPUT_INVALID') return { truncated: true, lines: [], gaps: [], roles: [], complete: false }
     throw error
   }
-  const local = line => ({ start: line.start - windowStart, end: line.end - windowStart })
-  let gaps = uncoveredSpeakable(windowText, first.lines.map(local))
-  if (!gaps.length) return { lines: first.lines, roles: first.roles, gaps: [], complete: true, truncated: false }
+  const absorbed = fillNarrationGaps(windowText, windowStart, first.lines)
+  if (!absorbed.dialogue.length) return { lines: absorbed.lines, roles: first.roles, gaps: [], complete: true, truncated: false }
   let repair
   try {
     repair = await request(EXTRACT + '\n' + REPAIR_EXTRACT, {
       ...base,
-      segments: gaps.map(gap => ({ start: windowStart + gap.start, text: windowText.slice(gap.start, gap.end) })),
+      segments: absorbed.dialogue.map(gap => ({ start: windowStart + gap.start, text: gap.text })),
     })
   } catch (error) {
     if (error?.message === 'MODEL_RESPONSE_TRUNCATED' || error?.message === 'MODEL_OUTPUT_INVALID') {
-      return { lines: first.lines, roles: first.roles, gaps, complete: false, truncated: false }
+      return { lines: absorbed.lines, roles: first.roles, gaps: absorbed.dialogue, complete: false, truncated: false }
     }
     throw error
   }
-  const lines = [...first.lines]
+  const lines = [...absorbed.lines]
   const roles = new Map(first.roles.map(role => [role.id, role]))
-  for (const gap of gaps) {
-    const text = windowText.slice(gap.start, gap.end)
+  for (const gap of absorbed.dialogue) {
     let extra
     try {
-      extra = extractResult(repair, text, windowStart + gap.start, [...bookRoles, ...first.roles], [], lookupRoles)
+      extra = extractResult(repair, gap.text, windowStart + gap.start, [...bookRoles, ...first.roles], [], lookupRoles)
     } catch (error) {
       if (error?.message === 'MODEL_OUTPUT_INVALID') continue
       throw error
@@ -338,7 +387,6 @@ export async function extractWindow(windowText, windowStart, bookRoles, context,
     }
     for (const role of extra.roles) roles.set(role.id, role)
   }
-  lines.sort((a, b) => a.start - b.start || a.end - b.end)
-  gaps = uncoveredSpeakable(windowText, lines.map(local))
-  return { lines, roles: [...roles.values()], gaps, complete: gaps.length === 0, truncated: false }
+  const filled = fillNarrationGaps(windowText, windowStart, lines)
+  return { lines: filled.lines, roles: [...roles.values()], gaps: filled.dialogue, complete: filled.dialogue.length === 0, truncated: false }
 }
