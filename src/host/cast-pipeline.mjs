@@ -9,8 +9,8 @@ import { speechParts } from './plan.mjs'
 // Grouping joins neighbouring segments greedily from left to right, so only the
 // last group of a prefix can still grow with the next batch: it is held back
 // until the chapter is complete. Every other group is final.
-export function planPrefix(prefix, final, { spec, roles, catalog, variant, version, rule }) {
-  const shaped = speechParts(prefix, spec)
+export function planPrefix(prefix, final, { spec, roles, catalog, variant, version, rule, speakText }) {
+  const shaped = speechParts(prefix, spec, { speakText, roles })
   const groups = final ? shaped.parts : shaped.parts.slice(0, -1)
   return { parts: groups.length ? chooseVoices(groups, roles, catalog, spec.engine, variant, { version, rule, narratorDefault: spec.laivoxNarratorDefault ?? null }) : [], skipped: shaped.skipped }
 }
@@ -18,8 +18,8 @@ export function planPrefix(prefix, final, { spec, roles, catalog, variant, versi
 // Every speakable segment of the finished chapter appears once, in order, across
 // the planned parts. Keys may differ only if a role's voice changed in between;
 // coverage must not.
-export function coversChapter(parts, prepared, spec) {
-  const expected = speechParts(prepared, spec).parts.flatMap(part => part.sourceIds)
+export function coversChapter(parts, prepared, spec, options) {
+  const expected = speechParts(prepared, spec, options).parts.flatMap(part => part.sourceIds)
   const actual = parts.flatMap(part => part.sourceIds ?? [])
   return expected.length === actual.length && expected.every((id, index) => id === actual[index])
 }

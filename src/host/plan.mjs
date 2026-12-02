@@ -1,13 +1,16 @@
 import { groupSpeech } from '../domain/segment.mjs'
+import { applySpokenParts } from '../domain/spoken-text.mjs'
 import { speakableParts } from '../domain/voice-assignment.mjs'
 import { chooseVoices } from './editorial.mjs'
 
 // The same post-process execute applies once prepare has returned segments.
-export function speechParts(prepared, spec) {
+export function speechParts(prepared, spec, options = {}) {
   let parts = speakableParts(prepared)
-  const skipped = prepared.length - parts.length
+  let skipped = prepared.length - parts.length
   if (spec.mode === 'reading') parts = parts.map(({ instruct: _instruct, ...part }) => ({ ...part, roleId: 'narrator', emotion: 'neutral', intensity: 0 }))
-  parts = groupSpeech(parts)
+  const spoken = applySpokenParts(parts, options)
+  skipped += spoken.skipped
+  parts = groupSpeech(spoken.parts)
   return { parts, skipped }
 }
 
@@ -18,8 +21,8 @@ export function planComplete(progress) {
   return Boolean(progress?.parts?.length) && !progress.partsOpen
 }
 
-export function toSynthesisParts(prepared, spec, version, roles, catalog, variant, rule) {
-  const shaped = speechParts(prepared, spec)
+export function toSynthesisParts(prepared, spec, version, roles, catalog, variant, rule, options = {}) {
+  const shaped = speechParts(prepared, spec, { ...options, roles: options.roles ?? roles })
   if (!shaped.parts.length) throw new Error('CHAPTER_EMPTY')
   return { skipped: shaped.skipped, parts: chooseVoices(shaped.parts, roles, catalog, spec.engine, variant, { version, rule, narratorDefault: spec.laivoxNarratorDefault ?? null }) }
 }

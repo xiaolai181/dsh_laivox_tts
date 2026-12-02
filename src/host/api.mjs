@@ -126,7 +126,7 @@ export async function chapterAudioPlan(library, id, engine, mode, gatewayFor, si
   try {
     const settings = engine === 'laivox' ? await library.settings() : null
     const narratorDefault = narratorDefaultFor(engine, sessionAccount, catalog, settings?.values?.laivoxNarratorDefault)
-    const planned = toSynthesisParts(plain.segments, narratorDefault ? { ...spec, laivoxNarratorDefault: narratorDefault } : spec, plain.version, roles, catalog, scriptVariant(chapter.text), chapter.voiceRule)
+    const planned = toSynthesisParts(plain.segments, narratorDefault ? { ...spec, laivoxNarratorDefault: narratorDefault } : spec, plain.version, roles, catalog, scriptVariant(chapter.text), chapter.voiceRule, { speakText: 'role-prefix-v1', roles })
     return { status: 'ok', rev: chapter.rev, parts: await mark(planned.parts) }
   } catch (error) {
     if (error.message === 'VOICE_UNAVAILABLE' || error.message === 'VOICE_CATALOG_EMPTY') return { status: 'voice-unavailable' }

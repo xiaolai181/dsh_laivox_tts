@@ -117,7 +117,11 @@ export function packPriceLine(catalog) {
 // Which allowance the saved key draws on, with what is left of the pack.
 export function ledgerLine(status) {
   if (!status) return ''
-  if (status.ledger !== 'pack') return t('当前 Key 使用会员的朗读额度（不占 AI 整理额度）。')
+  if (status.ledger !== 'pack') {
+    return status.accountState === 'trial'
+      ? t('当前 Key 使用账号的试用朗读额度（与浏览器扩展共用，不含 AI 整理）。')
+      : t('当前 Key 使用会员的朗读额度（不占 AI 整理额度）。')
+  }
   const pack = status.pack
   if (!pack?.active) return t('当前 Key 使用朗读时长包。')
   const until = shortDate(pack.endsAt)
@@ -132,7 +136,13 @@ export function deniedLine(status) {
     const head = refund ? t('时长包退款审核中，LaiVox 暂不可用；可以继续用 Edge。') : t('时长包未开通或已到期，LaiVox 暂不可用；可以继续用 Edge。')
     return status.membershipAvailable ? head + t('你的会员有效，可以在官网把这把 Key 改回使用会员额度。') : head
   }
-  const head = refund ? t('退款审核中，LaiVox 暂不可用；可以继续用 Edge。') : t('会员已到期，LaiVox 暂不可用；可以继续用 Edge。')
+  const head = refund
+    ? t('退款审核中，LaiVox 暂不可用；可以继续用 Edge。')
+    : status.accountState === 'trial_expired'
+      ? t('试用已结束，LaiVox 暂不可用；可以继续用 Edge。')
+      : status.accountState === 'trial_not_included'
+        ? t('此账号不含试用额度，LaiVox 暂不可用；可以继续用 Edge。')
+        : t('会员已到期，LaiVox 暂不可用；可以继续用 Edge。')
   return status.packAvailable ? head + t('你有可用的朗读时长包，可以在官网把这把 Key 改为使用时长包。') : head
 }
 

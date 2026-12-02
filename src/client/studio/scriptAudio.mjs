@@ -1,4 +1,6 @@
 import { groupSpeech, segmentChapter, segmentVersion } from '../../domain/segment.mjs'
+import { applySpokenParts } from '../../domain/spoken-text.mjs'
+import { speakableParts } from '../../domain/voice-assignment.mjs'
 
 const FIELDS = ['roleId', 'emotion', 'intensity', 'instruct']
 
@@ -9,6 +11,19 @@ export function scriptGroups(chapter, draft) {
   const segments = draft ? segmentChapter(chapter.text, source?.removed ?? [], version) : (chapter.script ?? segmentChapter(chapter.text ?? '', source?.removed ?? [], version))
   const annotations = source?.annotations ?? {}
   return groupSpeech(segments.map(part => ({ ...part, ...annotations[part.id] })))
+}
+
+export function synthGroups(chapter, draft, roles, mode) {
+  if (!chapter) return []
+  const source = draft ?? chapter.editorial
+  const version = segmentVersion(chapter.editorial)
+  const segments = draft
+    ? segmentChapter(chapter.text, source?.removed ?? [], version)
+    : (chapter.script ?? segmentChapter(chapter.text ?? '', source?.removed ?? [], version))
+  const annotations = source?.annotations ?? {}
+  let parts = speakableParts(segments.map(part => ({ ...part, ...annotations[part.id] })))
+  if (mode === 'reading') parts = parts.map(({ instruct: _instruct, ...part }) => ({ ...part, roleId: 'narrator', emotion: 'neutral', intensity: 0 }))
+  return groupSpeech(applySpokenParts(parts, { speakText: 'role-prefix-v1', roles }).parts)
 }
 
 export function rowChanged(part, annotations, saved) {

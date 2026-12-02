@@ -241,7 +241,9 @@ export function createJobQueue({ library, editorial, llm, gatewayFor, errorCode,
       // answers them with an empty stream, which used to pause the whole chapter.
       // Single-narrator reading ignores the cast, including any voice direction
       // left by an earlier multi-role script. speechParts keeps that order.
-      const shaped = speechParts(prepared, spec)
+      const bookRoles = await library.roles(chapter.book)
+      if (!progress.parts?.length) progress.speakText = 'role-prefix-v1'
+      const shaped = speechParts(prepared, spec, { speakText: progress.speakText, roles: bookRoles })
       progress.skipped = shaped.skipped
       if (!shaped.parts.length) throw new Error('CHAPTER_EMPTY')
       const variant = scriptVariant(chapter.text)
@@ -255,7 +257,7 @@ export function createJobQueue({ library, editorial, llm, gatewayFor, errorCode,
       // only for parts that still have no audio, and never for a retake.
       const inherited = INHERIT_ACCEPTED && !spec.retake && spec.engine === 'laivox'
         ? (await library.acceptedParts(chapter.id, job.id)).filter(part => !ready.has(part.key)) : []
-      progress.parts = keepAccepted(chooseVoices(shaped.parts, await library.roles(chapter.book), catalog, edgePlan ? 'edge' : spec.engine, variant,
+      progress.parts = keepAccepted(chooseVoices(shaped.parts, bookRoles, catalog, edgePlan ? 'edge' : spec.engine, variant,
         { version: progress.segmentVersion, rule: chapter.voiceRule, narratorDefault }), [...inherited, ...(progress.parts ?? [])])
       delete progress.partsOpen
       if (edgePlan && spec.engine !== 'edge') for (const part of progress.parts) part.engine = 'edge'
@@ -291,6 +293,7 @@ export function createJobQueue({ library, editorial, llm, gatewayFor, errorCode,
     const known = new Set(snapshot.map(role => role.id))
     const rolesNow = async () => [...snapshot, ...(await library.roles(chapter.book)).filter(role => !known.has(role.id))]
     progress.parts ??= []
+    if (!progress.parts.length) progress.speakText = 'role-prefix-v1'
     progress.partsOpen = true
     const ready = new Set((await library.audioKeys(chapter.id)).map(item => item.key))
     const inherited = INHERIT_ACCEPTED ? await library.acceptedParts(chapter.id, job.id) : []
@@ -299,7 +302,7 @@ export function createJobQueue({ library, editorial, llm, gatewayFor, errorCode,
     const pipeline = new AbortController()
     const scoped = AbortSignal.any([signal, pipeline.signal])
     async function extend(prefix, final) {
-      const planned = planPrefix(prefix, final, { spec: planSpec, roles: await rolesNow(), catalog, variant, version: progress.segmentVersion, rule: chapter.voiceRule })
+      const planned = planPrefix(prefix, final, { spec: planSpec, roles: await rolesNow(), catalog, variant, version: progress.segmentVersion, rule: chapter.voiceRule, speakText: progress.speakText })
       const mismatch = planned.parts.slice(0, progress.parts.length).findIndex((part, index) => part.key !== progress.parts[index].key)
       if (mismatch >= 0) logger?.warn?.('LaiVox job ' + job.id + ' plan differs from the parts already planned at ' + mismatch + '; keeping those')
       const added = planned.parts.slice(progress.parts.length)
@@ -329,7 +332,7 @@ export function createJobQueue({ library, editorial, llm, gatewayFor, errorCode,
       signal.throwIfAborted()
       const final = await extend(prepared, true)
       if (!progress.parts.length) throw new Error('CHAPTER_EMPTY')
-      if (!coversChapter(progress.parts, prepared, spec)) throw new Error('PLAN_MISMATCH')
+      if (!coversChapter(progress.parts, prepared, spec, { speakText: progress.speakText, roles: await rolesNow() })) throw new Error('PLAN_MISMATCH')
       progress.skipped = final.skipped
     } catch (error) {
       const cause = pipeline.signal.aborted ? pipeline.signal.reason : error

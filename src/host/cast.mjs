@@ -15,8 +15,9 @@ export const CAST = [
   '【说话人】',
   '1. 只有角色真正说出口的话（多在引号内）或明确的内心独白归角色；其余叙述、动作、神态、环境以及“他说”“她问道”等归属语一律用 narrator。',
   '2. 引号内的对白不得标为 narrator：没有提示语时，根据上下文（刚做完动作的人、对话的另一方）推断说话人；实在无法确定真名时，可新建“男人”“女人”“陌生人”等称呼角色。',
-  '3. 复用 roles 中已有的 ID；同一人物的别称复用同一个 ID，不要重复建角色。',
+  '3. 复用 roles 里已有角色的 ref（c1、c2 这种短编号）；旁白固定写 narrator。同一人物的别称复用同一个 ref，不要重复建角色。',
   '4. 新角色先在 roles 声明 {"ref":"new1","name":"角色名","gender":"female|male|","age":"child|teen|young|middle|elder|"}，最多 12 个，再在 items 中用 ref 引用。age 按原文线索判断年龄段：child 儿童，teen 少年，young 青年，middle 中年，elder 老年；没有线索时留空。没有新角色时 roles 为空数组。',
+  '5. 笔录、剧本或聊天里，段首如果只是纯角色名加冒号，instruct 只描述冒号后面真正说出的话。不要改写原文。',
   '',
   '【表演方式】每段给出 emotion、intensity、instruct：',
   '1. emotion 只能是 neutral,happy,sad,angry,afraid,tense,gentle 之一；intensity 只能是整数 0、1、2（0 平淡，1 明显，2 强烈）；neutral 时 intensity 必须为 0。',
@@ -27,8 +28,8 @@ export const CAST = [
   '6. 旁白的叙述基调没有实质变化时，必须逐字复用 palette.narrator 或本批已写过的旁白描述，不要为了变化而换措辞；基调确实转变时才写新描述，例如「客观叙述，语气平稳。」「节奏加快，透着紧张。」「语调放缓，带着感慨。」。这不是要求旁白单调，而是相同情绪用相同措辞。',
   '',
   '【输出】',
-  'items 每条用紧凑键以节省输出：s=segmentId，r=roleId，e=emotion，n=intensity，i=instruct。',
-  '每个输入 segmentId 恰好返回一条，保留原编号，禁止遗漏或重复。用 context 辅助判断，但只标注 segments。不确定说话人时用 narrator；不确定情绪时用 neutral、强度 0，instruct 写「自然叙述，语气平稳。」。只返回一个 JSON 对象，不要 Markdown 或任何说明文字。',
+  'items 每条用紧凑键以节省输出：s=segmentId，r=角色 ref（已知角色用 c1、c2，旁白用 narrator，新角色用 new1），e=emotion，n=intensity，i=instruct，a=该段原文前 8 个字。',
+  '每个输入 segmentId 恰好返回一条，保留原编号，禁止遗漏或重复。用 context 辅助判断，但只标注 segments。引号内对白不确定说话人时，新建“男人”“女人”“陌生人”这类称呼，不得用 narrator。没有引号、也看不出是内心独白的叙述、动作、环境，才用 narrator。不确定情绪时用 neutral、强度 0。旁白的 instruct 写「自然叙述，语气平稳。」；对白的 instruct 写「自然交谈，语速适中。」。只返回一个 JSON 对象，不要 Markdown 或任何说明文字。',
   '示例 {"roles":[{"ref":"new1","name":"林月","gender":"female","age":"young"}],"items":[{"s":41,"r":"narrator","e":"neutral","n":0,"i":"客观叙述，语气平稳。"},{"s":42,"r":"new1","e":"tense","n":1,"i":"压低嗓音，带着警惕。"}]}',
 ].join('\n')
 const REPAIR = '本次只输出当前 segments 列出的 ID。先核对 ID 的数量和范围，再给出完整 JSON。不要解释或添加 Markdown。'
@@ -40,12 +41,48 @@ function integer(value) {
 
 const roleName = value => typeof value === 'string' ? value.normalize('NFKC').trim() : ''
 const roleKey = value => roleName(value).toLowerCase()
+const foldAnchor = value => String(value ?? '').normalize('NFKC').replace(/\s+/gu, '')
+
+function anchorMatches(text, anchor) {
+  if (anchor === undefined || anchor === null || anchor === '') return true
+  if (typeof anchor !== 'string') return false
+  return foldAnchor(anchor) === foldAnchor([...text].slice(0, 8).join(''))
+}
+
+function roleRefs(bookRoles) {
+  const byRef = new Map()
+  let count = 0
+  for (const role of bookRoles) {
+    if (!role || role.id === NARRATOR.id) continue
+    count += 1
+    byRef.set('c' + count, role)
+  }
+  return byRef
+}
+
+function promptRoles(bookRoles) {
+  const refs = roleRefs(bookRoles)
+  const listed = []
+  for (const role of bookRoles) {
+    if (!role) continue
+    if (role.id === NARRATOR.id) {
+      listed.push({ id: NARRATOR.id, name: role.name, gender: role.gender || '' })
+      continue
+    }
+    const ref = [...refs.entries()].find(([, known]) => known === role)?.[0]
+    if (!ref) continue
+    listed.push({ ref, name: role.name, gender: role.gender || '', ...(role.age ? { age: role.age } : {}) })
+  }
+  return listed
+}
 
 function castResult(value, segments, bookRoles) {
   if (!Array.isArray(value?.items) || (value.roles !== undefined && (!Array.isArray(value.roles) || value.roles.length > 12))) {
     throw new Error('MODEL_OUTPUT_INVALID')
   }
   const roles = new Map(bookRoles.map(role => [role.id, role]))
+  const byRef = roleRefs(bookRoles)
+  const bySegment = new Map(segments.map(segment => [segment.id, segment]))
   const names = Map.groupBy(bookRoles, role => roleKey(role.name))
   names.set('narrator', [NARRATOR])
   const knownName = value => {
@@ -73,6 +110,7 @@ function castResult(value, segments, bookRoles) {
   for (const row of value.items) {
     const id = integer(row?.s ?? row?.segmentId ?? row?.id)
     if (!valid.has(id)) continue
+    if (!anchorMatches(bySegment.get(id).text, row?.a)) continue
     if (seen.has(id)) {
       accepted.delete(id)
       continue
@@ -81,7 +119,8 @@ function castResult(value, segments, bookRoles) {
     // Compact keys (s/r/e/n/i) first; long keys stay accepted for older replies.
     const roleValue = row.r ?? row.roleId
     const ref = typeof roleValue === 'string' ? roleValue.trim() : ''
-    const role = roles.get(ref) ?? proposed.get(ref.toLowerCase()) ?? knownName(ref)
+    const token = ref.toLowerCase()
+    const role = byRef.get(token) ?? roles.get(ref) ?? proposed.get(token) ?? knownName(ref)
     if (!role) continue
     // Only the speaker decides whether a row is usable. A malformed emotion or
     // direction degrades to neutral / no direction instead of costing a repair request.
@@ -106,16 +145,27 @@ export async function recoverCastBatch(group, bookRoles, context, request, palet
   let remaining = REQUESTS_PER_BATCH
   let failure = 'MODEL_CAST_INCOMPLETE'
 
+  function neighbor(part) {
+    if (!part) return null
+    const item = items.get(part.id)
+    const role = item ? known.get(item.roleId) : undefined
+    return { text: part.text, roleName: role?.name ?? '' }
+  }
+
   async function complete(segments, repair) {
     if (!remaining) throw new Error(failure)
     remaining--
-    const start = group.indexOf(segments[0])
-    const contextLines = start > 0 ? [...context, ...group.slice(Math.max(0, start - 2), start).map(part => part.text)].slice(-2) : context
+    const contextLines = Array.isArray(context) ? context.slice(-2) : []
     try {
       const roles = [...known.values()]
       const reply = await request(repair ? CAST + '\n' + REPAIR : CAST, {
-        roles: roles.map(({ id, name, gender, age }) => ({ id, name, gender, ...(age ? { age } : {}) })),
-        palette, context: contextLines, segments: segments.map(({ id, text }) => ({ segmentId: id, text })),
+        roles: promptRoles(roles),
+        palette, context: contextLines, segments: segments.map(part => {
+          const body = { segmentId: part.id, text: part.text }
+          if (!repair) return body
+          const index = group.indexOf(part)
+          return { ...body, before: neighbor(group[index - 1]), after: neighbor(group[index + 1]) }
+        }),
       })
       for (const { item, role } of castResult(reply, segments, roles).values()) {
         items.set(item.id, item)

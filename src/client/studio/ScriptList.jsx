@@ -11,7 +11,9 @@ import { groupSpeech, segmentChapter, segmentVersion } from '../../domain/segmen
 import { explain, get, post, url } from '../api.mjs'
 import { startExcerptDownload } from '../workbench/downloads.mjs'
 import { chapterRoles } from '../workbench/state.mjs'
-import { excerptSelection, rowAudio, rowChanged, rowQueued, rowRetakeState } from './scriptAudio.mjs'
+import { excerptSelection, rowAudio, rowChanged, rowQueued, rowRetakeState, synthGroups } from './scriptAudio.mjs'
+import { stripSpeakerPrefix } from '../../domain/spoken-text.mjs'
+import { edgeDeliveryNote } from '../workbench/enginePitch.mjs'
 import { productionView } from '../workbench/productionView.mjs'
 import { previewChannel } from '../player/previewChannel.mjs'
 import { rovingIndex } from './roving.mjs'
@@ -21,6 +23,16 @@ import { useVoiceDirectory, VoicePicker } from '../editorial/VoicePicker.jsx'
 import { effectiveVoices, narratorDefaultFor } from './voiceLabels.mjs'
 
 const labels = { neutral: '平静', happy: '喜悦', sad: '悲伤', angry: '愤怒', afraid: '害怕', tense: '紧张', gentle: '温柔' }
+
+function spokenLine(part, next, roleIds) {
+  const own = part.roleId !== 'narrator' ? stripSpeakerPrefix(part.text, roleIds.get(part.roleId)?.name) : null
+  const tag = part.roleId === 'narrator' && next && next.roleId !== 'narrator' && next.line === part.line && next.start === part.end
+    ? stripSpeakerPrefix(part.text, roleIds.get(next.roleId)?.name) : null
+  const mark = own?.stripped ? own : tag?.stripped && tag.text === '' ? tag : null
+  if (!mark) return part.text
+  const prefix = part.text.slice(0, mark.offset)
+  return <>{prefix ? <span aria-label={t('这个名字不会被朗读')}>{prefix}</span> : null}{mark.text}</>
+}
 export function ScriptList({ chapter, roles, draft, setDraft, stale, textDirty, notify, busy, player, newRole, options, generate, jobAction, actions, openSettings, openRoles, openDay, packPage, onPreparePack, focus, onFocusApplied, pendingCount = 0, confirmSave, saveVoice, narratorSetting, keyInfo }) {
   const listRef = useRef(null)
   const [roleFilter, setRoleFilter] = useState('')
@@ -267,7 +279,8 @@ export function ScriptList({ chapter, roles, draft, setDraft, stale, textDirty, 
   }
   const canExcerpt = Boolean(chapter.playbackJob?.id && chapter.media?.some(m => m.ready) && selection.size > 0)
   return <section className="lv-editor" aria-label={t("角色与台词")}>
-    <div className="lv-heading"><small>{groups.length}{" " + t("段 · 按当前模式：")}{mode === 'multi' ? t('多角色演绎') : t('单人朗读')} · {draft ? t('修改尚未保存') : t('点击「调整」编辑配音')}{plan?.status === 'ok' ? t(" · 已合成 {v1} / {v2} 段", { v1: groups.filter(part => rowAudio(part, plan).audio === 'ready' && !rowChanged(part, state.annotations, chapter.editorial?.annotations)).length, v2: groups.length }) : ''}</small>
+    <div className="lv-heading"><small>{(chapter.media?.length || synthGroups(chapter, draft, roles, mode).length)}{" " + t("段 · 按当前模式：")}{mode === 'multi' ? t('多角色演绎') : t('单人朗读')} · {draft ? t('修改尚未保存') : t('点击「调整」编辑配音')}{plan?.status === 'ok' ? t(" · 已合成 {v1} / {v2} 段", { v1: groups.filter(part => rowAudio(part, plan).audio === 'ready' && !rowChanged(part, state.annotations, chapter.editorial?.annotations)).length, v2: groups.length }) : ''}</small>
+      {engine === 'edge' && mode === 'multi' && <small>{edgeDeliveryNote('multi')}</small>}
       {draft && <div className="lv-inline"><button disabled={busy} onClick={() => setDraft(null)}>{t("放弃台词草稿")}</button>
         {stale && <button onClick={() => navigator.clipboard.writeText(JSON.stringify(draft.annotations, null, 2))
           .then(() => notify(deferText(() => t('已复制台词标注草稿'))), () => notify(deferText(() => t('无法访问剪贴板。'))))}>{t("复制台词标注")}</button>}</div>}
@@ -304,7 +317,7 @@ export function ScriptList({ chapter, roles, draft, setDraft, stale, textDirty, 
         {selecting && <input className="lv-script-check" type="checkbox" aria-label={t("选择第 {v1} 段", { v1: number })} checked={selection.has(part.id)} onChange={e=>setSelection(current=>{const next=new Set(current);if(e.target.checked) next.add(part.id);else next.delete(part.id);return next})}/>}
         <div className="lv-script-who"><span>{number} · {speaker}</span><small>{part.intensity===2?t('强烈 · '):''}{t(labels[emotion] ?? labels.neutral)}</small><small>{lineVoice(roleId)}{canPickVoice(roleId) && <button type="button" className="lv-link" disabled={busy} onClick={() => setPicking(roleId)}>{t('换音色')}</button>}</small></div>
         <div className="lv-script-main">
-          <p>{part.text}</p>
+          <p>{spokenLine(part, groups[number], roleIds)}</p>
           <button className="lv-direction" onClick={()=>setEditing(part.id)}>{part.instruct ? '— '+part.instruct : t('旧版语气')}</button>
           {retakeError && <small className="lv-script-error" role="alert">{retakeError}</small>}
           {editing === part.id && <>

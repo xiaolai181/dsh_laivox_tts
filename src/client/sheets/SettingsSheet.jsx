@@ -451,7 +451,7 @@ function LaivoxCard({ keyInfo, packHref, packRequest, packIdentity, reloadKey, d
       <small>{keyInvalid ? t('Key 已失效') : statusUnavailable ? t('已保存') : t('已连接')}{masked ? '（' + masked + '）' : ''}</small>
       {expiry && <small>{expiry}</small>}
     </div>}
-    {!configured && <small>{t("LaiVox 为增值付费引擎：可使用单独购买的朗读时长包，或 LaiVox 会员在官网签发的 API Key。")}</small>}
+    {!configured && <small>{t("LaiVox 为增值付费引擎：可使用 LaiVox 会员、新注册账号的试用朗读额度，或单独购买的朗读时长包，在官网签发 API Key。")}</small>}
     {configured && <section className="lv-laivox-quota" aria-label={t('朗读额度')}>
       {status?.outdated && <small role="alert">{t("请更新插件后继续使用 LaiVox。")}</small>}
       {status && !denied && <small className="lv-metric-caption"><Icon name="AudioLines" size={15}/>

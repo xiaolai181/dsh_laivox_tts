@@ -40,6 +40,16 @@ const DEFAULT_WAIT_MS = 12 * 60_000
 const MAX_WAIT_MS = 20 * 60_000
 const DEADLINE_SLACK_MS = 90_000
 
+// The gateway task body. Emotion and intensity stay on the plugin: LaiVox speaks `instruct` only.
+export function taskSubmission(part, requestId, variant) {
+  return {
+    request_id: requestId, text: part.text, voice_id: part.voiceId, language: 'zh',
+    script_variant: variant, instruct: part.instruct,
+    // A retake asks the gateway for a new take instead of reusing the cached voice reference.
+    ...(part.retake ? { is_retry: true } : {}),
+  }
+}
+
 export class GatewayError extends Error {
   // details keeps only what the plugin shows or decides on (usage_day, min_version,
   // next_extra_at, reason, the key's ledger and whether the other ledger is usable); never the raw body.
@@ -62,7 +72,7 @@ function retryAfterSeconds(response, data) {
 
 function pickDetails(data) {
   const details = {}
-  for (const name of ['usage_day', 'min_version', 'next_extra_at', 'reason', 'concurrency', 'ledger', 'membership_available', 'pack_available']) {
+  for (const name of ['usage_day', 'min_version', 'next_extra_at', 'reason', 'concurrency', 'ledger', 'membership_available', 'pack_available', 'account_state']) {
     if (data?.[name] !== undefined) details[name] = data[name]
   }
   return details
@@ -267,12 +277,7 @@ export function createGateway(key, { onAuthFailure, hints = {} } = {}) {
       return readLimited(response, MAX_PREVIEW_BYTES, 'VOICE_PREVIEW_NOT_FOUND')
     },
     async submit(part, requestId, variant, signal) {
-      const data = await request('/tasks', signal, {
-        request_id: requestId, text: part.text, voice_id: part.voiceId, language: 'zh',
-        script_variant: variant, instruct: part.instruct,
-        // A retake asks the gateway for a new take instead of reusing the cached voice reference.
-        ...(part.retake ? { is_retry: true } : {}),
-      })
+      const data = await request('/tasks', signal, taskSubmission(part, requestId, variant))
       remember(data)
       return data
     },

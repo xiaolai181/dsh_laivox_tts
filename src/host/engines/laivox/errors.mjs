@@ -57,7 +57,7 @@ export function laivoxErrorCode(error) {
   switch (classifyLaivox(error)) {
     case 'account': return error.details?.reason === 'suspended_shared' ? 'LAIVOX_KEY_SUSPENDED' : 'LAIVOX_KEY_INVALID'
     case 'held': return 'LAIVOX_KEY_HELD'
-    case 'quota': return 'LAIVOX_QUOTA'
+    case 'quota': return error.message === 'TRIAL_DAILY_CAPACITY_REACHED' ? 'LAIVOX_TRIAL_CAPACITY' : 'LAIVOX_QUOTA'
     case 'membership': return 'LAIVOX_MEMBERSHIP'
     case 'outdated': return 'LAIVOX_CLIENT_OUTDATED'
     case 'voice': return 'LAIVOX_VOICE_UNAVAILABLE'

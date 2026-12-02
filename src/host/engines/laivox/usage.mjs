@@ -150,6 +150,7 @@ export function laivoxStatusView({ account, status }) {
     // Older gateways send none of these: the key then counts as a membership key.
     ledger: ledgerOf(status?.ledger),
     membershipAvailable: status?.membership_available === true,
+    accountState: typeof status?.account_state === 'string' ? status.account_state : null,
     packAvailable: status?.pack_available === true,
     pack: packView(status?.pack),
     qqContact: qqContactView(status?.qq_contact),
