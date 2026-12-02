@@ -315,6 +315,7 @@ function LaivoxCard({ keyInfo, packHref, packRequest, packIdentity, reloadKey, d
   const [reading, setReading] = useState(null)
   const [loading, setLoading] = useState(false)
   const [opening, setOpening] = useState(false)
+  const [qqCopyFailed, setQqCopyFailed] = useState(false)
   const statusRequest = useRef(null)
   const loadRef = useRef(null)
   useEffect(() => {
@@ -442,6 +443,7 @@ function LaivoxCard({ keyInfo, packHref, packRequest, packIdentity, reloadKey, d
   const measured = !denied && usage && !usage.unlimited && ['active', 'provisional'].includes(usage.state) && Number.isFinite(usage.remainingPct)
   const breakdown = !denied && usage ? usageBreakdown(usage) : ''
   const keyInvalid = Boolean(current?.errorCode && INVALID_KEY_CODES.has(current.errorCode))
+  const showQQ = configured && status && !keyInvalid && status.qqContact && (getLanguage() === 'zh-CN' || getLanguage() === 'zh-Hant')
   const statusUnavailable = Boolean(current?.error && !keyInvalid && !status)
   return <form className={embedded ? 'lv-laivox-settings lv-laivox-embedded' : 'lv-card lv-laivox-settings'} onSubmit={saveKey}>
     {!embedded && <h3 id="lv-laivox">{!configured ? t('连接 LaiVox（推荐 · 增值付费）') : keyInvalid ? t('LaiVox Key 已失效') : t('LaiVox 已连接')}</h3>}
@@ -480,7 +482,8 @@ function LaivoxCard({ keyInfo, packHref, packRequest, packIdentity, reloadKey, d
       {current?.packCatalog?.available && <small className="lv-quota-pack-price">{packPriceLine(current.packCatalog)}</small>}
     </section>}
     {configured && accountId && !updatingKey && <NarratorDefault key={accountId + ':' + (keyInfo?.masked ?? '')} account={accountId} values={values} save={save}/>}
-    {configured ? <details>
+    {configured ? <>
+    <details>
       <summary>{t('管理 Key')}</summary>
       {accountId && <small className="lv-laivox-account-id">{account}</small>}
       <label>LaiVox API Key<input type="password" autoComplete="off" value={secret} disabled={updatingKey || opening}
@@ -489,7 +492,22 @@ function LaivoxCard({ keyInfo, packHref, packRequest, packIdentity, reloadKey, d
         <button disabled={!secret.trim() || updatingKey || opening}>{saving ? t('正在验证…') : t('保存 Key')}</button>
         <button type="button" className="lv-subtle" disabled={updatingKey || opening} onClick={clearKey}>{clearing ? t('正在清除…') : t('清除 Key')}</button>
       </div>
-    </details> : <>
+    </details>
+    {showQQ && <details className="lv-laivox-qq">
+      <summary>{t('QQ 交流与售后群')}</summary>
+      <small>{t('加群后可以咨询使用和付款问题。')}</small>
+      <div className="lv-laivox-qq-qr"><img src={status.qqContact.qrDataUrl} alt={t('QQ 群二维码')}/></div>
+      {status.qqContact.number && <div className="lv-inline">
+        <button type="button" className="lv-subtle" onClick={() => {
+          const number = status.qqContact.number
+          if (!navigator.clipboard?.writeText) { setQqCopyFailed(true); return }
+          navigator.clipboard.writeText(number).then(() => setQqCopyFailed(false), () => setQqCopyFailed(true))
+        }}>{t('复制群号')}</button>
+        {qqCopyFailed && <small>{t('复制失败，群号：')}{status.qqContact.number}</small>}
+      </div>}
+      <a href={status.qqContact.url} target="_blank" rel="noopener noreferrer">{t('打开 QQ 加群链接 ↗')}</a>
+    </details>}
+    </> : <>
       <label>LaiVox API Key<input type="password" autoComplete="off" value={secret} disabled={saving || clearing}
         placeholder="lvtts_…" onChange={event => setSecret(event.target.value)}/></label>
       <div className="lv-inline">

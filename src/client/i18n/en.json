@@ -1559,5 +1559,11 @@
   "正在准备音频内容…": "Preparing audio…",
   "问 AI 这一段": "Ask AI about this passage",
   "已复制防剧透提问上下文，切回对话粘贴即可向 AI 提问": "Spoiler-safe passage context copied. Switch to chat and paste to ask AI.",
-  "对话右侧栏「伴听视图」会共享当前播放器状态，方便边听边聊。": "The right sidebar Companion Player shares the active playback state while you chat."
+  "对话右侧栏「伴听视图」会共享当前播放器状态，方便边听边聊。": "The right sidebar Companion Player shares the active playback state while you chat.",
+  "QQ 交流与售后群": "QQ support group",
+  "加群后可以咨询使用和付款问题。": "Ask about using LaiVox or a payment.",
+  "QQ 群二维码": "QQ group QR code",
+  "复制群号": "Copy group number",
+  "复制失败，群号：": "Could not copy. Group number: ",
+  "打开 QQ 加群链接 ↗": "Open the QQ group link ↗"
 }

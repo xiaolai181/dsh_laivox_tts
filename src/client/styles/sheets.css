@@ -65,3 +65,5 @@
 .lv-job-detail[data-error] { color:var(--lv-warn); }
 .lv-job-detail code { color:var(--lv-ink-mute); font-size:11px; }
 .lv-queue-row[data-state=completed] .lv-job-progress small, .lv-queue-row[data-state=cancelled] .lv-job-progress small { color:var(--lv-ink-mute); }
+.lv-laivox-qq-qr { display:inline-block; background:#fff; padding:8px; border-radius:8px; line-height:0; }
+.lv-laivox-qq-qr img { display:block; width:200px; max-width:min(200px, 100%); height:auto; }

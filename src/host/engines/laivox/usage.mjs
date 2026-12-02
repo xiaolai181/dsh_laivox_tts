@@ -120,6 +120,23 @@ function packView(pack) {
 
 // Account and membership as the settings card shows them. Features missing from
 // an older gateway count as off, so their entry points stay hidden.
+const QQ_HOSTS = new Set(['qm.qq.com', 'qun.qq.com', 'jq.qq.com'])
+const QQ_QR = /^data:image\/png;base64,[A-Za-z0-9+/=]+$/
+
+export function qqContactView(raw) {
+  if (!raw || typeof raw !== 'object') return null
+  const urlText = typeof raw.url === 'string' ? raw.url.trim() : ''
+  const qr = typeof raw.qr_data_url === 'string' ? raw.qr_data_url : ''
+  if (!urlText || urlText.length > 2048 || !QQ_QR.test(qr) || qr.length > 65536) return null
+  let parsed
+  try { parsed = new URL(urlText) } catch { return null }
+  if (parsed.protocol !== 'https:' || parsed.username || parsed.password) return null
+  if (parsed.port && parsed.port !== '443') return null
+  if (!QQ_HOSTS.has(parsed.hostname.toLowerCase())) return null
+  const number = typeof raw.number === 'string' && /^\d{5,15}$/.test(raw.number.trim()) ? raw.number.trim() : ''
+  return { url: urlText, number, qrDataUrl: qr }
+}
+
 export function laivoxStatusView({ account, status }) {
   const features = status?.features ?? {}
   return {
@@ -135,6 +152,7 @@ export function laivoxStatusView({ account, status }) {
     membershipAvailable: status?.membership_available === true,
     packAvailable: status?.pack_available === true,
     pack: packView(status?.pack),
+    qqContact: qqContactView(status?.qq_contact),
   }
 }
 
