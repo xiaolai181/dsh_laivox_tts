@@ -7,8 +7,8 @@ import { voiceAssignments } from '../domain/voice-assignment.mjs'
 import { messageFor } from '../domain/messages.mjs'
 import { addModelUsage, normalizeModelUsage } from './model-usage.mjs'
 
-import { NARRATOR, extractRoster, extractWindow, narrationSlice, recoverCastBatch } from './cast.mjs'
-import { EXTRACT_SCRIPT, partsFromLines, splitOversized, uncoveredSpeakable } from '../domain/script-lines.mjs'
+import { NARRATOR, castHints, extractRoster, extractWindow, narrationSlice, recoverCastBatch } from './cast.mjs'
+import { partsFromLines, splitOversized, uncoveredSpeakable } from '../domain/script-lines.mjs'
 import { assertModelProviderReady, createStreamGate, MODEL_IDLE_MS, MODEL_TOTAL_MS, readModelStream } from './model-stream.mjs'
 
 export { EMOTIONS, NARRATOR } from './cast.mjs'
@@ -463,7 +463,7 @@ export function createEditorialService(llm, library, {
       }
       let annotations = {}
       let scriptLines = null
-      if (spec.cast && EXTRACT_SCRIPT && progress.script === 'extract-v1') {
+      if (spec.cast && progress.script === 'extract-v1') {
         progress.stage = 'scripting'
         const windowLimit = Number.isSafeInteger(extractChars) && extractChars > 0 ? extractChars : extractWindowChars(spec.selection)
         progress.windows ??= extractSourceWindows(chapter.text, removed, windowLimit).map(item => ({ ...item, state: 'pending', splits: 0 }))
@@ -566,6 +566,7 @@ export function createEditorialService(llm, library, {
         progress.castWindow ??= progress.cast?.length ? LEGACY_CAST_WINDOW
           : { chars: castWindow.chars, segments: castSegmentsFor(spec.selection, castWindow.segments) }
         const groups = windows(segments, progress.castWindow.chars, progress.castWindow.segments)
+        const hints = castHints(chapter.text, segments)
         progress.cast ??= []
         progress.castTotal = groups.length
         progress.stage = 'scripting'
@@ -598,6 +599,7 @@ export function createEditorialService(llm, library, {
             return { text: part.text, roleName: names.get(note?.roleId) ?? '' }
           })
           const spoken = group.filter(part => !isSeparator(part.text))
+            .map(part => (hints.has(part.id) ? { ...part, ...hints.get(part.id) } : part))
           signal.throwIfAborted()
           const request = async (prompt, payload) => {
             assertModelProviderReady(spec.selection?.provider, gate)

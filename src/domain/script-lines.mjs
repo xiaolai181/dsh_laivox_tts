@@ -1,7 +1,9 @@
 import { hasSpeakable, isSeparator, sourceLines } from './segment.mjs'
 import { stripSpeakerPrefix } from './spoken-text.mjs'
 
-export const EXTRACT_SCRIPT = true
+// New multi-role scripts only. A saved version 3 script and a job that already
+// started as extract-v1 keep working whatever this says.
+export const EXTRACT_SCRIPT = false
 export const SCRIPT_VERSION = 3
 
 const openers = { '「': '」', '『': '』', '“': '”' }

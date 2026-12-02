@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto'
 import { normalizeInstruct } from '../domain/voice-direction.mjs'
 import { ROLE_AGES } from '../domain/voice-assignment.mjs'
-import { dialogueMatches, hasSpeakable } from '../domain/segment.mjs'
+import { dialogueMatches, hasSpeakable, isSeparator, sourceLines } from '../domain/segment.mjs'
 import { alignLine, uncoveredSpeakable } from '../domain/script-lines.mjs'
 
 export const EMOTIONS = ['neutral', 'happy', 'sad', 'angry', 'afraid', 'tense', 'gentle']
@@ -20,6 +20,8 @@ export const CAST = [
   '3. 复用 roles 里已有角色的 ref（c1、c2 这种短编号）；旁白固定写 narrator。同一人物的别称复用同一个 ref，不要重复建角色。',
   '4. 新角色先在 roles 声明 {"ref":"new1","name":"角色名","gender":"female|male|","age":"child|teen|young|middle|elder|"}，最多 12 个，再在 items 中用 ref 引用。age 按原文线索判断年龄段：child 儿童，teen 少年，young 青年，middle 中年，elder 老年；没有线索时留空。没有新角色时 roles 为空数组。',
   '5. 笔录、剧本或聊天里，段首如果只是纯角色名加冒号，instruct 只描述冒号后面真正说出的话。不要改写原文。',
+  '6. segments 里带 "scene":true 的段，和上一段之间隔着分场符（如 ※※※、——），场景已经切换：从这一段起，没写名字的引号对白不要沿用分场前的说话人，按分场后的动作、称呼和对话双方重新判断。',
+  '7. 带 "cont":"X" 的段，和前一段同属一行以「X：」开头、没有引号的笔录或聊天，被切成了几段。X 只是纯名字时，这一段仍是 X 在说，继续标 X，不要改标 narrator；X 带动作或神态时忽略 cont，按第 1 条判断。',
   '',
   '【表演方式】每段给出 emotion、intensity、instruct：',
   '1. emotion 只能是 neutral,happy,sad,angry,afraid,tense,gentle 之一；intensity 只能是整数 0、1、2（0 平淡，1 明显，2 强烈）；neutral 时 intensity 必须为 0。',
@@ -31,7 +33,7 @@ export const CAST = [
   '',
   '【输出】',
   'items 每条用紧凑键以节省输出：s=segmentId，r=角色 ref（已知角色用 c1、c2，旁白用 narrator，新角色用 new1），e=emotion，n=intensity，i=instruct，a=该段原文去掉空白后的前 8 个字（不足 8 个字就写到段尾，标点照算，空白不算）。',
-  '每个输入 segmentId 恰好返回一条，保留原编号，禁止遗漏或重复。用 context 辅助判断，但只标注 segments。引号内对白不确定说话人时，新建“男人”“女人”“陌生人”这类称呼，不得用 narrator。没有引号、也看不出是内心独白的叙述、动作、环境，才用 narrator。不确定情绪时用 neutral、强度 0。旁白的 instruct 写「自然叙述，语气平稳。」；对白的 instruct 写「自然交谈，语速适中。」。只返回一个 JSON 对象，不要 Markdown 或任何说明文字。',
+  '每个输入 segmentId 恰好返回一条，保留原编号，禁止遗漏或重复。用 context 辅助判断，但只标注 segments。scene、cont 只是提示，不写进输出。引号内对白不确定说话人时，新建“男人”“女人”“陌生人”这类称呼，不得用 narrator。没有引号、也看不出是内心独白的叙述、动作、环境，才用 narrator。不确定情绪时用 neutral、强度 0。旁白的 instruct 写「自然叙述，语气平稳。」；对白的 instruct 写「自然交谈，语速适中。」。只返回一个 JSON 对象，不要 Markdown 或任何说明文字。',
   '示例输入 segments [{"segmentId":41,"text":"　　他走进了房间。"},{"segmentId":42,"text":"“快走，他们马上就到了！”"}]',
   '示例输出 {"roles":[{"ref":"new1","name":"林月","gender":"female","age":"young"}],"items":[{"s":41,"r":"narrator","e":"neutral","n":0,"i":"客观叙述，语气平稳。","a":"他走进了房间。"},{"s":42,"r":"new1","e":"tense","n":1,"i":"压低嗓音，带着警惕。","a":"“快走，他们马上"}]}',
 ].join('\n')
@@ -140,6 +142,38 @@ function castResult(value, segments, bookRoles, lookupRoles = bookRoles) {
   return accepted
 }
 
+const leadingName = /^\s*([^\s，。！？；：、]{1,6})[：:]/u
+const attributionEnd = /[说說問问答道喊叫叹嘆]$/u
+
+// Hints only; the model still decides the speaker.
+// scene: a separator or decorative line (kept, or removed by cleaning) lies between
+//        this part and the previous speakable part.
+// cont:  this part continues an unquoted "名字：" line the segmenter cut into pieces.
+export function castHints(text, segments) {
+  const lines = sourceLines(String(text ?? ''))
+  const breaks = new Array(lines.length + 1).fill(0)
+  for (let i = 0; i < lines.length; i++) {
+    const body = lines[i].text
+    breaks[i + 1] = breaks[i] + (body.trim() && (isSeparator(body) || !hasSpeakable(body)) ? 1 : 0)
+  }
+  const hints = new Map()
+  let previous = null
+  for (const part of segments) {
+    if (!hasSpeakable(part.text)) continue
+    const hint = {}
+    if (previous && Number.isInteger(part.line) && Number.isInteger(previous.line)
+      && breaks[part.line] - breaks[previous.line + 1] > 0) hint.scene = true
+    const line = lines[part.line]
+    if (previous?.line === part.line && line && part.start > line.start) {
+      const lead = leadingName.exec(line.text)
+      if (lead && !attributionEnd.test(lead[1]) && dialogueMatches(line.text).next().done) hint.cont = lead[1].normalize('NFKC')
+    }
+    if (hint.scene || hint.cont) hints.set(part.id, hint)
+    previous = part
+  }
+  return hints
+}
+
 // palette carries the directions already accepted in this chapter so the model
 // can reuse narrator wording verbatim and keep each speaker's tone continuous.
 export async function recoverCastBatch(group, bookRoles, context, request, palette = { narrator: [], roles: [] }, lookupRoles = bookRoles) {
@@ -171,7 +205,12 @@ export async function recoverCastBatch(group, bookRoles, context, request, palet
       const reply = await request(repair ? CAST + '\n' + REPAIR : CAST, {
         roles: promptRoles(roles),
         palette: promptPalette, context: contextLines, segments: segments.map(part => {
-          const body = { segmentId: part.id, text: part.text }
+          const body = {
+            segmentId: part.id,
+            text: part.text,
+            ...(part.scene ? { scene: true } : {}),
+            ...(part.cont ? { cont: part.cont } : {}),
+          }
           if (!repair) return body
           const index = group.indexOf(part)
           return { ...body, before: neighbor(group[index - 1]), after: neighbor(group[index + 1]) }
