@@ -60,7 +60,7 @@ export function PlanSheet({ dialog, answer, narratorSetting, account }) {
     {plan.needsModel && <div className="lv-plan-cost">
       {plan.aiPlan?.selection && <p>{modelIdentity(plan.aiPlan.selection)}</p>}
       <p>{t('预计 {requests} 次常规请求，使用 DSH 模型额度。', { requests: plan.estimate.requests })}
-        {plan.estimate.cast > 0 ? t('编剧每段可能再补写一次，通常不超过 {max} 次。', { max: plan.estimate.requests + plan.estimate.cast }) : ''}
+        {plan.estimate.cast > 0 ? t('编剧每段可能再选角一次、再补写一次，通常不超过 {max} 次。', { max: plan.estimate.requests + 2 * plan.estimate.cast }) : ''}
         {plan.estimate.provisional ? t('清洗完成后，编剧次数可能调整。') : ''}</p>
     </div>}
     <footer className="lv-inline lv-plan-actions">{dialog.choices.map(([value, label], index) =>

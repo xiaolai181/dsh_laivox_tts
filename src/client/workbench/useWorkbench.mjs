@@ -2,7 +2,7 @@ import { deferText, displayText, isDeferredText, translate as t } from '../i18n/
 import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from 'react'
 import { explain, formatBytes, get, post, url } from '../api.mjs'
 import { nextPollDelay } from './polling.mjs'
-import { rebaseScriptDraft } from '../../domain/script-lines.mjs'
+import { EXTRACT_SCRIPT, rebaseScriptDraft } from '../../domain/script-lines.mjs'
 import { chapterBase, clearLastChapter, dropRoleVoice, lastChapterKey, liftDraftBase, mergeProgress, mergeRoles, resolveRoleConflict, roleDraftUpdate } from './state.mjs'
 import { decideListen, runFollowListen } from '../player/listenPlan.mjs'
 import { KEEP_PREVIOUS_AUDIO } from '../../domain/production.mjs'
@@ -1133,7 +1133,7 @@ export function useWorkbench(player, navigation, memory) {
           }
           const estimate = hosted
             ? { requests: hosted.requests, provisional: hosted.provisional === true, clean: hosted.clean, cast: hosted.cast }
-            : estimateAiCalls({ cleanCharacters, castCharacters })
+            : estimateAiCalls({ cleanCharacters, castCharacters, extract: EXTRACT_SCRIPT })
           const modelName = hosted?.selection?.name ?? current.selection?.name ?? current.selection?.model ?? models?.[0]?.name ?? deferText(() => t('DSH 默认模型'))
           if (plan.needsModel || batch || showPlan) {
             const answer = await decide({ kind: 'plan', title: deferText(() => t('制作单')),

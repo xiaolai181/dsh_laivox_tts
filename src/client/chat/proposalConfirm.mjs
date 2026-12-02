@@ -1,4 +1,5 @@
 import { translate as t } from '../i18n/locale.mjs'
+import { EXTRACT_SCRIPT } from '../../domain/script-lines.mjs'
 import { estimateAiCalls } from '../../domain/ai.mjs'
 
 // One summary line for a proposal, shared by the tool card and the dock. It says
@@ -7,7 +8,7 @@ export function proposalSummary(proposal, edits = {}) {
   const characters = typeof edits.text === 'string' ? edits.text.length : Number(proposal?.characters) || 0
   const clean = edits.clean ?? proposal?.clean === true
   const cast = edits.cast ?? proposal?.cast === true
-  const { requests, maximum } = estimateAiCalls({ cleanCharacters: clean ? characters : 0, castCharacters: cast ? characters : 0 })
+  const { requests, maximum } = estimateAiCalls({ cleanCharacters: clean ? characters : 0, castCharacters: cast ? characters : 0, extract: EXTRACT_SCRIPT && cast })
   const engine = proposal?.engine === 'laivox' ? 'LaiVox' : 'Edge'
   const ai = clean || cast
   const steps = [clean ? t('AI 清洗') : '', cast ? t('AI 编剧') : ''].filter(Boolean).join(' + ')

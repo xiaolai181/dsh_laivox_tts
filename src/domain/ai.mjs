@@ -22,6 +22,7 @@ const batches = (characters, window) => (characters > 0 ? Math.ceil(characters /
 // 0.45 characters per output token leaves room for the per-line JSON fields.
 export const EXTRACT_OUTPUT_CEILING = 32768
 export const EXTRACT_WINDOW_MAX = 12000
+export const ROSTER_OUTPUT_CEILING = 4096
 
 export function extractOutputLimit(selection) {
   return Math.min(EXTRACT_OUTPUT_CEILING, selection?.maxTokens || 8192)
@@ -37,5 +38,5 @@ export function estimateAiCalls({ cleanCharacters = 0, castCharacters = 0, extra
   const cast = extract
     ? batches(castChars, windowChars || extractWindowChars({}))
     : Math.max(batches(castChars, CAST_WINDOW), batches(castChars, CAST_SEGMENTS * CHARS_PER_SEGMENT))
-  return { clean, cast, requests: clean + cast, maximum: clean + cast * (extract ? 2 : CAST_REPAIRS) }
+  return { clean, cast, requests: clean + cast, maximum: clean + cast * (extract ? 3 : CAST_REPAIRS) }
 }

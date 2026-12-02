@@ -1,13 +1,13 @@
 import { createHash } from 'node:crypto'
 import { isSeparator, sourceLines, segmentChapter, segmentVersion, SEGMENT_VERSION } from '../domain/segment.mjs'
 import { normalizeInstruct } from '../domain/voice-direction.mjs'
-import { CAST_SEGMENTS, CAST_WINDOW, CLEAN_WINDOW, extractOutputLimit, extractWindowChars } from '../domain/ai.mjs'
+import { CAST_SEGMENTS, CAST_WINDOW, CLEAN_WINDOW, ROSTER_OUTPUT_CEILING, extractOutputLimit, extractWindowChars } from '../domain/ai.mjs'
 import { batchWindows as windows, castOutputLimit, castSegmentsFor, extractSourceWindows } from '../domain/ai-batch.mjs'
 import { voiceAssignments } from '../domain/voice-assignment.mjs'
 import { messageFor } from '../domain/messages.mjs'
 import { addModelUsage, normalizeModelUsage } from './model-usage.mjs'
 
-import { NARRATOR, extractWindow, narrationSlice, recoverCastBatch } from './cast.mjs'
+import { NARRATOR, extractRoster, extractWindow, narrationSlice, recoverCastBatch } from './cast.mjs'
 import { EXTRACT_SCRIPT, partsFromLines, splitOversized, uncoveredSpeakable } from '../domain/script-lines.mjs'
 import { assertModelProviderReady, createStreamGate, MODEL_IDLE_MS, MODEL_TOTAL_MS, readModelStream } from './model-stream.mjs'
 
@@ -201,6 +201,18 @@ export function hintRoles(allRoles, chapterText, pinnedIds, limit = KNOWN_ROLE_H
   return chosen
 }
 
+function mergeRoster(narrator, hinted, roster) {
+  const seen = new Set()
+  const merged = []
+  for (const role of [narrator, ...(hinted ?? []), ...(roster ?? [])]) {
+    if (!role?.id || seen.has(role.id)) continue
+    seen.add(role.id)
+    const { evidence: _evidence, ...rest } = role
+    merged.push(role.id === narrator.id ? narrator : rest)
+  }
+  return merged
+}
+
 export function scriptSeed(previous, knownIds) {
   const narratorCounts = new Map()
   const seeded = Array.isArray(previous?.lines) && previous.lines.length ? previous.lines : Object.values(previous?.annotations ?? {})
@@ -277,6 +289,7 @@ export function reopenGappedWindows(progress) {
     if (parent.state === 'gap' && parent.start === gap.start && parent.end === gap.end) {
       parent.state = 'pending'
       parent.splits = 0
+      delete parent.roster
       continue
     }
     const text = parent.text.slice(gap.start - parent.start, gap.end - parent.start)
@@ -462,21 +475,23 @@ export function createEditorialService(llm, library, {
         await save()
         await rememberSeed(library, chapter, progress, save)
         await library.addRoles(chapter.book, [NARRATOR])
-        const request = async (prompt, payload, index) => {
+        const request = async (prompt, payload, index, options = {}) => {
+          const phase = options.phase ?? 'cast'
+          const limit = options.limit ?? extractOutputLimit(spec.selection)
           assertModelProviderReady(spec.selection?.provider, gate)
           progress.aiRequests = (progress.aiRequests ?? 0) + 1
           progress.aiChars = (progress.aiChars ?? 0) + (payload?.window?.text?.length ?? (payload?.segments ?? []).reduce((total, segment) => total + (segment.text?.length ?? 0), 0))
-          progress.aiDispatch = { phase: 'cast', index, provider: spec.selection?.provider ?? null }
+          progress.aiDispatch = { phase, index, provider: spec.selection?.provider ?? null }
           await save()
           signal.throwIfAborted()
           const started = Date.now()
           let seen
           try {
-            const value = await ask(llm, spec.selection, prompt, payload, signal, extractOutputLimit(spec.selection), { ...requestOptions, onUsage: usage => { seen = normalizeModelUsage(usage) } })
-            noteAttempt(progress, { phase: 'cast', batch: index, model: modelLabel(spec.selection), count: progress.aiRequests, ms: Date.now() - started, reason: 'stop', usage: seen })
+            const value = await ask(llm, spec.selection, prompt, payload, signal, limit, { ...requestOptions, onUsage: usage => { seen = normalizeModelUsage(usage) } })
+            noteAttempt(progress, { phase, batch: index, model: modelLabel(spec.selection), count: progress.aiRequests, ms: Date.now() - started, reason: 'stop', usage: seen })
             return value
           } catch (error) {
-            noteAttempt(progress, { phase: 'cast', batch: index, model: modelLabel(spec.selection), count: progress.aiRequests, ms: Date.now() - started, reason: error?.message, interrupted: signal.aborted, usage: seen })
+            noteAttempt(progress, { phase, batch: index, model: modelLabel(spec.selection), count: progress.aiRequests, ms: Date.now() - started, reason: error?.message, interrupted: signal.aborted, usage: seen })
             throw error
           }
         }
@@ -488,17 +503,31 @@ export function createEditorialService(llm, library, {
           if (item.state === 'done') continue
           if (beforeNext) await beforeNext()
           signal.throwIfAborted()
+          const nested = progress.windows.some(row => row !== item && row.state === 'done' && row.start <= item.start && row.end >= item.end)
+          const sliceRoles = await library.roles(chapter.book)
+          const local = nested ? narrationSlice(item.text, item.start, sliceRoles) : null
+          if (local == null && !Array.isArray(item.roster)) {
+            try {
+              item.roster = await extractRoster(item.text, item.start, [NARRATOR, ...sliceRoles], (prompt, payload) => request(prompt, payload, index, { phase: 'roster', limit: Math.min(ROSTER_OUTPUT_CEILING, extractOutputLimit(spec.selection)) }))
+            } catch (error) {
+              if (signal.aborted) throw error
+              item.roster = []
+            }
+            const fresh = item.roster.filter(role => role?.id && role.id !== NARRATOR.id).map(({ evidence: _evidence, ...role }) => role)
+            if (fresh.length) await library.addRoles(chapter.book, fresh)
+            delete progress.aiDispatch
+            await save()
+          }
           const allRoles = await library.roles(chapter.book)
           const doneLines = progress.cast.flat()
           const pinned = new Set(doneLines.map(line => line.roleId).filter(id => id && id !== NARRATOR.id))
-          const known = [NARRATOR, ...hintRoles(allRoles, chapter.text, pinned)]
+          const roster = Array.isArray(item.roster) ? item.roster : []
+          const known = mergeRoster(NARRATOR, hintRoles(allRoles, chapter.text, pinned), roster)
           const names = new Map(allRoles.map(role => [role.id, role.name]))
           names.set(NARRATOR.id, NARRATOR.name)
           const context = doneLines.slice(-2).map(line => ({ source: line.source, roleName: names.get(line.roleId) ?? '' }))
           const knownIds = new Set(known.map(role => role.id))
-          const nested = progress.windows.some(row => row !== item && row.state === 'done' && row.start <= item.start && row.end >= item.end)
-          const local = nested ? narrationSlice(item.text, item.start, allRoles) : null
-          const output = local != null ? { lines: local, roles: [], truncated: false } : await extractWindow(item.text, item.start, known, context, (prompt, payload) => request(prompt, payload, index), withSeed(paletteFrom(progress.cast, known), progress.seed, knownIds), [NARRATOR, ...allRoles])
+          const output = local != null ? { lines: local, roles: [], truncated: false } : await extractWindow(item.text, item.start, known, context, (prompt, payload) => request(prompt, payload, index), withSeed(paletteFrom(progress.cast, known), progress.seed, knownIds), [NARRATOR, ...allRoles], roster)
           if (output.truncated) {
             if ((item.splits ?? 0) >= 1) {
               item.state = 'gap'
