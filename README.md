@@ -40,7 +40,7 @@ dsh plugin --profile desktop add dsh-laivox-tts
 
 ### GitHub Release 链接或离线安装包安装
 
-如需锁定版本或无法直连 npm，可使用 Release 下载链接（将 `latest/download` 替换为 `download/v0.7.19` 可锁定版本），或从 [Releases](https://github.com/xiaolai181/dsh_laivox_tts/releases) 下载 `dsh-laivox-tts.tgz` 到本地后安装：
+如需锁定版本或无法直连 npm，可使用 Release 下载链接（将 `latest/download` 替换为 `download/v0.7.20` 可锁定版本），或从 [Releases](https://github.com/xiaolai181/dsh_laivox_tts/releases) 下载 `dsh-laivox-tts.tgz` 到本地后安装：
 
 ```sh
 dsh plugin --profile desktop add "https://github.com/xiaolai181/dsh_laivox_tts/releases/latest/download/dsh-laivox-tts.tgz"

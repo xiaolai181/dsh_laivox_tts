@@ -16,9 +16,19 @@ const CHARS_PER_SEGMENT = 35
 const positive = value => (Number.isFinite(value) && value > 0 ? Math.ceil(value) : 0)
 const batches = (characters, window) => (characters > 0 ? Math.ceil(characters / window) : 0)
 
+// Extract casting writes every line back, so its window follows the output
+// budget. maxTokens is the DSH adapter's per-request cap (resolveModelInfo
+// defaultMaxTokens); 8192 is the fallback when the host does not disclose it.
+// 0.45 characters per output token leaves room for the per-line JSON fields.
+export const EXTRACT_OUTPUT_CEILING = 32768
+export const EXTRACT_WINDOW_MAX = 12000
+
+export function extractOutputLimit(selection) {
+  return Math.min(EXTRACT_OUTPUT_CEILING, selection?.maxTokens || 8192)
+}
+
 export function extractWindowChars(selection) {
-  const limit = Math.min(16384, selection?.maxTokens || 8192)
-  return Math.min(6000, Math.max(1500, Math.floor(limit * 0.45)))
+  return Math.min(EXTRACT_WINDOW_MAX, Math.max(1500, Math.floor(extractOutputLimit(selection) * 0.45)))
 }
 
 export function estimateAiCalls({ cleanCharacters = 0, castCharacters = 0, extract = false, windowChars } = {}) {

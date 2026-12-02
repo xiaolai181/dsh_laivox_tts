@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto'
 import { isSeparator, sourceLines, segmentChapter, segmentVersion, SEGMENT_VERSION } from '../domain/segment.mjs'
 import { normalizeInstruct } from '../domain/voice-direction.mjs'
-import { CAST_SEGMENTS, CAST_WINDOW, CLEAN_WINDOW, extractWindowChars } from '../domain/ai.mjs'
+import { CAST_SEGMENTS, CAST_WINDOW, CLEAN_WINDOW, extractOutputLimit, extractWindowChars } from '../domain/ai.mjs'
 import { batchWindows as windows, castOutputLimit, castSegmentsFor, extractSourceWindows } from '../domain/ai-batch.mjs'
 import { voiceAssignments } from '../domain/voice-assignment.mjs'
 import { messageFor } from '../domain/messages.mjs'
@@ -71,12 +71,15 @@ export async function modelDirectory(llm, { provider, timeoutMs = 8000, signal }
   return groups.flat().sort((a, b) => modelPriority(b) - modelPriority(a))
 }
 
+// The catalog (listModels) carries no output limit. The exact-route lookup
+// does: defaultMaxTokens is the adapter's per-request output cap.
 export async function modelReasoning(llm, provider, model, signal) {
   const info = await llm.resolveModelInfo?.(provider, model, signal)
   const reasoning = info?.reasoning
   return {
     efforts: reasoning?.efforts.map(({ id, name }) => ({ id, name })) ?? [],
     defaultEffort: reasoning?.defaultEffort,
+    ...(Number.isSafeInteger(info?.defaultMaxTokens) && info.defaultMaxTokens > 0 ? { maxTokens: info.defaultMaxTokens } : {}),
   }
 }
 
@@ -86,13 +89,15 @@ export async function resolvePluginModel(llm, selection, signal) {
   const selected = selection == null ? models[0] : models.find(model => model.provider === selection.provider && model.model === selection.model)
   if (!selected) throw new Error('MODEL_NOT_CONFIGURED')
   const requested = selection?.reasoningEffort
-  // Null explicitly follows the model default. An omitted effort uses the plugin default.
-  if (requested === null) return selected
-  const { efforts } = await modelReasoning(llm, selected.provider, selected.model, signal).catch(() => ({ efforts: [] }))
+  const info = await modelReasoning(llm, selected.provider, selected.model, signal).catch(() => ({ efforts: [] }))
   signal?.throwIfAborted()
-  const available = id => efforts.some(effort => effort.id === id)
+  const maxTokens = info.maxTokens ?? selected.maxTokens
+  const model = maxTokens ? { ...selected, maxTokens } : selected
+  // Null explicitly follows the model default. An omitted effort uses the plugin default.
+  if (requested === null) return model
+  const available = id => info.efforts.some(effort => effort.id === id)
   if (requested !== undefined && !available(requested)) throw new Error('MODEL_REASONING_UNSUPPORTED')
-  return { ...selected, reasoningEffort: requested ?? (available('off') ? 'off' : undefined) }
+  return { ...model, reasoningEffort: requested ?? (available('off') ? 'off' : undefined) }
 }
 
 function decodeReply(text) {
@@ -370,7 +375,7 @@ export function plainSegments(chapter, spec, version) {
 }
 
 export function createEditorialService(llm, library, {
-  cleanWindow = CLEAN_WINDOW, castWindow = { chars: CAST_WINDOW, segments: CAST_SEGMENTS }, timeouts = {}, gate = createStreamGate(),
+  cleanWindow = CLEAN_WINDOW, castWindow = { chars: CAST_WINDOW, segments: CAST_SEGMENTS }, extractChars = null, timeouts = {}, gate = createStreamGate(),
 } = {}) {
   return {
     // onCastBatch(prefix): called after every finished cast batch (and once at the
@@ -441,7 +446,7 @@ export function createEditorialService(llm, library, {
       let scriptLines = null
       if (spec.cast && EXTRACT_SCRIPT && progress.script === 'extract-v1') {
         progress.stage = 'scripting'
-        const windowLimit = Math.min(extractWindowChars(spec.selection), castWindow.chars)
+        const windowLimit = Number.isSafeInteger(extractChars) && extractChars > 0 ? extractChars : extractWindowChars(spec.selection)
         progress.windows ??= extractSourceWindows(chapter.text, removed, windowLimit).map(item => ({ ...item, state: 'pending', splits: 0 }))
         reopenGappedWindows(progress)
         progress.cast ??= []
@@ -461,7 +466,7 @@ export function createEditorialService(llm, library, {
           const started = Date.now()
           let seen
           try {
-            const value = await ask(llm, spec.selection, prompt, payload, signal, castOutputLimit(spec.selection), { ...requestOptions, onUsage: usage => { seen = normalizeModelUsage(usage) } })
+            const value = await ask(llm, spec.selection, prompt, payload, signal, extractOutputLimit(spec.selection), { ...requestOptions, onUsage: usage => { seen = normalizeModelUsage(usage) } })
             noteAttempt(progress, { phase: 'cast', batch: index, model: modelLabel(spec.selection), count: progress.aiRequests, ms: Date.now() - started, reason: 'stop', usage: seen })
             return value
           } catch (error) {

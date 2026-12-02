@@ -1280,6 +1280,7 @@
   "预计 {requests} 次常规请求": "About {requests} regular requests",
   "预计 {requests} 次常规请求，使用 DSH 模型额度。": "About {requests} regular requests, using DSH model quota.",
   "模型输出需要修复时，请求数可能增加。": "Repairing model output can take more requests.",
+  "编剧每段可能再补写一次，通常不超过 {max} 次。": "Each script window may need one repair request, usually no more than {max} in total.",
   "清洗完成后，编剧次数可能调整。": "The scripting count may change after cleaning finishes.",
   "会把正文发给 {model}，预计 {requests} 次常规请求，使用 DSH 模型额度。": "The text goes to {model}, about {requests} regular requests, using DSH model quota.",
   "开启 AI 时会把正文发给 {model}，预计 {requests} 次常规请求，使用 DSH 模型额度。": "With AI on, the text goes to {model}, about {requests} regular requests, using DSH model quota.",

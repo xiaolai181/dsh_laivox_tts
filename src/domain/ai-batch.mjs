@@ -1,5 +1,5 @@
 import { isSeparator, iterateChapterSegments, iterateSourceLines, sourceLines, SEGMENT_VERSION } from './segment.mjs'
-import { CAST_SEGMENTS, CAST_WINDOW, CLEAN_WINDOW, extractWindowChars } from './ai.mjs'
+import { CAST_SEGMENTS, CAST_WINDOW, CLEAN_WINDOW, extractOutputLimit, extractWindowChars } from './ai.mjs'
 import { splitOversized } from './script-lines.mjs'
 
 const CAST_OUTPUT_CEILING = 16384
@@ -10,27 +10,50 @@ export function castOutputLimit(selection) {
   return Math.min(CAST_OUTPUT_CEILING, selection?.maxTokens || 8192)
 }
 
-export { extractWindowChars }
+export { extractOutputLimit, extractWindowChars }
 
-// Contiguous original slices. A removed line or a separator closes the window.
+const blank = text => text.replace(/[^\r\n]/g, ' ')
+
+// Contiguous original slices. A deleted line stays inside the window as spaces
+// of the same UTF-16 length: offsets still map onto the chapter, the model sees
+// nothing there, and spaces are never a coverage hole. Blank lines and
+// separators stay as they are. Only kept text counts toward the limit, so a
+// deleted ad does not cost a request of its own.
 export function extractSourceWindows(text, removed = [], limit = extractWindowChars({})) {
+  const body = String(text ?? '')
   const hidden = new Set(removed)
   const windows = []
   let current = null
-  const flush = () => { if (current) { windows.push(current); current = null } }
-  for (const line of sourceLines(String(text ?? ''))) {
-    if (hidden.has(line.id) || isSeparator(line.text) || !line.text.trim()) { flush(); continue }
+  const flush = () => {
+    if (!current) return
+    let slice = body.slice(current.start, current.end)
+    for (const range of current.masks) {
+      if (range.start >= current.end) continue
+      const from = range.start - current.start
+      const to = Math.min(range.end, current.end) - current.start
+      slice = slice.slice(0, from) + blank(slice.slice(from, to)) + slice.slice(to)
+    }
+    windows.push({ start: current.start, end: current.end, text: slice })
+    current = null
+  }
+  for (const line of sourceLines(body)) {
+    if (hidden.has(line.id)) {
+      if (current && line.text.length) current.masks.push({ start: line.start, end: line.start + line.text.length })
+      continue
+    }
+    if (isSeparator(line.text) || !line.text.trim()) continue
     let offset = 0
     for (const piece of splitOversized(line.text, limit)) {
       const start = line.start + offset
       const end = start + piece.length
+      const size = [...piece].length
       offset += piece.length
-      if (current && start >= current.end && start - current.end <= 1 && end - current.start <= limit) {
+      if (current && current.size + size <= limit) {
         current.end = end
-        current.text = text.slice(current.start, current.end)
+        current.size += size
       } else {
         flush()
-        current = { start, end, text: piece }
+        current = { start, end, size, masks: [] }
       }
     }
   }
