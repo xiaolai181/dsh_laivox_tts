@@ -74,13 +74,13 @@ function downloadStream(iterator, signal, settle, countBytes) {
 export async function mediaProjection(library, job, detail = true, keys = null) {
   const parts = job.progress.parts ?? []
   const audio = keys instanceof Map ? keys : new Map((await library.audioKeys(job.chapter)).map(part => [part.key, part]))
-  return parts.map(({ id, text, start, end, roleId, emotion, intensity, instruct, line, key, primary }, n) => {
+  return parts.map(({ id, text, source, start, end, roleId, emotion, intensity, instruct, line, key, primary }, n) => {
     const item = audio.get(key)
     // para marks the first part of a new paragraph so the player can pause a
     // little longer there. Jobs written before parts carried a line say false.
     const para = n > 0 && line !== undefined && parts[n - 1].line !== undefined && parts[n - 1].line !== line
     // filled: this LaiVox part was finished with an Edge voice at the user's request.
-    return { id, n, ...(detail ? { text } : {}), start, end, roleId, emotion, intensity: intensity ?? 0, instruct: instruct ?? null, para, ready: !!item,
+    return { id, n, ...(detail ? { text, ...(source !== undefined ? { source } : {}) } : {}), start, end, roleId, emotion, intensity: intensity ?? 0, instruct: instruct ?? null, para, ready: !!item,
       seconds: item ? logicalFrames(item) / item.rate : 0, ...(primary ? { filled: true } : {}) }
   })
 }

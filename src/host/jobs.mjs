@@ -3,14 +3,15 @@ import { LAIVOX_DEFAULT_NARRATOR, narratorDefaultFor } from '../domain/voice-ass
 import { setTimeout as delay } from 'node:timers/promises'
 import { edgeVoices } from './edge.mjs'
 import { scriptVariant } from './text.mjs'
-import { chooseVoices, resolvePluginModel } from './editorial.mjs'
+import { chooseVoices, reopenGappedWindows, resolvePluginModel } from './editorial.mjs'
 import { allowedRanges, covers, mergeRanges, planComplete, speechParts } from './plan.mjs'
 import { coversChapter, keepAccepted, planPrefix } from './cast-pipeline.mjs'
 import { synthesizePart } from './synthesis.mjs'
 import { prepareStoredAudio } from './stored-audio.mjs'
 import { receiptFor } from './production.mjs'
 import { AI_PLAN_VERSION, chapterFingerprint, optionSnapshot, samePlan, selectionSnapshot, signAiPlan, verifyAiPlan } from './ai-plan.mjs'
-import { CAST_WINDOW, CLEAN_WINDOW } from '../domain/ai.mjs'
+import { CAST_WINDOW, CLEAN_WINDOW, extractWindowChars } from '../domain/ai.mjs'
+import { EXTRACT_SCRIPT } from '../domain/script-lines.mjs'
 import { castSegmentsFor, packEstimateGroups } from '../domain/ai-batch.mjs'
 import { assertLaivoxVoices, classifyLaivox, laivoxCatalog, LAIVOX_TRANSIENT_CODES, laivoxPauseInfo } from './engines/index.mjs'
 
@@ -227,6 +228,14 @@ export function createJobQueue({ library, editorial, llm, gatewayFor, errorCode,
     }
     const choice = spec.laivoxNarratorDefault
     const narratorDefault = gateway && (!choice?.account || choice.account === gateway.account) ? choice ?? null : null
+    const legacyCast = Array.isArray(progress.cast) && progress.cast.length > 0 && progress.script !== 'extract-v1'
+    if (EXTRACT_SCRIPT && (spec.mode === 'multi' || (spec.purpose === 'cast' && spec.mode === 'reading')) && !legacyCast && !progress.parts?.length && (spec.cast || chapter.editorial?.version === 3)) {
+      progress.script = 'extract-v1'
+      progress.speakText = 'extract-v1'
+      progress.segmentVersion = 3
+      await save()
+    }
+    if (progress.script === 'extract-v1' && progress.gaps?.length) progress.partsOpen = true
     if (CAST_SYNTHESIS_OVERLAP && spec.purpose === 'generate' && spec.cast && spec.engine === 'laivox' && gateway
       && !spec.only && !progress.ranges?.length && !progress.fill && !planComplete(progress)) {
       await overlapCastAndSynthesis({ job, chapter, gateway, narratorDefault, save, signal })
@@ -236,13 +245,23 @@ export function createJobQueue({ library, editorial, llm, gatewayFor, errorCode,
     if (!planComplete(progress)) {
       const prepared = await editorial.prepare(chapter, job, save, signal, { beforeNext: () => beforeNextModel(job, signal) })
       signal.throwIfAborted()
-      if (spec.purpose !== 'generate') return
+      if (spec.purpose !== 'generate') {
+        if (progress.gaps?.length) {
+          progress.partsOpen = true
+          const error = new Error('MODEL_CAST_INCOMPLETE')
+          error.detail = progress.gaps[0].preview || '剧本还有缺口'
+          await save()
+          throw error
+        }
+        delete progress.partsOpen
+        return
+      }
       // Dividers and parts with nothing to pronounce never reach the engine; Edge
       // answers them with an empty stream, which used to pause the whole chapter.
       // Single-narrator reading ignores the cast, including any voice direction
       // left by an earlier multi-role script. speechParts keeps that order.
       const bookRoles = await library.roles(chapter.book)
-      if (!progress.parts?.length) progress.speakText = 'role-prefix-v1'
+      if (!progress.parts?.length && progress.script !== 'extract-v1') progress.speakText = 'role-prefix-v1'
       const shaped = speechParts(prepared, spec, { speakText: progress.speakText, roles: bookRoles })
       progress.skipped = shaped.skipped
       if (!shaped.parts.length) throw new Error('CHAPTER_EMPTY')
@@ -259,7 +278,8 @@ export function createJobQueue({ library, editorial, llm, gatewayFor, errorCode,
         ? (await library.acceptedParts(chapter.id, job.id)).filter(part => !ready.has(part.key)) : []
       progress.parts = keepAccepted(chooseVoices(shaped.parts, bookRoles, catalog, edgePlan ? 'edge' : spec.engine, variant,
         { version: progress.segmentVersion, rule: chapter.voiceRule, narratorDefault }), [...inherited, ...(progress.parts ?? [])])
-      delete progress.partsOpen
+      if (progress.gaps?.length) progress.partsOpen = true
+      else delete progress.partsOpen
       if (edgePlan && spec.engine !== 'edge') for (const part of progress.parts) part.engine = 'edge'
     }
     if (progress.fill && spec.engine === 'laivox') await fillWithEdge(chapter, progress, Boolean(gateway))
@@ -276,6 +296,13 @@ export function createJobQueue({ library, editorial, llm, gatewayFor, errorCode,
       : (ready.has(part.key) ? [] : [[part, index]]))
     if (spec.retake) for (const [part] of pending) part.retake = true
     await synthesizeParts({ job, chapter, gateway, save, signal, ready, pending })
+    if (progress.gaps?.length) {
+      progress.partsOpen = true
+      const error = new Error('MODEL_CAST_INCOMPLETE')
+      error.detail = progress.gaps[0].preview || '剧本还有缺口'
+      await save()
+      throw error
+    }
     if ((await library.revision(job.chapter)) !== job.rev) throw new Error('VERSION_CONFLICT')
   }
 
@@ -293,7 +320,8 @@ export function createJobQueue({ library, editorial, llm, gatewayFor, errorCode,
     const known = new Set(snapshot.map(role => role.id))
     const rolesNow = async () => [...snapshot, ...(await library.roles(chapter.book)).filter(role => !known.has(role.id))]
     progress.parts ??= []
-    if (!progress.parts.length) progress.speakText = 'role-prefix-v1'
+    reopenGappedWindows(progress)
+    if (!progress.parts.length && progress.script !== 'extract-v1') progress.speakText = 'role-prefix-v1'
     progress.partsOpen = true
     const ready = new Set((await library.audioKeys(chapter.id)).map(item => item.key))
     const inherited = INHERIT_ACCEPTED ? await library.acceptedParts(chapter.id, job.id) : []
@@ -301,8 +329,52 @@ export function createJobQueue({ library, editorial, llm, gatewayFor, errorCode,
     const controls = { wake: () => {} }
     const pipeline = new AbortController()
     const scoped = AbortSignal.any([signal, pipeline.signal])
+    // Every part this run has planned, including ones a later prefix replaced or
+    // held back. A part that comes back with the same key keeps its request and
+    // task ids, so LaiVox is never asked (and paid) twice for it.
+    const seen = [...progress.parts]
     async function extend(prefix, final) {
       const planned = planPrefix(prefix, final, { spec: planSpec, roles: await rolesNow(), catalog, variant, version: progress.segmentVersion, rule: chapter.voiceRule, speakText: progress.speakText })
+      if (progress.speakText === 'extract-v1') {
+        const previous = progress.parts
+        const used = new Set()
+        const next = []
+        const added = []
+        for (const part of planned.parts) {
+          const same = previous.findIndex((old, index) => !used.has(index) && old.key === part.key && JSON.stringify(old.sourceIds ?? []) === JSON.stringify(part.sourceIds ?? []))
+          if (same >= 0) {
+            used.add(same)
+            next.push(previous[same])
+            continue
+          }
+          const prior = seen.findLast(old => old.key === part.key && (old.requestId || old.taskId))
+          if (prior) keepAccepted([part], [prior])
+          else {
+            assertLaivoxVoices([part], catalog)
+            keepAccepted([part], inherited.filter(item => !ready.has(item.key)))
+          }
+          if (!part.requestId) part.requestId = randomUUID()
+          seen.push(part)
+          added.push(part)
+          next.push(part)
+        }
+        progress.parts = next
+        const at = new Map(next.map((part, index) => [part, index]))
+        for (const entry of pending) if (at.has(entry[0])) entry[1] = at.get(entry[0])
+        if (added.length || next.length !== previous.length) {
+          await save()
+          if (added.length) {
+            pending.push(...added.map(part => [part, at.get(part)]).filter(([item]) => !ready.has(item.key)))
+            if (!Number.isInteger(focusByJob.get(job.id))) {
+              const origin = Number.isSafeInteger(progress.aim) ? progress.aim : Number.isSafeInteger(spec.focusStart) ? spec.focusStart : null
+              const index = origin === null ? -1 : progress.parts.findIndex(part => part.end > origin)
+              if (index >= 0) focusByJob.set(job.id, index)
+            }
+            controls.wake()
+          }
+        }
+        return planned
+      }
       const mismatch = planned.parts.slice(0, progress.parts.length).findIndex((part, index) => part.key !== progress.parts[index].key)
       if (mismatch >= 0) logger?.warn?.('LaiVox job ' + job.id + ' plan differs from the parts already planned at ' + mismatch + '; keeping those')
       const added = planned.parts.slice(progress.parts.length)
@@ -340,11 +412,18 @@ export function createJobQueue({ library, editorial, llm, gatewayFor, errorCode,
       await synthesis.catch(() => {})
       throw cause
     }
-    delete progress.partsOpen
+    if (!progress.gaps?.length) delete progress.partsOpen
     progress.stage = 'synthesizing'
     await save()
     controls.wake()
     await synthesis
+    if (progress.gaps?.length) {
+      progress.partsOpen = true
+      const error = new Error('MODEL_CAST_INCOMPLETE')
+      error.detail = progress.gaps[0].preview || '剧本还有缺口'
+      await save()
+      throw error
+    }
   }
 
   // The synthesis half of a job. pending is a list of [part, index] that may grow
@@ -467,6 +546,8 @@ export function createJobQueue({ library, editorial, llm, gatewayFor, errorCode,
         if ((await library.revision(job.chapter)) !== job.rev) throw new Error('VERSION_CONFLICT')
         const engine = part.engine ?? spec.engine
         if (!part.retake && ready.has(part.key)) continue
+        // A resumed extract plan can replace a part while it waits in the queue.
+        if (progress.speakText === 'extract-v1' && !progress.parts.includes(part)) continue
         if (part.downloaded) {
           const existing = await library.audio(chapter.id, part.key)
           if (existing && (!part.retake || retakeStored(existing, part))) {
@@ -873,6 +954,7 @@ export function createJobQueue({ library, editorial, llm, gatewayFor, errorCode,
       signal?.throwIfAborted()
       const estimated = await library.estimateGroup(group.map(row => row.id), input, {
         cleanWindow: CLEAN_WINDOW, castWindow: { chars: CAST_WINDOW, segments: castSegmentsFor(resolved) },
+        extract: EXTRACT_SCRIPT, extractChars: extractWindowChars(resolved),
       })
       for (const item of estimated) counted.set(item.id, item)
     }

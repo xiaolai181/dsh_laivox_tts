@@ -147,7 +147,7 @@ export function ProductionBar({ w, compact = false, openQueue }) {
         {active && <button type="button" disabled={Boolean(pending)} onClick={() => w.jobAction(job.id, 'cancel')}>{t("停止")}</button>}
         <Popover label={t("更多制作操作")} trigger={<Icon name="Ellipsis"/>} placement="bottom-end" className="lv-icon-button">
           {close => <div className="lv-menu">
-            <button disabled={w.busy || active} onClick={() => { close(); void start('clean') }}>{chapter.editorial?.cleaned ? t('重新清洗正文') : t('仅清洗正文')}</button>
+            <button disabled={w.busy || active} title={t('若这章已是新版台词，被删掉的原文上的句子会从列表消失；不会自动重新编剧。')} onClick={() => { close(); void start('clean') }}>{chapter.editorial?.cleaned ? t('重新清洗正文') : t('仅清洗正文')}</button>
             {w.options.mode === 'multi' && <button disabled={w.busy || active} onClick={() => { close(); void start('cast') }}>{chapter.editorial?.cast ? t('重新编剧（不合成）') : t('只编剧，先检查台词')}</button>}
             <button disabled={w.busy || active} onClick={() => { close(); void start('generate', { showPlan: true }) }}>{t("预览制作方案")}</button>
             {openQueue && <button onClick={() => { close(); openQueue() }}>{t("查看本章任务")}</button>}

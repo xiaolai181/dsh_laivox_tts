@@ -10,6 +10,7 @@ import { checkedText, firstTitle, titleOf } from './input.mjs'
 import { attachment, mediaProjection, registerMediaRoutes, sanitizeName } from './media.mjs'
 import { createMp3Encoder } from './mp3.mjs'
 import { segmentChapter, segmentVersion } from '../domain/segment.mjs'
+import { partsFromLines } from '../domain/script-lines.mjs'
 import { resolveGenerationOptions } from '../domain/workflow.mjs'
 import { plainSegments } from './editorial.mjs'
 import { allowedRanges, planComplete, toSynthesisParts } from './plan.mjs'
@@ -126,7 +127,7 @@ export async function chapterAudioPlan(library, id, engine, mode, gatewayFor, si
   try {
     const settings = engine === 'laivox' ? await library.settings() : null
     const narratorDefault = narratorDefaultFor(engine, sessionAccount, catalog, settings?.values?.laivoxNarratorDefault)
-    const planned = toSynthesisParts(plain.segments, narratorDefault ? { ...spec, laivoxNarratorDefault: narratorDefault } : spec, plain.version, roles, catalog, scriptVariant(chapter.text), chapter.voiceRule, { speakText: 'role-prefix-v1', roles })
+    const planned = toSynthesisParts(plain.segments, narratorDefault ? { ...spec, laivoxNarratorDefault: narratorDefault } : spec, plain.version, roles, catalog, scriptVariant(chapter.text), chapter.voiceRule, { speakText: plain.version === 3 ? 'extract-v1' : 'role-prefix-v1', roles })
     return { status: 'ok', rev: chapter.rev, parts: await mark(planned.parts) }
   } catch (error) {
     if (error.message === 'VOICE_UNAVAILABLE' || error.message === 'VOICE_CATALOG_EMPTY') return { status: 'voice-unavailable' }
@@ -143,7 +144,9 @@ const LIVE_LIMIT = 2000
 
 export function liveProjection(job, parts) {
   const progress = job.progress ?? {}
-  const items = (progress.cast ?? []).flat().filter(Boolean)
+  const extract = progress.script === 'extract-v1'
+  const flat = (progress.cast ?? []).flat().filter(Boolean)
+  const items = extract && Array.isArray(progress.extractLines) && progress.extractLines.length ? progress.extractLines : flat
   const big = items.length > LIVE_LIMIT || (parts?.length ?? 0) > LIVE_LIMIT
   const notes = []
   for (let index = items.length - 1; index >= 0 && notes.length < 3; index--) {
@@ -155,8 +158,13 @@ export function liveProjection(job, parts) {
     version: progress.segmentVersion ?? null,
     removed: Array.isArray(progress.clean) ? progress.clean.flat() : null,
     clean: Number.isInteger(progress.cleanTotal) ? { done: progress.clean?.length ?? 0, total: progress.cleanTotal } : null,
-    cast: Number.isInteger(progress.castTotal) ? { done: progress.cast?.length ?? 0, total: progress.castTotal,
-      items: big ? null : items.map(item => [item.id, item.roleId, item.emotion]) } : null,
+    cast: Number.isInteger(progress.castTotal) ? {
+      done: Number.isInteger(progress.castDone) ? progress.castDone : (progress.cast?.length ?? 0),
+      total: progress.castTotal,
+      items: big ? null : extract
+        ? items.map(item => [item.start, item.end, item.roleId, item.emotion])
+        : items.map(item => [item.id, item.roleId, item.emotion]),
+    } : null,
     notes: notes.reverse(),
     parts: parts?.length && !big ? parts.map(part => [part.start, part.end, part.ready ? 1 : 0]) : null,
   }
@@ -206,7 +214,9 @@ export async function chapterProjection(library, id, requestedJob, detail = true
   if (!detail) return state
   if (operation && Array.isArray(working.progress?.attempts)) operation.attempts = working.progress.attempts
   const cleanPreview = canPreview ? { job: cleanPreviewJob, removed: [...new Set(working.progress.clean.flat())] } : null
-  const script = segmentChapter(chapter.text, chapter.editorial?.removed, segmentVersion(chapter.editorial))
+  const script = chapter.editorial?.version === 3 && Array.isArray(chapter.editorial.lines)
+    ? partsFromLines(chapter.editorial.lines, chapter.text)
+    : segmentChapter(chapter.text, chapter.editorial?.removed, segmentVersion(chapter.editorial))
   // The voice every role gets is computed on the role board from the same domain
   // function, for both engines (src/client/studio/voiceLabels.mjs).
   return { ...state, cleanPreview, script }

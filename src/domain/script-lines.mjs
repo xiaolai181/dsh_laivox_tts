@@ -1,0 +1,278 @@
+import { hasSpeakable, isSeparator, sourceLines } from './segment.mjs'
+import { stripSpeakerPrefix } from './spoken-text.mjs'
+
+export const EXTRACT_SCRIPT = true
+export const SCRIPT_VERSION = 3
+
+const openers = { '「': '」', '『': '』', '“': '”' }
+const bareName = /^[^\s，。！？；：、]{1,6}$/u
+
+function foldIndex(text) {
+  const chars = []
+  const map = []
+  let utf16 = 0
+  for (const ch of String(text ?? '')) {
+    const width = ch.length
+    for (const piece of ch.normalize('NFKC')) {
+      if (/\s/u.test(piece)) continue
+      chars.push(piece)
+      map.push({ start: utf16, end: utf16 + width })
+    }
+    utf16 += width
+  }
+  return { folded: chars.join(''), map }
+}
+
+function fold(text) {
+  return foldIndex(text).folded
+}
+
+function overlaps(start, end, occupied) {
+  return (occupied ?? []).some(range => start < range.end && end > range.start)
+}
+
+function codePointBefore(text, index) {
+  if (index <= 0) return null
+  const prev = [...text.slice(0, index)].at(-1)
+  return { char: prev, start: index - prev.length }
+}
+
+function absorbPrefix(text, start, end, roleName) {
+  const name = String(roleName ?? '').normalize('NFKC').trim()
+  if (!bareName.test(name)) return { start, end }
+  let cursor = start
+  let guard = 0
+  while (cursor > 0 && guard < 8) {
+    const prev = codePointBefore(text, cursor)
+    if (!prev || !/\s/u.test(prev.char)) break
+    cursor = prev.start
+    guard += 1
+  }
+  const quote = codePointBefore(text, cursor)
+  let opener = null
+  if (quote && openers[quote.char]) {
+    opener = quote.char
+    cursor = quote.start
+    guard = 0
+    while (cursor > 0 && guard < 8) {
+      const space = codePointBefore(text, cursor)
+      if (!space || !/\s/u.test(space.char)) break
+      cursor = space.start
+      guard += 1
+    }
+  }
+  const colon = codePointBefore(text, cursor)
+  if (!colon || (colon.char.normalize('NFKC') !== '：' && colon.char.normalize('NFKC') !== ':')) return { start, end }
+  cursor = colon.start
+  const nameChars = [...name]
+  const before = [...text.slice(0, cursor)]
+  if (before.length < nameChars.length) return { start, end }
+  const tail = before.slice(-nameChars.length).map(ch => ch.normalize('NFKC')).join('')
+  if (tail !== nameChars.join('')) return { start, end }
+  const nameStart = before.slice(0, -nameChars.length).join('').length
+  if (nameStart > 0 && !/\s/u.test(codePointBefore(text, nameStart)?.char ?? '')) return { start, end }
+  let nextEnd = end
+  if (opener) {
+    const closer = openers[opener]
+    const after = [...text.slice(end)][0]
+    if (after === closer) nextEnd = end + after.length
+  }
+  return { start: nameStart, end: nextEnd }
+}
+
+function spokenOf(source, roleName) {
+  const stripped = stripSpeakerPrefix(source, roleName)
+  let text = stripped.stripped ? stripped.text : source
+  const chars = [...text]
+  const closer = chars.length >= 2 ? openers[chars[0]] : null
+  if (closer && chars.at(-1) === closer) text = chars.slice(1, -1).join('')
+  return text
+}
+
+// Locate one claimed sentence inside a contiguous source window.
+// `cursor` is an original offset; repeated short lines are taken in order.
+export function alignLine(windowText, windowStart, claimedAnchor, claimedContent, roleName, occupied = [], cursor = 0) {
+  const body = String(windowText ?? '')
+  const wanted = fold(claimedContent)
+  if (!wanted) return null
+  const { folded, map } = foldIndex(body)
+  const anchor = fold(claimedAnchor).slice(0, 8)
+  const hits = []
+  let from = 0
+  while (from <= folded.length - wanted.length) {
+    const at = folded.indexOf(wanted, from)
+    if (at < 0) break
+    const start = map[at].start
+    const end = map[at + wanted.length - 1].end
+    const expanded = absorbPrefix(body, start, end, roleName)
+    const source = body.slice(expanded.start, expanded.end)
+    const content = spokenOf(source, roleName)
+    const absStart = windowStart + expanded.start
+    const absEnd = windowStart + expanded.end
+    const same = fold(claimedContent) === fold(content) || fold(claimedContent) === fold(source)
+    if (same && absEnd > absStart && !overlaps(absStart, absEnd, occupied)) {
+      hits.push({ start: absStart, end: absEnd, source, content })
+    }
+    from = at + 1
+  }
+  const pending = hits.filter(hit => hit.start >= cursor)
+  if (!pending.length) return null
+  const anchored = anchor ? pending.filter(hit => fold(hit.source).startsWith(anchor)) : []
+  const chosen = anchored.length === 1 ? anchored[0] : pending[0]
+  return { start: chosen.start, end: chosen.end, source: chosen.source, content: chosen.content, cursor: chosen.end }
+}
+
+function cutUnits(text, marks) {
+  const units = []
+  let current = ''
+  for (const ch of String(text ?? '')) {
+    current += ch
+    if (marks.test(ch)) {
+      units.push(current)
+      current = ''
+    }
+  }
+  if (current) units.push(current)
+  return units
+}
+
+function splitHard(text, limit) {
+  const chars = [...text]
+  const parts = []
+  for (let index = 0; index < chars.length; index += limit) parts.push(chars.slice(index, index + limit).join(''))
+  return parts
+}
+
+function splitSoft(text, limit) {
+  const units = cutUnits(text, /[，、；]/u)
+  const parts = []
+  let current = ''
+  for (const unit of units) {
+    if ([...unit].length > limit) {
+      if (current) parts.push(current)
+      current = ''
+      parts.push(...splitHard(unit, limit))
+      continue
+    }
+    if (current && [...current + unit].length > limit) {
+      parts.push(current)
+      current = unit
+    } else current += unit
+  }
+  if (current) parts.push(current)
+  return parts
+}
+
+// Pack a passage into contiguous slices no longer than `limit` code points.
+export function splitOversized(text, limit) {
+  const size = Number(limit)
+  if (!Number.isSafeInteger(size) || size < 1) throw new Error('INVALID_INPUT')
+  const body = String(text ?? '')
+  if ([...body].length <= size) return body ? [body] : []
+  const sentences = cutUnits(body, /[。！？!?\n]/u)
+  const chunks = []
+  let current = ''
+  for (const sentence of sentences) {
+    if ([...sentence].length > size) {
+      if (current) chunks.push(current)
+      current = ''
+      chunks.push(...splitSoft(sentence, size))
+      continue
+    }
+    if (current && [...current + sentence].length > size) {
+      chunks.push(current)
+      current = sentence
+    } else current += sentence
+  }
+  if (current) chunks.push(current)
+  return chunks
+}
+
+function removedRanges(text, removed) {
+  const hidden = new Set(removed ?? [])
+  return sourceLines(text).filter(line => hidden.has(line.id)).map(line => ({ start: line.start, end: line.start + line.text.length }))
+}
+
+function inside(index, ranges) {
+  return ranges.some(range => index >= range.start && index < range.end)
+}
+
+// Speakable holes in the original chapter. Deleted lines and separators are not holes.
+export function partsFromLines(lines, text) {
+  const rows = typeof text === 'string' ? sourceLines(text) : []
+  const lineOf = line => Number.isSafeInteger(line.line) ? line.line
+    : rows.find(row => line.start >= row.start && line.start < row.start + row.text.length)?.id ?? 0
+  return [...(lines ?? [])].sort((a, b) => a.start - b.start || a.id - b.id).map(line => ({
+    id: line.id, start: line.start, end: line.end, line: lineOf(line), text: line.content, content: line.content, source: line.source,
+    roleId: line.roleId ?? 'narrator', emotion: line.emotion ?? 'neutral', intensity: line.intensity ?? 0,
+    ...(line.instruct ? { instruct: line.instruct } : {}),
+  }))
+}
+
+// A stale script draft must not overwrite a newly published script. Lift it onto
+// the current chapter: keep removed lines from the published result, and copy
+// back only hand-edited rows whose source still matches a published line.
+export function rebaseScriptDraft(draft, chapter) {
+  const published = chapter?.editorial ?? {}
+  const base = {
+    rev: chapter?.rev,
+    rolesRev: chapter?.rolesRev,
+    editorialResultJob: chapter?.editorialResultJob ?? null,
+  }
+  const removed = Array.isArray(published.removed) ? [...published.removed] : []
+  if (published.version === 3 && Array.isArray(published.lines)) {
+    const hidden = removedRanges(chapter?.text ?? '', removed)
+    const hitsRemoved = line => hidden.some(range => line.start < range.end && line.end > range.start)
+    const edits = (draft?.lines ?? []).filter(line => line?.edited && typeof line.source === 'string' && !hitsRemoved(line))
+    const used = new Set()
+    const lines = published.lines.filter(line => !hitsRemoved(line)).map(line => {
+      const index = edits.findIndex((item, offset) => !used.has(offset) && item.source === line.source)
+      if (index < 0) return line
+      used.add(index)
+      const edit = edits[index]
+      const next = {
+        ...line,
+        content: edit.content,
+        roleId: edit.roleId,
+        emotion: edit.emotion,
+        intensity: edit.intensity,
+        edited: true,
+      }
+      if (edit.instruct) next.instruct = edit.instruct
+      else delete next.instruct
+      return next
+    })
+    return { version: 3, lines, removed, ...(published.annotations ? { annotations: published.annotations } : {}), base }
+  }
+  return { ...draft, removed, base }
+}
+
+export function uncoveredSpeakable(text, lines, removed = []) {
+  const body = String(text ?? '')
+  const hidden = removedRanges(body, removed)
+  const covered = (lines ?? []).filter(line => Number.isSafeInteger(line?.start) && Number.isSafeInteger(line?.end))
+  const gaps = []
+  for (const line of sourceLines(body)) {
+    if ((removed ?? []).includes(line.id) || isSeparator(line.text)) continue
+    let hole = null
+    let index = line.start
+    for (const ch of line.text) {
+      const next = index + ch.length
+      const coveredHere = covered.some(item => index < item.end && next > item.start) || inside(index, hidden)
+      if (coveredHere) {
+        if (hole) gaps.push(hole)
+        hole = null
+      } else {
+        hole ??= { start: index, end: index }
+        hole.end = next
+      }
+      index = next
+    }
+    if (hole) gaps.push(hole)
+  }
+  return gaps.filter(gap => hasSpeakable(body.slice(gap.start, gap.end))).map(gap => ({
+    start: gap.start,
+    end: gap.end,
+    preview: [...body.slice(gap.start, gap.end)].slice(0, 20).join(''),
+  }))
+}

@@ -24,7 +24,7 @@ const jobProjection = `SELECT j.id,j.chapter,j.rev,j.session,j.state,j.created,c
     'yieldWait',json_extract(j.progress,'$.yieldWait'),'retryAfter',json_extract(j.progress,'$.retryAfter'),
     'total',coalesce(json_array_length(j.progress,'$.parts'),0),
     'cleanTotal',json_extract(j.progress,'$.cleanTotal'),'cleanDone',json_array_length(j.progress,'$.clean'),
-    'castTotal',json_extract(j.progress,'$.castTotal'),'castDone',json_array_length(j.progress,'$.cast'),
+    'castTotal',json_extract(j.progress,'$.castTotal'),'castDone',coalesce(json_extract(j.progress,'$.castDone'),json_array_length(j.progress,'$.cast')),
     'autoResume',json_extract(j.progress,'$.autoResume'),'aiRequests',json_extract(j.progress,'$.aiRequests'),'aiChars',json_extract(j.progress,'$.aiChars'),
     'aiTokens',json_extract(j.progress,'$.aiTokens'),
     'synthesisDone',CASE WHEN json_extract(j.progress,'$.stage')='synthesizing' AND j.state IN ('running','paused','queued') THEN
@@ -166,7 +166,10 @@ export async function openLibrary(root, { audioLimit: initialAudioLimit = AUDIO_
       return saved
     },
     prepareBatch: (ids, input) => command('prepareBatch', { ids, input }, 'read'),
-    estimateGroup: (ids, input, windows) => command('estimateGroup', { ids, input, cleanWindow: windows.cleanWindow, castWindow: windows.castWindow }, 'read'),
+    estimateGroup: (ids, input, windows) => command('estimateGroup', {
+      ids, input, cleanWindow: windows.cleanWindow, castWindow: windows.castWindow,
+      extract: windows.extract === true, extractChars: windows.extractChars,
+    }, 'read'),
     async saveProduction(args) {
       const result = await command('saveProduction', args, true, args.receipt)
       return args.receipt ? result.result : result
@@ -207,9 +210,17 @@ export async function openLibrary(root, { audioLimit: initialAudioLimit = AUDIO_
       await tx([sql('UPDATE chapters SET rev=rev+1,title=?,text=?,characters=length(?),editorial=? WHERE id=? AND rev=?' + guard, args, 'run', 1)])
       return this.chapter(id)
     },
-    async publishEditorial(id, rev, editorial) {
-      const { changes } = await run('UPDATE chapters SET editorial=? WHERE id=? AND rev=?', json(editorial), id, rev)
-      if (!changes) throw new Error('VERSION_CONFLICT')
+    async publishEditorial(id, rev, editorial, { bumpRev = false, job = null } = {}) {
+      if (!bumpRev) {
+        const { changes } = await run('UPDATE chapters SET editorial=? WHERE id=? AND rev=?', json(editorial), id, rev)
+        if (!changes) throw new Error('VERSION_CONFLICT')
+        return
+      }
+      // The chapter moves forward so older audio is stale. This job moves with it,
+      // otherwise the open chapter stops seeing the task that just published.
+      const commands = [sql('UPDATE chapters SET rev=rev+1, editorial=? WHERE id=? AND rev=?', [json(editorial), id, rev], 'run', 1)]
+      if (typeof job === 'string') commands.push(sql('UPDATE jobs SET rev=rev+1 WHERE id=? AND chapter=? AND rev=?', [job, id, rev], 'run', 1))
+      await tx(commands)
     },
     async roles(book) {
       return (await all('SELECT id,name,gender,age,voices FROM roles WHERE book=? ORDER BY rowid', book)).map(role => ({ ...role, voices: parse(role.voices) }))
@@ -365,7 +376,11 @@ export async function openLibrary(root, { audioLimit: initialAudioLimit = AUDIO_
       const rows = await all('SELECT id,ordinal,rev,editorial FROM chapters WHERE book=? AND ordinal<? ORDER BY ordinal DESC LIMIT 8', book, ordinal)
       for (const row of rows) {
         const editorial = parse(row.editorial)
-        if (!editorial?.cast || !editorial.annotations) continue
+        if (!editorial?.cast) continue
+        if (editorial.version === 3 && Array.isArray(editorial.lines)) {
+          return { id: row.id, ordinal: row.ordinal, rev: row.rev, annotations: editorial.annotations ?? {}, lines: editorial.lines }
+        }
+        if (!editorial.annotations) continue
         return { id: row.id, ordinal: row.ordinal, rev: row.rev, annotations: editorial.annotations }
       }
       return null

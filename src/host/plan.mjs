@@ -8,6 +8,10 @@ export function speechParts(prepared, spec, options = {}) {
   let parts = speakableParts(prepared)
   let skipped = prepared.length - parts.length
   if (spec.mode === 'reading') parts = parts.map(({ instruct: _instruct, ...part }) => ({ ...part, roleId: 'narrator', emotion: 'neutral', intensity: 0 }))
+  if (options.speakText === 'extract-v1') {
+    if (parts.some(part => typeof part.source !== 'string' || !Number.isSafeInteger(part.line))) throw new Error('PLAN_MISMATCH')
+    return { parts: groupSpeech(parts), skipped }
+  }
   const spoken = applySpokenParts(parts, options)
   skipped += spoken.skipped
   parts = groupSpeech(spoken.parts)

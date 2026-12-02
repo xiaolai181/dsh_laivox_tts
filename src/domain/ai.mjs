@@ -16,9 +16,16 @@ const CHARS_PER_SEGMENT = 35
 const positive = value => (Number.isFinite(value) && value > 0 ? Math.ceil(value) : 0)
 const batches = (characters, window) => (characters > 0 ? Math.ceil(characters / window) : 0)
 
-export function estimateAiCalls({ cleanCharacters = 0, castCharacters = 0 } = {}) {
+export function extractWindowChars(selection) {
+  const limit = Math.min(16384, selection?.maxTokens || 8192)
+  return Math.min(6000, Math.max(1500, Math.floor(limit * 0.45)))
+}
+
+export function estimateAiCalls({ cleanCharacters = 0, castCharacters = 0, extract = false, windowChars } = {}) {
   const clean = batches(positive(cleanCharacters), CLEAN_WINDOW)
   const castChars = positive(castCharacters)
-  const cast = Math.max(batches(castChars, CAST_WINDOW), batches(castChars, CAST_SEGMENTS * CHARS_PER_SEGMENT))
-  return { clean, cast, requests: clean + cast, maximum: clean + cast * CAST_REPAIRS }
+  const cast = extract
+    ? batches(castChars, windowChars || extractWindowChars({}))
+    : Math.max(batches(castChars, CAST_WINDOW), batches(castChars, CAST_SEGMENTS * CHARS_PER_SEGMENT))
+  return { clean, cast, requests: clean + cast, maximum: clean + cast * (extract ? 2 : CAST_REPAIRS) }
 }

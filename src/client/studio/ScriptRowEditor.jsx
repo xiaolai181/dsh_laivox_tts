@@ -13,7 +13,14 @@ const MAX_ROLE_CHIPS = 6
 export function ScriptRowEditor({ part, roles, others = [], disabled, label, change, newRole, engine = 'edge' }) {
   const emotion = INSTRUCT_PRESETS[part.emotion] ? part.emotion : 'neutral'
   const [direction, setDirection] = useState(part.instruct ?? '')
+  const [body, setBody] = useState(part.content ?? '')
   useEffect(() => setDirection(part.instruct ?? ''), [part.instruct])
+  useEffect(() => setBody(part.content ?? ''), [part.content])
+  function commitBody() {
+    const value = body.trim()
+    if (!value || value === (part.content ?? '')) { setBody(part.content ?? ''); return }
+    change({ content: value })
+  }
   const custom = part.instruct && !INSTRUCT_PRESETS[emotion]?.includes(part.instruct)
   function commitDirection() {
     const value = normalizeInstruct(direction)
@@ -27,12 +34,9 @@ export function ScriptRowEditor({ part, roles, others = [], disabled, label, cha
           {roles.map(role=><option key={role.id} value={role.id}>{roleDisplayName(role)}</option>)}</select></label><button disabled={disabled} className="lv-subtle" onClick={() => newRole(part)}>{t("＋新角色")}</button></div>}
     {others.length > 0 && <label>{t("其他角色")}<select aria-label={t("{v1}其他角色", { v1: label })} disabled={disabled} value={others.some(role => role.id === part.roleId) ? part.roleId : ''} onChange={event => event.target.value && change({ roleId: event.target.value })}>
       <option value="">{t("其他角色…")}</option>{others.map(role => <option key={role.id} value={role.id}>{roleDisplayName(role)}</option>)}</select></label>}
-    <div className="lv-inline lv-row-emotions" role="group" aria-label={t("{v1}情绪", { v1: label })}>{Object.entries(emotions).map(([value,name])=><button disabled={disabled} key={value} aria-pressed={emotion===value} onClick={()=>change({emotion:value,intensity:presetIntensity(value,0),instruct:INSTRUCT_PRESETS[value][0]})}>{t(name)}</button>)}</div>
+    <div className="lv-inline lv-row-emotions" role="group" aria-label={t("{v1}情绪", { v1: label })}>{Object.entries(emotions).map(([value,name])=><button disabled={disabled} key={value} aria-pressed={emotion===value} onClick={()=>change({emotion:value,intensity:presetIntensity(value,0)})}>{t(name)}</button>)}</div>
     <div className="lv-row-directions">
-      <div className="lv-inline" role="group" aria-label={t("预设语气")}>{INSTRUCT_PRESETS[emotion].map((text,index)=>{
-        const strength = presetIntensity(emotion,index)
-        return <button disabled={disabled} key={text} className="lv-direction-chip" aria-pressed={part.instruct===text} onClick={()=>change({emotion,instruct:text,intensity:strength})}>{t(text)}{strength>0 && <i className="lv-strength" data-level={strength} aria-hidden="true"/>}</button>
-      })}</div>
+      {part.content != null && <label>{t('台词')}<textarea disabled={disabled} value={body} onChange={event => setBody(event.target.value)} onBlur={commitBody} onKeyDown={event => { if (event.key === 'Enter' && !event.shiftKey) { event.preventDefault(); commitBody() } }}/></label>}
       <div className="lv-row-custom">
         <label>{custom ? t('自定义语气') : t('或写一句语气')}<input disabled={disabled} value={direction} placeholder={t('例如：') + t(legacyInstruct(emotion,part.intensity) || '轻声说，带点犹豫')}
           onChange={e=>setDirection(e.target.value)} onBlur={() => commitDirection()} onKeyDown={event => { if (event.key === 'Enter') { event.preventDefault(); commitDirection() } }}/></label>

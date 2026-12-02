@@ -6,6 +6,7 @@ import { defaultSettings, narrator, roleNameKey, validateProductionPatch } from 
 import { firstTitle, proposalSummary, titleOf } from '../input.mjs'
 import { resolveGenerationOptions } from '../../domain/workflow.mjs'
 import { countAiBatches } from '../../domain/ai-batch.mjs'
+import { extractWindowChars } from '../../domain/ai.mjs'
 import { SEGMENT_VERSION } from '../../domain/segment.mjs'
 import { retentionCutoff } from '../snippets.mjs'
 import { ROLE_AGES, VOICE_RULE_LATEST } from '../../domain/voice-assignment.mjs'
@@ -593,7 +594,7 @@ const estimateChapter = db.prepare(`SELECT c.id,c.book,c.text,c.characters,c.rev
   FROM chapters c JOIN books b ON b.id=c.book WHERE c.id=?`)
 const estimateRoles = db.prepare('SELECT id FROM roles WHERE book=?')
 
-function estimateGroup({ ids, input, cleanWindow, castWindow }) {
+function estimateGroup({ ids, input, cleanWindow, castWindow, extract, extractChars }) {
   if (!Array.isArray(ids) || !ids.length || ids.length > 16) throw fault('INVALID_INPUT')
   const books = new Map()
   const estimated = ids.map(id => {
@@ -608,7 +609,7 @@ function estimateGroup({ ids, input, cleanWindow, castWindow }) {
     const provisional = spec.clean && spec.cast
     const removed = spec.clean ? [] : (spec.reuse || spec.purpose === 'cast' ? editorial?.removed ?? [] : [])
     const counts = spec.clean || spec.cast
-      ? countAiBatches({ text: row.text, removed, clean: spec.clean, cast: spec.cast, cleanWindow, castWindow, version: SEGMENT_VERSION })
+      ? countAiBatches({ text: row.text, removed, clean: spec.clean, cast: spec.cast, cleanWindow, castWindow, version: SEGMENT_VERSION, extract: extract === true && Boolean(spec.cast), extractChars: Number.isFinite(extractChars) ? extractChars : extractWindowChars({}) })
       : { clean: 0, cast: 0, requests: 0 }
     return {
       id: row.id, rev: row.rev, rolesRev: row.rolesRev, editorialResultJob: editorial?.resultJob ?? null,

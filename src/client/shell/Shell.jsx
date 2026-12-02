@@ -102,7 +102,7 @@ export function Shell({ player, navigation, memory, isPanelActive, useSessions, 
   const railChapters = useResults('library/chapters', scene.scene !== 'library' || shelfOpen ? w.book || false : false, 80,
     chapterQuery ? 0 : Math.floor(((chapter?.ordinal ?? 1) - 1) / 80) * 80, w.shelfVersion, chapterQuery)
   const roleData = useMemo(() => chapter ? mergeRoles(chapter, w.roleDraft) : { roles: [], conflicts: [] }, [chapter?.roles, w.roleDraft])
-  const staleScript = w.scriptDraft && (w.scriptDraft.base.rev !== chapter?.rev || w.scriptDraft.base.editorialResultJob !== chapter?.editorialResultJob)
+  const staleScript = w.scriptDraft && (w.scriptDraft.base.rev !== chapter?.rev || (w.scriptDraft.base.editorialResultJob ?? null) !== (chapter?.editorialResultJob ?? null))
   const text = w.draft.text ?? chapter?.text ?? ''
   const keyMissing = options.engine === 'laivox' && w.keyInfo?.configured === false
   const view = productionView(chapter, options, { keyMissing })

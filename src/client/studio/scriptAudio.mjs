@@ -4,9 +4,18 @@ import { speakableParts } from '../../domain/voice-assignment.mjs'
 
 const FIELDS = ['roleId', 'emotion', 'intensity', 'instruct']
 
+function lineGroups(source) {
+  return [...(source?.lines ?? [])].sort((a, b) => a.start - b.start || a.id - b.id).map(line => ({
+    id: line.id, start: line.start, end: line.end, text: line.content, content: line.content, source: line.source, line: line.id,
+    roleId: line.roleId ?? 'narrator', emotion: line.emotion ?? 'neutral', intensity: line.intensity ?? 0,
+    ...(line.instruct ? { instruct: line.instruct } : {}), sourceIds: [line.id],
+  }))
+}
+
 export function scriptGroups(chapter, draft) {
   if (!chapter) return []
   const source = draft ?? chapter.editorial
+  if (source?.version === 3 && Array.isArray(source.lines)) return lineGroups(source)
   const version = segmentVersion(chapter.editorial)
   const segments = draft ? segmentChapter(chapter.text, source?.removed ?? [], version) : (chapter.script ?? segmentChapter(chapter.text ?? '', source?.removed ?? [], version))
   const annotations = source?.annotations ?? {}
@@ -20,6 +29,9 @@ export function synthGroups(chapter, draft, roles, mode) {
   const segments = draft
     ? segmentChapter(chapter.text, source?.removed ?? [], version)
     : (chapter.script ?? segmentChapter(chapter.text ?? '', source?.removed ?? [], version))
+  if (mode !== 'reading' && source?.version === 3 && Array.isArray(source.lines)) {
+    return speakableParts(lineGroups(source))
+  }
   const annotations = source?.annotations ?? {}
   let parts = speakableParts(segments.map(part => ({ ...part, ...annotations[part.id] })))
   if (mode === 'reading') parts = parts.map(({ instruct: _instruct, ...part }) => ({ ...part, roleId: 'narrator', emotion: 'neutral', intensity: 0 }))
@@ -28,9 +40,9 @@ export function synthGroups(chapter, draft, roles, mode) {
 
 export function rowChanged(part, annotations, saved) {
   return (part.sourceIds ?? [part.id]).some(id => {
-    const next = annotations?.[id] ?? {}
-    const previous = saved?.[id] ?? {}
-    return FIELDS.some(key => (next[key] ?? undefined) !== (previous[key] ?? undefined))
+    const next = annotations?.[id] ?? (Array.isArray(annotations) ? annotations.find(line => line.id === id) : undefined) ?? {}
+    const previous = saved?.[id] ?? (Array.isArray(saved) ? saved.find(line => line.id === id) : undefined) ?? {}
+    return ['content', ...FIELDS].some(key => (next[key] ?? undefined) !== (previous[key] ?? undefined))
   })
 }
 

@@ -145,7 +145,13 @@ export function resolveRoleConflict(draft, chapter, conflict, keep) {
 export function mergeProgress(view, progress) {
   const before = Array.isArray(view?.media) ? view.media : []
   const media = Array.isArray(progress?.media)
-    ? progress.media.map((part, n) => part.text === undefined && before[n] && before[n].id === part.id && before[n].text !== undefined ? { ...part, text: before[n].text } : part)
+    ? progress.media.map((part, n) => {
+        const previous = before[n]
+        if (!previous || previous.id !== part.id) return part
+        const text = part.text === undefined && previous.text !== undefined ? previous.text : part.text
+        const source = part.source === undefined && previous.source !== undefined ? previous.source : part.source
+        return text === part.text && source === part.source ? part : { ...part, ...(text !== undefined ? { text } : {}), ...(source !== undefined ? { source } : {}) }
+      })
     : progress?.media
   return { ...view, ...progress, ...(media === undefined ? {} : { media }) }
 }

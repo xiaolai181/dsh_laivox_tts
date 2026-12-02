@@ -1,5 +1,6 @@
 import { createHash, randomBytes } from 'node:crypto'
-import { CAST_WINDOW } from '../domain/ai.mjs'
+import { CAST_WINDOW, extractWindowChars } from '../domain/ai.mjs'
+import { EXTRACT_SCRIPT } from '../domain/script-lines.mjs'
 import { castSegmentsFor, countAiBatches } from '../domain/ai-batch.mjs'
 import { messageFor } from '../domain/messages.mjs'
 import { AI_PLAN_VERSION, aiPlanCode, chapterFingerprint, optionSnapshot, samePlan, selectionSnapshot, signAiPlan, verifyAiPlan } from './ai-plan.mjs'
@@ -12,7 +13,10 @@ import { checkedText, firstTitle } from './input.mjs'
 export const PROPOSAL_TEXT_LIMIT = 20_000
 
 function proposalSummary(text, { clean, cast, engine }) {
-  const requests = countAiBatches({ text, clean: clean === true, cast: cast === true }).requests
+  const requests = countAiBatches({
+    text, clean: clean === true, cast: cast === true,
+    extract: EXTRACT_SCRIPT && cast === true, extractChars: extractWindowChars({}),
+  }).requests
   return { title: firstTitle(text), characters: text.length, requests, engine, clean: clean === true, cast: cast === true }
 }
 
@@ -67,6 +71,7 @@ export function registerChat(ctx, { library, jobs, imports, errorCode, speech })
     const counts = countAiBatches({
       text, clean, cast, removed: [],
       castWindow: { chars: CAST_WINDOW, segments: castSegmentsFor(resolved) },
+      extract: EXTRACT_SCRIPT && cast, extractChars: extractWindowChars(resolved),
     })
     const snapshot = {
       v: AI_PLAN_VERSION, subject, chapters: [],

@@ -2,6 +2,7 @@ import { deferText, displayText, isDeferredText, translate as t } from '../i18n/
 import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from 'react'
 import { explain, formatBytes, get, post, url } from '../api.mjs'
 import { nextPollDelay } from './polling.mjs'
+import { rebaseScriptDraft } from '../../domain/script-lines.mjs'
 import { chapterBase, clearLastChapter, dropRoleVoice, lastChapterKey, liftDraftBase, mergeProgress, mergeRoles, resolveRoleConflict, roleDraftUpdate } from './state.mjs'
 import { decideListen, runFollowListen } from '../player/listenPlan.mjs'
 import { KEEP_PREVIOUS_AUDIO } from '../../domain/production.mjs'
@@ -229,6 +230,11 @@ export function useWorkbench(player, navigation, memory) {
   function editScript(value) {
     if (value) memory.scripts.set(chapterKey, { ...value, base: scriptDraft?.base ?? chapterBase(chapter) })
     else memory.scripts.delete(chapterKey)
+    repaint()
+  }
+  function restoreScript() {
+    if (!chapter || !scriptDraft) return
+    memory.scripts.set(chapter.id, rebaseScriptDraft(scriptDraft, chapter))
     repaint()
   }
   function editRole(patch) {
@@ -514,8 +520,9 @@ export function useWorkbench(player, navigation, memory) {
       const script = memory.scripts.get(key)
       const title = bodyDraft.title ?? target?.title ?? ''
       const body = bodyDraft.text ?? target?.text ?? ''
+      const scriptBody = script?.version === 3 && Array.isArray(script.lines) ? script.lines : script?.annotations
       const payload = [title, body].filter(Boolean).join('\n\n')
-        + (script ? '\n\n' + JSON.stringify(script.annotations, null, 2) : '')
+        + (script ? '\n\n' + JSON.stringify(scriptBody, null, 2) : '')
       if (!navigator.clipboard?.writeText) { flashNotice(deferText(() => t('无法访问剪贴板，请手动复制。'))); return }
       navigator.clipboard.writeText(payload).then(
         () => flashNotice(deferText(() => t('草稿已复制'))),
@@ -578,10 +585,12 @@ export function useWorkbench(player, navigation, memory) {
     const key = target?.id ?? 'new'
     const bodyDraft = memory.drafts.get(key)
     const script = memory.scripts.get(key)
+    const scriptStale = Boolean(script?.base && target && (script.base.rev !== target.rev || (script.base.editorialResultJob ?? null) !== (target.editorialResultJob ?? null)))
+    const activeScript = scriptStale ? null : script
     const roles = target && memory.roles.get(target.book)
     const requestKey = 'save:' + key
     const savedChapter = !target && creation?.savedChapter
-    if (!savedChapter && !memory.operations.has(requestKey) && !bodyDraft && !script && !roles) return target
+    if (!savedChapter && !memory.operations.has(requestKey) && !bodyDraft && !activeScript && !roles) return target
     if (busyRef.current.has(requestKey)) return
     busyRef.current.add(requestKey); repaint()
     try {
@@ -603,24 +612,24 @@ export function useWorkbench(player, navigation, memory) {
           setPanel('roles')
           throw new Error('ROLE_DRAFT_CONFLICT')
         }
-        if (target && bodyDraft?.text !== undefined && bodyDraft.text !== target.text && (script || target.editorial)) {
+        if (target && bodyDraft?.text !== undefined && bodyDraft.text !== target.text && (activeScript || target.editorial)) {
           const choice = await decide({ title: deferText(() => t('保存新正文？')), text: deferText(() => t('保存后需要重新检查清洗结果和台词。之前生成的音频仍可播放。')),
             choices: [['save', deferText(() => t('保存新正文'))], [null, deferText(() => t('返回编辑'))]] })
           if (!choice) return
           dropScript = true
         }
         const live = chapterBase(target)
-        const base = bodyDraft?.base ?? (dropScript ? null : script?.base) ?? live
+        const base = bodyDraft?.base ?? (dropScript ? null : activeScript?.base) ?? live
         if (target && (base.rev !== live.rev || base.editorialResultJob !== live.editorialResultJob ||
-          (script && !dropScript && (script.base.rev !== live.rev || script.base.editorialResultJob !== live.editorialResultJob)))) throw new Error('VERSION_CONFLICT')
+          (activeScript && !dropScript && (activeScript.base.rev !== live.rev || activeScript.base.editorialResultJob !== live.editorialResultJob)))) throw new Error('VERSION_CONFLICT')
       }
       const result = await operation(requestKey, 'production/save', {
         body: { id: target?.id, book: target?.book ?? appendBook?.id, base: chapterBase(target), patch: {
           bookTitle: !target && !appendBook ? bodyDraft?.bookTitle : undefined,
-          title: bodyDraft?.title, text: bodyDraft?.text, editorial: dropScript ? undefined : script ?? undefined,
+          title: bodyDraft?.title, text: bodyDraft?.text, editorial: dropScript ? undefined : activeScript ?? undefined,
           roles: roles ? [...roles.patches.values()] : [],
         } },
-        snapshot: { bodyDraft, script, roles },
+        snapshot: { bodyDraft, script: activeScript, roles },
       })
       const committed = result.result
       const snapshot = result.snapshot
@@ -1448,7 +1457,7 @@ export function useWorkbench(player, navigation, memory) {
     notice: liveNotice, setNotice, clearNotice, flashNotice, openUsageDayAction, errors, clearError: () => { setError(''); setBlocked(null) }, blocked, decide, dialog, answer, memory, selection, setSelection, shelfVersion,
     selectRows, invertRows, clearSelection, selectBook,
     importEntry, showImport, jobCounts, actions, jobAction, queueScope, setQueueScope,
-    navigate, jumpAnchor, chapterNotes, reloadNotes, cancelCreation, refresh, listenOlder, reloadChapter, save, generate, listenFrom, clearListen, editDraft, editScript, editRole, saveRoleVoice, saveRoleProfile, upgradeVoiceRule, discardRoles, chooseRoleConflict, clearAudio,
+    navigate, jumpAnchor, chapterNotes, reloadNotes, cancelCreation, refresh, listenOlder, reloadChapter, save, generate, listenFrom, clearListen, editDraft, editScript, restoreScript, editRole, saveRoleVoice, saveRoleProfile, upgradeVoiceRule, discardRoles, chooseRoleConflict, clearAudio,
     renameBook, deleteBook, forgetBooks, exportState, exportFormat, setExportFormat, exportBook, cancelExport, compact,
     refreshShelf: () => changeShelf(n => n + 1),
   }

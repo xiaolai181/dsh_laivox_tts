@@ -7,11 +7,11 @@ import { Icon } from '../components/Icon.jsx'
 import { ScriptRowEditor } from './ScriptRowEditor.jsx'
 import { INSTRUCT_PRESETS, presetIntensity } from '../../domain/voice-direction.mjs'
 import { roleColor } from '../stage/roleColor.mjs'
-import { groupSpeech, segmentChapter, segmentVersion } from '../../domain/segment.mjs'
+import { segmentChapter, segmentVersion } from '../../domain/segment.mjs'
 import { explain, get, post, url } from '../api.mjs'
 import { startExcerptDownload } from '../workbench/downloads.mjs'
 import { chapterRoles } from '../workbench/state.mjs'
-import { excerptSelection, marksUnspokenName, rowAudio, rowChanged, rowQueued, rowRetakeState, synthGroups, unspokenSegmentIds } from './scriptAudio.mjs'
+import { excerptSelection, marksUnspokenName, rowAudio, rowChanged, rowQueued, rowRetakeState, scriptGroups, synthGroups, unspokenSegmentIds } from './scriptAudio.mjs'
 import { stripSpeakerPrefix } from '../../domain/spoken-text.mjs'
 import { edgeDeliveryNote } from '../workbench/enginePitch.mjs'
 import { productionView } from '../workbench/productionView.mjs'
@@ -25,7 +25,7 @@ import { effectiveVoices, narratorDefaultFor } from './voiceLabels.mjs'
 const labels = { neutral: '平静', happy: '喜悦', sad: '悲伤', angry: '愤怒', afraid: '害怕', tense: '紧张', gentle: '温柔' }
 
 function spokenLine(part, next, roleIds, mode) {
-  if (!marksUnspokenName(mode)) return part.text
+  if (part.content != null || !marksUnspokenName(mode)) return part.text
   const own = part.roleId !== 'narrator' ? stripSpeakerPrefix(part.text, roleIds.get(part.roleId)?.name) : null
   const tag = part.roleId === 'narrator' && next && next.roleId !== 'narrator' && next.line === part.line && next.start === part.end
     ? stripSpeakerPrefix(part.text, roleIds.get(next.roleId)?.name) : null
@@ -34,7 +34,7 @@ function spokenLine(part, next, roleIds, mode) {
   const prefix = part.text.slice(0, mark.offset)
   return <>{prefix ? <span aria-label={t('这个名字不会被朗读')}>{prefix}</span> : null}{mark.text}</>
 }
-export function ScriptList({ chapter, roles, draft, setDraft, stale, textDirty, notify, busy, player, newRole, options, generate, jobAction, actions, openSettings, openRoles, openDay, packPage, onPreparePack, focus, onFocusApplied, pendingCount = 0, confirmSave, saveVoice, narratorSetting, keyInfo }) {
+export function ScriptList({ chapter, roles, draft, setDraft, restoreDraft, stale, textDirty, notify, busy, player, newRole, options, generate, jobAction, actions, openSettings, openRoles, openDay, packPage, onPreparePack, focus, onFocusApplied, pendingCount = 0, confirmSave, saveVoice, narratorSetting, keyInfo }) {
   const listRef = useRef(null)
   const [roleFilter, setRoleFilter] = useState('')
   const [search, setSearch] = useState('')
@@ -49,22 +49,36 @@ export function ScriptList({ chapter, roles, draft, setDraft, stale, textDirty, 
   const [plan, setPlan] = useState(null)
   const [planTry, setPlanTry] = useState(0)
   const readOnly = stale || textDirty || busy
-  const state = draft ?? chapter.editorial ?? { removed: [], annotations: {} }
+  const state = (stale ? null : draft) ?? chapter.editorial ?? { removed: [], annotations: {} }
   const version = segmentVersion(chapter.editorial)
-  const change = (part, change) => {
+  const usingLines = state.version === 3 && Array.isArray(state.lines)
+  const lineById = new Map((state.lines ?? []).map(line => [line.id, line]))
+  const change = (part, patch) => {
+    if ((state.version === 3 || chapter.editorial?.version === 3) && Array.isArray(state.lines ?? chapter.editorial?.lines)) {
+      const current = state.lines ?? chapter.editorial.lines
+      const lines = current.map(line => {
+        if (!(part.sourceIds ?? [part.id]).includes(line.id)) return line
+        const next = { ...line, ...patch, id: line.id }
+        if ((patch.content != null && patch.content !== line.content) || (patch.instruct != null && patch.instruct !== line.instruct) || (patch.roleId && patch.roleId !== line.roleId) || (patch.emotion != null && patch.emotion !== line.emotion) || (patch.intensity != null && patch.intensity !== line.intensity)) next.edited = true
+        return next
+      })
+      setDraft({ ...state, version: 3, removed: state.removed ?? chapter.editorial?.removed ?? [], lines })
+      return
+    }
     const annotations = { ...state.annotations }
     for (const id of part.sourceIds) {
       const previous = annotations[id] ?? { roleId: 'narrator', emotion: 'neutral', intensity: 0 }
-      annotations[id] = { ...previous, ...change, id }
+      annotations[id] = { ...previous, ...patch, id }
     }
     setDraft({ ...state, version, annotations })
   }
-  const segments = useMemo(() => draft ? segmentChapter(chapter.text, state.removed, version) : chapter.script, [chapter.text, chapter.script, state.removed, !!draft, version])
-  const groups = useMemo(() => groupSpeech(segments.map(part => ({ ...part, ...state.annotations[part.id] }))), [segments, state.annotations])
+  const segments = useMemo(() => usingLines ? [] : (draft && !stale ? segmentChapter(chapter.text, state.removed, version) : chapter.script), [chapter.text, chapter.script, state.removed, !!draft, stale, usingLines, version])
+  const shownDraft = stale ? null : draft
+  const groups = useMemo(() => scriptGroups(chapter, shownDraft), [chapter, shownDraft])
   const split = useMemo(() => chapterRoles(roles, groups, null), [roles, groups])
   const view = productionView(chapter, options)
   const mode = view.shown.mode
-  const unspoken = useMemo(() => unspokenSegmentIds(chapter, draft, roles, mode), [chapter, draft, roles, mode])
+  const unspoken = useMemo(() => unspokenSegmentIds(chapter, shownDraft, roles, mode), [chapter, shownDraft, roles, mode])
   const isUnspokenRow = part => (part.sourceIds ?? [part.id]).every(id => unspoken.has(id))
   const engine = view.shown.engine
   const directory = useVoiceDirectory(engine)
@@ -192,7 +206,7 @@ export function ScriptList({ chapter, roles, draft, setDraft, stale, textDirty, 
     : chapter.operation?.state === 'paused' ? t('本章有已暂停的任务，先继续或取消后再重新合成')
     : removedDirty ? t('已移除的行有未保存修改，先保存或放弃') : ''
   function lineFacts(part) {
-    const changed = Boolean(draft) && rowChanged(part, state.annotations, chapter.editorial?.annotations)
+    const changed = Boolean(draft) && !stale && rowChanged(part, usingLines ? state.lines : state.annotations, usingLines ? chapter.editorial?.lines : chapter.editorial?.annotations)
     const audio = rowAudio(part, plan)
     const retakeState = changed ? null : retakeStateOf(part)
     const queued = !changed && !retakeState && audio.audio !== 'ready' && rowQueued(part, chapter.operation, mode, engine)
@@ -283,13 +297,14 @@ export function ScriptList({ chapter, roles, draft, setDraft, stale, textDirty, 
   }
   const canExcerpt = Boolean(chapter.playbackJob?.id && chapter.media?.some(m => m.ready) && selection.size > 0)
   return <section className="lv-editor" aria-label={t("角色与台词")}>
-    <div className="lv-heading"><small>{(chapter.media?.length || synthGroups(chapter, draft, roles, mode).length)}{" " + t("段 · 按当前模式：")}{mode === 'multi' ? t('多角色演绎') : t('单人朗读')} · {draft ? t('修改尚未保存') : t('点击「调整」编辑配音')}{plan?.status === 'ok' ? t(" · 已合成 {v1} / {v2} 段", { v1: groups.filter(part => !isUnspokenRow(part) && rowAudio(part, plan).audio === 'ready' && !rowChanged(part, state.annotations, chapter.editorial?.annotations)).length, v2: groups.filter(part => !isUnspokenRow(part)).length }) : ''}</small>
+    <div className="lv-heading"><small>{(chapter.media?.length || synthGroups(chapter, shownDraft, roles, mode).length)}{" " + t("段 · 按当前模式：")}{mode === 'multi' ? t('多角色演绎') : t('单人朗读')} · {draft ? t('修改尚未保存') : t('点击「调整」编辑配音')}{plan?.status === 'ok' ? t(" · 已合成 {v1} / {v2} 段", { v1: groups.filter(part => !isUnspokenRow(part) && rowAudio(part, plan).audio === 'ready' && !rowChanged(part, usingLines ? state.lines : state.annotations, usingLines ? chapter.editorial?.lines : chapter.editorial?.annotations)).length, v2: groups.filter(part => !isUnspokenRow(part)).length }) : ''}</small>
       {engine === 'edge' && mode === 'multi' && <small>{edgeDeliveryNote('multi')}</small>}
       {draft && <div className="lv-inline"><button disabled={busy} onClick={() => setDraft(null)}>{t("放弃台词草稿")}</button>
-        {stale && <button onClick={() => navigator.clipboard.writeText(JSON.stringify(draft.annotations, null, 2))
+        {stale && <button disabled={busy} onClick={() => restoreDraft?.()}>{t("恢复我的修改")}</button>}
+        {stale && <button onClick={() => navigator.clipboard.writeText(JSON.stringify(draft.version === 3 ? draft.lines : draft.annotations, null, 2))
           .then(() => notify(deferText(() => t('已复制台词标注草稿'))), () => notify(deferText(() => t('无法访问剪贴板。'))))}>{t("复制台词标注")}</button>}</div>}
     </div>
-    {stale && <p role="status">{t("本章已有新结果。请先复制需要保留的台词修改，或放弃草稿后重新编辑。")}</p>}
+    {stale && <p role="status">{t("本章已有新结果。可以恢复仍对得上的修改，或放弃草稿。")}</p>}
     {textDirty && <p role="status">{t("正文有未保存修改。请先保存正文，再编辑新台词。")}</p>}
     <RemovedLines chapter={chapter} state={state} setDraft={setDraft} readOnly={readOnly}/>
     {roles.length > 40 && <label>{t("筛选可改派的角色")}<input value={query} onChange={event => setQuery(event.target.value)} placeholder={t("输入角色名查看更多")}/></label>}
@@ -303,7 +318,7 @@ export function ScriptList({ chapter, roles, draft, setDraft, stale, textDirty, 
       <div className="lv-inline"><label className="lv-check"><input type="checkbox" checked={dialogueOnly} onChange={e=>setDialogueOnly(e.target.checked)}/>{t("只看对白")}</label><input aria-label={t("搜索台词")} value={search} onChange={e=>setSearch(e.target.value)} placeholder={t("搜索台词")}/><button aria-pressed={selecting} onClick={()=>{setSelecting(!selecting);setSelection(new Set())}}>{t("批量选择")}</button></div>
       {selecting && <div className="lv-inline"><span>{t("已选") + " "}{selection.size}{" " + t("段")}</span><button disabled={readOnly} onClick={()=>setSelection(new Set(filtered.map(part=>part.id)))}>{t("全选筛选结果")}</button>
         <select aria-label={t("批量改派说话人")} disabled={readOnly || !selection.size} value="" onChange={e=>batchChange({roleId:e.target.value})}><option value="">{t("改派说话人")}</option>{roles.map(role=><option key={role.id} value={role.id}>{roleDisplayName(role)}</option>)}</select>
-        <select aria-label={t("批量设置情绪")} disabled={readOnly || !selection.size} value="" onChange={e => { const value = e.target.value; if (!INSTRUCT_PRESETS[value]) return; batchChange({ emotion: value, intensity: presetIntensity(value), instruct: INSTRUCT_PRESETS[value][0] }) }}><option value="">{t("设置情绪")}</option>{Object.entries(labels).map(([id,label])=><option key={id} value={id}>{t(label)}</option>)}</select>
+        <select aria-label={t("批量设置情绪")} disabled={readOnly || !selection.size} value="" onChange={e => { const value = e.target.value; if (!INSTRUCT_PRESETS[value]) return; batchChange({ emotion: value, intensity: presetIntensity(value) }) }}><option value="">{t("设置情绪")}</option>{Object.entries(labels).map(([id,label])=><option key={id} value={id}>{t(label)}</option>)}</select>
         <button disabled={readOnly || !selection.size} onClick={()=>batchChange({instruct:undefined})}>{t("清除语气")}</button>
         {canExcerpt && <button type="button" onClick={batchExcerpt}>{t("导出高光片段")}</button>}</div>}
     </div>
@@ -322,14 +337,15 @@ export function ScriptList({ chapter, roles, draft, setDraft, stale, textDirty, 
         <div className="lv-script-who"><span>{number} · {speaker}</span><small>{part.intensity===2?t('强烈 · '):''}{t(labels[emotion] ?? labels.neutral)}</small><small>{lineVoice(roleId)}{canPickVoice(roleId) && <button type="button" className="lv-link" disabled={busy} onClick={() => setPicking(roleId)}>{t('换音色')}</button>}</small></div>
         <div className="lv-script-main">
           <p>{spokenLine(part, groups[number], roleIds, mode)}</p>
+          {usingLines && part.source && <details className="lv-script-source"><summary>{t("对照原文")}</summary><p>{part.source}</p></details>}
           <button className="lv-direction" onClick={()=>setEditing(part.id)}>{part.instruct ? '— '+part.instruct : t('旧版语气')}</button>
           {retakeError && <small className="lv-script-error" role="alert">{retakeError}</small>}
           {editing === part.id && <>
             {controls(part, t("第 {v1} 段", { v1: number }))}
             {part.sourceIds.length > 1 && <details className="lv-script-detail"><summary>{t("分别调整片段")}</summary>
               {part.sourceIds.map(id => <div className="lv-script-fragment" key={id}>
-                <p>{segments[id].text}</p>
-                {controls({ ...segments[id], ...state.annotations[id], sourceIds: [id] }, t("原始片段 {v1} ", { v1: id + 1 }))}
+                <p>{(usingLines ? lineById.get(id)?.content : segments[id]?.text) ?? ''}</p>
+                {controls({ ...(usingLines ? lineById.get(id) : segments[id]), ...(usingLines ? {} : state.annotations?.[id]), sourceIds: [id], text: usingLines ? lineById.get(id)?.content : segments[id]?.text, content: usingLines ? lineById.get(id)?.content : undefined }, t("原始片段 {v1} ", { v1: id + 1 }))}
               </div>)}
             </details>}
           </>}

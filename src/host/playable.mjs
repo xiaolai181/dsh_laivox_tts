@@ -34,5 +34,9 @@ export function staleReason(text, job) {
   if (!(version >= 2) || !Array.isArray(parts) || !parts.length) return null
   if (parts.some(part => typeof part.text !== 'string')) return null
   const body = typeof text === 'string' ? text : ''
+  if (job?.progress?.script === 'extract-v1') {
+    if (parts.some(part => typeof part.source !== 'string')) return null
+    return parts.some(part => body.slice(part.start, part.end) !== part.source) ? 'text' : 'edit'
+  }
   return parts.some(part => body.slice(part.start, part.end) !== part.text) ? 'text' : 'edit'
 }

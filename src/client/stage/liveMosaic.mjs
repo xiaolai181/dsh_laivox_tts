@@ -27,16 +27,21 @@ export function buildMosaic(text, live, { playing = null, engineLanes = 2 } = {}
   const removed = Array.isArray(live.removed) ? live.removed : []
   const segments = live.version == null ? segmentChapter(text, removed) : segmentChapter(text, removed, live.version)
   const cast = new Map()
+  const ranged = []
   const roles = []
-  for (const [id, roleId, emotion] of live.cast?.items ?? []) {
-    cast.set(id, { roleId, emotion })
+  for (const item of live.cast?.items ?? []) {
+    const rangedItem = item.length >= 4 && typeof item[0] === 'number' && typeof item[1] === 'number'
+    const roleId = rangedItem ? item[2] : item[1]
+    const emotion = rangedItem ? item[3] : item[2]
+    if (rangedItem) ranged.push({ start: item[0], end: item[1], roleId, emotion })
+    else cast.set(item[0], { roleId, emotion })
     if (roleId && !roles.includes(roleId)) roles.push(roleId)
   }
   const parts = Array.isArray(live.parts) ? live.parts : []
   const reading = !live.cast
   let blocks = segments.map(segment => {
     const part = partAt(parts, segment.start)
-    const known = cast.get(segment.id)
+    const known = cast.get(segment.id) ?? ranged.find(item => segment.start < item.end && segment.end > item.start)
     const ready = part >= 0 && parts[part][2] === 1
     const state = ready ? 'ready' : known ? 'cast' : 'pending'
     return { key: 's' + segment.id, start: segment.start, chars: segment.end - segment.start, part, state,

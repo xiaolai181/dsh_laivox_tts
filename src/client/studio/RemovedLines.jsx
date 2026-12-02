@@ -12,6 +12,10 @@ export function RemovedLines({ chapter, state, setDraft, readOnly }) {
   },[chapter.text,state.removed])
   const shown = Math.min(page,Math.max(0,Math.ceil(removed.length/50)-1))
   function restore(line) {
+    if (state.version === 3 && Array.isArray(state.lines)) {
+      setDraft({ ...state, removed: state.removed.filter(id => id !== line) })
+      return
+    }
     const version = segmentVersion(chapter.editorial)
     const segments = segmentChapter(chapter.text,state.removed,version)
     const next = state.removed.filter(id => id!==line)

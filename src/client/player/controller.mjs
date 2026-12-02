@@ -147,8 +147,16 @@ export function createPlayerController({
   function keptSegments(media, chapterId) {
     if (state.chapter !== chapterId || !Array.isArray(media)) return media
     const previous = new Map()
-    for (const part of state.segments ?? []) if (part?.id != null && part.text !== undefined) previous.set(part.id, part.text)
-    return media.map(part => part?.text === undefined && part?.id != null && previous.has(part.id) ? { ...part, text: previous.get(part.id) } : part)
+    for (const part of state.segments ?? []) if (part?.id != null && (part.text !== undefined || part.source !== undefined)) previous.set(part.id, part)
+    return media.map(part => {
+      const saved = part?.id != null ? previous.get(part.id) : undefined
+      if (!saved) return part
+      return {
+        ...part,
+        ...(part?.text === undefined && saved.text !== undefined ? { text: saved.text } : {}),
+        ...(part?.source === undefined && saved.source !== undefined ? { source: saved.source } : {}),
+      }
+    })
   }
   function swapTo(chapter, at, wasPlaying) {
     pendingSwap = null

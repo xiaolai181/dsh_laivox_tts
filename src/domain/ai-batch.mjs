@@ -1,5 +1,6 @@
-import { isSeparator, iterateChapterSegments, iterateSourceLines, SEGMENT_VERSION } from './segment.mjs'
-import { CAST_SEGMENTS, CAST_WINDOW, CLEAN_WINDOW } from './ai.mjs'
+import { isSeparator, iterateChapterSegments, iterateSourceLines, sourceLines, SEGMENT_VERSION } from './segment.mjs'
+import { CAST_SEGMENTS, CAST_WINDOW, CLEAN_WINDOW, extractWindowChars } from './ai.mjs'
+import { splitOversized } from './script-lines.mjs'
 
 const CAST_OUTPUT_CEILING = 16384
 
@@ -7,6 +8,34 @@ const CAST_OUTPUT_CEILING = 16384
 // request stays well inside the stream timeouts.
 export function castOutputLimit(selection) {
   return Math.min(CAST_OUTPUT_CEILING, selection?.maxTokens || 8192)
+}
+
+export { extractWindowChars }
+
+// Contiguous original slices. A removed line or a separator closes the window.
+export function extractSourceWindows(text, removed = [], limit = extractWindowChars({})) {
+  const hidden = new Set(removed)
+  const windows = []
+  let current = null
+  const flush = () => { if (current) { windows.push(current); current = null } }
+  for (const line of sourceLines(String(text ?? ''))) {
+    if (hidden.has(line.id) || isSeparator(line.text) || !line.text.trim()) { flush(); continue }
+    let offset = 0
+    for (const piece of splitOversized(line.text, limit)) {
+      const start = line.start + offset
+      const end = start + piece.length
+      offset += piece.length
+      if (current && start >= current.end && start - current.end <= 1 && end - current.start <= limit) {
+        current.end = end
+        current.text = text.slice(current.start, current.end)
+      } else {
+        flush()
+        current = { start, end, text: piece }
+      }
+    }
+  }
+  flush()
+  return windows
 }
 
 // About 25-35 output tokens per compact item; smaller budgets get fewer segments.
@@ -41,14 +70,15 @@ function* cleanCandidates(text) {
 }
 
 // Regular calls only. Repair requests are possible and are not part of this count.
-export function countAiBatches({ text = '', removed = [], clean = false, cast = false, cleanWindow = CLEAN_WINDOW, castWindow = { chars: CAST_WINDOW, segments: CAST_SEGMENTS }, version = SEGMENT_VERSION } = {}) {
+export function countAiBatches({ text = '', removed = [], clean = false, cast = false, cleanWindow = CLEAN_WINDOW, castWindow = { chars: CAST_WINDOW, segments: CAST_SEGMENTS }, version = SEGMENT_VERSION, extract = false, extractChars = extractWindowChars({}) } = {}) {
   let cleanCount = 0
   let castCount = 0
   if (clean) {
     for (const _ of windowGroups(cleanCandidates(text), cleanWindow)) cleanCount++
   }
   if (cast) {
-    for (const group of windowGroups(iterateChapterSegments(text, removed, version), castWindow.chars, castWindow.segments)) {
+    if (extract) castCount = extractSourceWindows(text, removed, extractChars).length
+    else for (const group of windowGroups(iterateChapterSegments(text, removed, version), castWindow.chars, castWindow.segments)) {
       if (group.some(part => !isSeparator(part.text))) castCount++
     }
   }

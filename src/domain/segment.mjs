@@ -195,6 +195,7 @@ export function groupSpeech(parts) {
       && (last.instruct || '') === (next.instruct || '')
       && [...(last.text + next.text)].length <= 180) {
       last.text += next.text
+      if (typeof last.source === 'string' && typeof next.source === 'string') last.source += next.source
       last.end = next.end
       last.sourceIds.push(next.id)
     } else groups.push({ ...next, sourceIds: [next.id] })

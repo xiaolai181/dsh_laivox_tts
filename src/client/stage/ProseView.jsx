@@ -69,8 +69,10 @@ export function ProseView({ chapter, player, notify, onSeek, jumpAnchor, notes, 
   let span = null
   if (part && !stale && Number.isFinite(part.start) && Number.isFinite(part.end) && part.end > part.start) {
     const text = part.text ?? original.slice(part.start, part.end)
+    const sameWords = typeof part.source !== 'string' || part.source.replace(/\s+/gu, '') === String(text).replace(/\s+/gu, '')
     const { read } = positionAt(text, offset, part.seconds, marks)
-    span = { start: part.start, end: part.end, read: part.start + Math.round((text.length ? read / text.length : 0) * (part.end - part.start)) }
+    const readAt = sameWords && text.length ? part.start + Math.round(read / text.length * (part.end - part.start)) : part.end
+    span = { start: part.start, end: part.end, read: readAt }
   }
   const active = activeLineAt(lines, part?.start)
   const index = useMemo(() => active < 0 ? -1 : visible.findIndex(line => line.id === active), [visible, active])

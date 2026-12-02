@@ -149,6 +149,8 @@
 .lv-ui .lv-script .lv-heading button { padding: .15rem .4rem; min-height: 30px; }
 .lv-ui .lv-script-controls { padding-top: .25rem; }
 .lv-ui .lv-script-detail { margin-top: .35rem; color: var(--lv-ink-mute); font-size: .8rem; }
+.lv-ui .lv-script-source { margin-top: .2rem; color: var(--lv-ink-mute); font-size: .75rem; }
+.lv-ui .lv-script-source p { margin: .2rem 0 0; }
 .lv-ui .lv-script-fragment { margin-top: .5rem; padding: .5rem; background: var(--lv-surface); border: 1px solid var(--lv-line); border-radius: 8px; }
 .lv-ui .lv-chapter-review, .lv-ui .lv-cut-context { display: grid; gap: .5rem; min-width: 0; }
 .lv-ui .lv-chapter-review { margin-top: .5rem; }

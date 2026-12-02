@@ -1,8 +1,13 @@
 import { isSeparator, iterateChapterSegments, SEGMENT_VERSION, segmentVersion } from './segment.mjs'
 import { emotions } from './production.mjs'
+import { SCRIPT_VERSION, uncoveredSpeakable } from './script-lines.mjs'
 
 export function hasReusableScript(chapter, roles) {
   const saved = chapter.editorial
+  if (saved?.version === SCRIPT_VERSION) {
+    return saved.cast === true && Array.isArray(saved.lines) && saved.lines.length > 0 && Array.isArray(saved.removed)
+      && uncoveredSpeakable(chapter.text, saved.lines, saved.removed).length === 0
+  }
   if (!saved?.cast || ![1, SEGMENT_VERSION].includes(segmentVersion(saved)) || !Array.isArray(saved.removed)) return false
   const ids = new Set(['narrator', ...roles.map(role => role.id)])
   let spoken = false

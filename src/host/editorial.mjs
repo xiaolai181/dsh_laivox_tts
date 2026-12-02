@@ -1,13 +1,14 @@
 import { createHash } from 'node:crypto'
 import { isSeparator, sourceLines, segmentChapter, segmentVersion, SEGMENT_VERSION } from '../domain/segment.mjs'
 import { normalizeInstruct } from '../domain/voice-direction.mjs'
-import { CAST_SEGMENTS, CAST_WINDOW, CLEAN_WINDOW } from '../domain/ai.mjs'
-import { batchWindows as windows, castOutputLimit, castSegmentsFor } from '../domain/ai-batch.mjs'
+import { CAST_SEGMENTS, CAST_WINDOW, CLEAN_WINDOW, extractWindowChars } from '../domain/ai.mjs'
+import { batchWindows as windows, castOutputLimit, castSegmentsFor, extractSourceWindows } from '../domain/ai-batch.mjs'
 import { voiceAssignments } from '../domain/voice-assignment.mjs'
 import { messageFor } from '../domain/messages.mjs'
 import { addModelUsage, normalizeModelUsage } from './model-usage.mjs'
 
-import { NARRATOR, recoverCastBatch } from './cast.mjs'
+import { NARRATOR, extractWindow, recoverCastBatch } from './cast.mjs'
+import { EXTRACT_SCRIPT, partsFromLines, splitOversized, uncoveredSpeakable } from '../domain/script-lines.mjs'
 import { assertModelProviderReady, createStreamGate, MODEL_IDLE_MS, MODEL_TOTAL_MS, readModelStream } from './model-stream.mjs'
 
 export { EMOTIONS, NARRATOR } from './cast.mjs'
@@ -197,7 +198,8 @@ export function hintRoles(allRoles, chapterText, pinnedIds, limit = KNOWN_ROLE_H
 
 export function scriptSeed(previous, knownIds) {
   const narratorCounts = new Map()
-  for (const item of Object.values(previous?.annotations ?? {})) {
+  const seeded = Array.isArray(previous?.lines) && previous.lines.length ? previous.lines : Object.values(previous?.annotations ?? {})
+  for (const item of seeded) {
     if (item?.roleId !== NARRATOR.id || !item.instruct || !knownIds.has(item.roleId)) continue
     const text = item.instruct.trim()
     if (text) narratorCounts.set(text, (narratorCounts.get(text) ?? 0) + 1)
@@ -213,7 +215,7 @@ export function scriptSeed(previous, knownIds) {
     points += size
     return text
   }
-  for (const item of Object.values(previous?.annotations ?? {})) {
+  for (const item of seeded) {
     if (!item?.instruct || !knownIds.has(item.roleId)) continue
     if (item.roleId === NARRATOR.id) {
       if ((narratorCounts.get(item.instruct.trim()) ?? 0) < 2) continue
@@ -236,6 +238,62 @@ export function scriptSeed(previous, knownIds) {
     source: { id: previous.id, ordinal: previous.ordinal, rev: previous.rev },
     narrator: narrator.slice(-2), roles: roles.slice(0, 8),
   }
+}
+
+function editorialSignature(value) {
+  if (!value || typeof value !== 'object') return null
+  const removed = [...(value.removed ?? [])].filter(id => Number.isInteger(id)).sort((a, b) => a - b)
+  if (value.version === 3 && Array.isArray(value.lines)) {
+    const lines = [...value.lines].sort((a, b) => a.start - b.start || a.id - b.id).map(line => [
+      line.id, line.roleId ?? null, line.content ?? null, line.source ?? null, line.start ?? null, line.end ?? null,
+      Number.isSafeInteger(line.line) ? line.line : null, line.emotion ?? null, line.intensity ?? null,
+      line.instruct ?? null, line.edited === true,
+    ])
+    return JSON.stringify([3, removed, value.cast === true, lines])
+  }
+  const notes = value.annotations && typeof value.annotations === 'object' && !Array.isArray(value.annotations) ? value.annotations : {}
+  const annotations = Object.keys(notes).sort().map(key => {
+    const item = notes[key] ?? {}
+    return [key, item.roleId ?? null, item.emotion ?? null, item.intensity ?? null, item.instruct ?? null]
+  })
+  return JSON.stringify([segmentVersion(value), removed, value.cast === true, annotations])
+}
+
+export function reopenGappedWindows(progress) {
+  if (progress?.script !== 'extract-v1' || !progress.gaps?.length || !Array.isArray(progress.windows)) return
+  const reopened = []
+  for (const item of progress.windows) {
+    if (progress.gaps.some(gap => item.start < gap.end && item.end > gap.start)) {
+      item.state = 'pending'
+      item.splits = 0
+      reopened.push(item)
+    }
+  }
+  if (reopened.length) {
+    const inReopened = line => reopened.some(item => line.start < item.end && line.end > item.start)
+    progress.cast = (progress.cast ?? []).map(batch => (batch ?? []).filter(line => line && !inReopened(line))).filter(batch => batch.length)
+  }
+  progress.gaps = []
+}
+
+async function rememberSeed(library, chapter, progress, save) {
+  if (progress.seed !== undefined) return
+  const bookRoles = typeof library.roles === 'function' ? await library.roles(chapter.book) : []
+  const ids = new Set([NARRATOR.id, ...bookRoles.map(role => role.id)])
+  let seed = { narrator: [], roles: [] }
+  if (typeof library.chapterDetail === 'function' && typeof library.chapter === 'function') {
+    const detail = await library.chapterDetail(chapter.id)
+    if (detail?.previousId) {
+      const previous = await library.chapter(detail.previousId)
+      seed = scriptSeed({
+        id: previous.id, ordinal: previous.ordinal, rev: previous.rev,
+        annotations: previous.editorial?.annotations ?? {},
+        lines: previous.editorial?.lines,
+      }, ids)
+    }
+  }
+  progress.seed = seed
+  await save()
 }
 
 function withSeed(palette, seed, knownIds) {
@@ -290,6 +348,9 @@ export function plainSegments(chapter, spec, version) {
   const resolved = Number.isInteger(version) ? version
     : saved && (spec.reuse || spec.purpose === 'clean') ? segmentVersion(saved) : SEGMENT_VERSION
   const removed = spec.reuse || spec.purpose === 'cast' ? saved?.removed ?? [] : []
+  if (spec.mode === 'multi' && saved?.version === 3 && Array.isArray(saved.lines)) {
+    return { version: 3, segments: partsFromLines(saved.lines, chapter.text) }
+  }
   const segments = segmentChapter(chapter.text, removed, resolved)
   const annotations = {}
   if (saved?.annotations && (spec.reuse || spec.purpose === 'clean')) {
@@ -377,7 +438,89 @@ export function createEditorialService(llm, library, {
         await save()
       }
       let annotations = {}
-      if (spec.cast) {
+      let scriptLines = null
+      if (spec.cast && EXTRACT_SCRIPT && progress.script === 'extract-v1') {
+        progress.stage = 'scripting'
+        const windowLimit = Math.min(extractWindowChars(spec.selection), castWindow.chars)
+        progress.windows ??= extractSourceWindows(chapter.text, removed, windowLimit).map(item => ({ ...item, state: 'pending', splits: 0 }))
+        reopenGappedWindows(progress)
+        progress.cast ??= []
+        progress.nextLineId ??= progress.cast.flat().reduce((max, line) => Math.max(max, Number.isSafeInteger(line.id) ? line.id + 1 : 0), 0)
+        progress.castTotal = progress.windows.length
+        progress.castDone = progress.windows.filter(item => item.state === 'done').length
+        await save()
+        await rememberSeed(library, chapter, progress, save)
+        await library.addRoles(chapter.book, [NARRATOR])
+        const request = async (prompt, payload, index) => {
+          assertModelProviderReady(spec.selection?.provider, gate)
+          progress.aiRequests = (progress.aiRequests ?? 0) + 1
+          progress.aiChars = (progress.aiChars ?? 0) + (payload?.window?.text?.length ?? (payload?.segments ?? []).reduce((total, segment) => total + (segment.text?.length ?? 0), 0))
+          progress.aiDispatch = { phase: 'cast', index, provider: spec.selection?.provider ?? null }
+          await save()
+          signal.throwIfAborted()
+          const started = Date.now()
+          let seen
+          try {
+            const value = await ask(llm, spec.selection, prompt, payload, signal, castOutputLimit(spec.selection), { ...requestOptions, onUsage: usage => { seen = normalizeModelUsage(usage) } })
+            noteAttempt(progress, { phase: 'cast', batch: index, model: modelLabel(spec.selection), count: progress.aiRequests, ms: Date.now() - started, reason: 'stop', usage: seen })
+            return value
+          } catch (error) {
+            noteAttempt(progress, { phase: 'cast', batch: index, model: modelLabel(spec.selection), count: progress.aiRequests, ms: Date.now() - started, reason: error?.message, interrupted: signal.aborted, usage: seen })
+            throw error
+          }
+        }
+        const chapterLines = sourceLines(chapter.text)
+        const lineOf = start => chapterLines.find(line => start >= line.start && start < line.start + line.text.length)?.id ?? 0
+        for (let index = 0; index < progress.windows.length; index += 1) {
+          progress.castTotal = progress.windows.length
+          const item = progress.windows[index]
+          if (item.state === 'done') continue
+          if (beforeNext) await beforeNext()
+          signal.throwIfAborted()
+          const allRoles = await library.roles(chapter.book)
+          const doneLines = progress.cast.flat()
+          const pinned = new Set(doneLines.map(line => line.roleId).filter(id => id && id !== NARRATOR.id))
+          const known = [NARRATOR, ...hintRoles(allRoles, chapter.text, pinned)]
+          const names = new Map(allRoles.map(role => [role.id, role.name]))
+          names.set(NARRATOR.id, NARRATOR.name)
+          const context = doneLines.slice(-2).map(line => ({ source: line.source, roleName: names.get(line.roleId) ?? '' }))
+          const knownIds = new Set(known.map(role => role.id))
+          const output = await extractWindow(item.text, item.start, known, context, (prompt, payload) => request(prompt, payload, index), withSeed(paletteFrom(progress.cast, known), progress.seed, knownIds), [NARRATOR, ...allRoles])
+          if (output.truncated) {
+            if ((item.splits ?? 0) >= 1) {
+              item.state = 'gap'
+            } else {
+              const halves = splitOversized(item.text, Math.max(1, Math.ceil([...item.text].length / 2)))
+              let offset = 0
+              const children = halves.map(piece => {
+                const start = item.start + offset
+                offset += piece.length
+                return { start, end: start + piece.length, text: piece, state: 'pending', splits: (item.splits ?? 0) + 1 }
+              })
+              progress.windows.splice(index, 1, ...children)
+              index -= 1
+            }
+            await save()
+            continue
+          }
+          await library.addRoles(chapter.book, output.roles)
+          const batch = output.lines.map(line => ({ ...line, id: progress.nextLineId++, line: lineOf(line.start) }))
+          progress.cast.push(batch)
+          item.state = 'done'
+          progress.castDone = progress.windows.filter(row => row.state === 'done').length
+          progress.extractLines = progress.cast.flat().map(line => ({
+            start: line.start, end: line.end, roleId: line.roleId, emotion: line.emotion,
+            ...(line.instruct ? { instruct: line.instruct } : {}),
+          }))
+          delete progress.aiDispatch
+          await save()
+          if (onCastBatch) await onCastBatch(partsFromLines(progress.cast.flat(), chapter.text))
+        }
+        if (beforeNext) await beforeNext()
+        scriptLines = progress.cast.flat().sort((a, b) => a.start - b.start || a.id - b.id)
+        progress.gaps = [...uncoveredSpeakable(chapter.text, scriptLines, removed), ...progress.windows.filter(item => item.state === 'gap').map(item => ({ start: item.start, end: item.end, preview: [...item.text].slice(0, 20).join('') }))]
+        annotations = Object.fromEntries(scriptLines.map(line => [line.id, { id: line.id, roleId: line.roleId, emotion: line.emotion, intensity: line.intensity, ...(line.instruct ? { instruct: line.instruct } : {}) }]))
+      } else if (spec.cast) {
         progress.castWindow ??= progress.cast?.length ? LEGACY_CAST_WINDOW
           : { chars: castWindow.chars, segments: castSegmentsFor(spec.selection, castWindow.segments) }
         const groups = windows(segments, progress.castWindow.chars, progress.castWindow.segments)
@@ -394,23 +537,7 @@ export function createEditorialService(llm, library, {
             ...segment, roleId: 'narrator', emotion: 'neutral', intensity: 0, ...notes[segment.id], id: segment.id,
           }))
         }
-        if (progress.seed === undefined) {
-          const bookRoles = await library.roles(chapter.book)
-          const ids = new Set([NARRATOR.id, ...bookRoles.map(role => role.id)])
-          let seed = { narrator: [], roles: [] }
-          if (typeof library.chapterDetail === 'function' && typeof library.chapter === 'function') {
-            const detail = await library.chapterDetail(chapter.id)
-            if (detail?.previousId) {
-              const previous = await library.chapter(detail.previousId)
-              seed = scriptSeed({
-                id: previous.id, ordinal: previous.ordinal, rev: previous.rev,
-                annotations: previous.editorial?.annotations ?? {},
-              }, ids)
-            }
-          }
-          progress.seed = seed
-          await save()
-        }
+        await rememberSeed(library, chapter, progress, save)
         if (onCastBatch && progress.cast.length) await onCastBatch(prefix(progress.cast.length))
         for (let index = progress.cast.length; index < groups.length; index++) {
           if (beforeNext) await beforeNext()
@@ -466,6 +593,12 @@ export function createEditorialService(llm, library, {
         }
         if (beforeNext) await beforeNext()
         annotations = Object.fromEntries(progress.cast.flat().map(item => [item.id, item]))
+      } else if (saved?.version === 3 && Array.isArray(saved.lines) && (spec.purpose === 'clean' || spec.reuse)) {
+        const hidden = new Set(removed)
+        const ranges = sourceLines(chapter.text).filter(line => hidden.has(line.id))
+        scriptLines = saved.lines.filter(line => !ranges.some(range => line.start < range.start + range.text.length && line.end > range.start))
+          .map(line => ({ ...line }))
+        annotations = Object.fromEntries(scriptLines.map(line => [line.id, { id: line.id, roleId: line.roleId, emotion: line.emotion, intensity: line.intensity, ...(line.instruct ? { instruct: line.instruct } : {}) }]))
       } else if (saved?.annotations && (spec.reuse || spec.purpose === 'clean')) {
         const byRange = new Map(segmentChapter(chapter.text, saved.removed, segmentVersion(saved)).map(part => [part.start + ':' + part.end, saved.annotations[part.id]]))
         for (const part of segments) {
@@ -474,13 +607,21 @@ export function createEditorialService(llm, library, {
         }
       }
       signal.throwIfAborted()
-      if (spec.clean || spec.cast) await library.publishEditorial(chapter.id, job.rev, {
-        removed, annotations, version, cast: spec.cast ||
-          (spec.mode ? Boolean(saved?.cast && segments.filter(part => !isSeparator(part.text)).every(part => annotations[part.id]))
-            : Object.keys(annotations).length > 0),
-        cleaned: spec.clean || ((spec.reuse || spec.purpose === 'cast') && Boolean(saved?.cleaned || saved?.removed?.length)),
-        resultJob: job.id,
-      })
+      const lineCast = scriptLines ? scriptLines.length > 0 && uncoveredSpeakable(chapter.text, scriptLines, removed).length === 0 && !progress.gaps?.length : null
+      if (spec.clean || spec.cast) {
+        const editorial = {
+          removed, annotations, version: scriptLines ? 3 : version, ...(scriptLines ? { lines: scriptLines } : {}),
+          cast: lineCast ?? (spec.cast ||
+            (spec.mode ? Boolean(saved?.cast && segments.filter(part => !isSeparator(part.text)).every(part => annotations[part.id]))
+              : Object.keys(annotations).length > 0)),
+          cleaned: spec.clean || ((spec.reuse || spec.purpose === 'cast') && Boolean(saved?.cleaned || saved?.removed?.length)),
+          resultJob: job.id,
+        }
+        const bumpRev = (spec.purpose === 'clean' || spec.purpose === 'cast') && editorialSignature(editorial) !== editorialSignature(saved)
+        await library.publishEditorial(chapter.id, job.rev, editorial, { bumpRev, job: bumpRev ? job.id : null })
+        if (bumpRev) job.rev += 1
+      }
+      if (scriptLines) return partsFromLines(scriptLines, chapter.text)
       return segments.map(segment => ({
         ...segment, roleId: 'narrator', emotion: 'neutral', intensity: 0, ...annotations[segment.id], id: segment.id,
       }))

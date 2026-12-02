@@ -103,6 +103,10 @@ export function resolvePlaybackCutoff(text, playback, editorial, jobParts) {
     const end = Number(jobParts[n].end)
     if (Number.isFinite(end) && end >= 0) return Math.min(length, end)
   }
+  if (n !== null && editorial?.version === 3 && Array.isArray(editorial.lines)) {
+    const sorted = [...editorial.lines].sort((a, b) => a.start - b.start || a.id - b.id)
+    if (sorted[n] && Number.isFinite(sorted[n].end)) return Math.min(length, sorted[n].end)
+  }
   if (n !== null && typeof text === 'string') {
     const segments = segmentChapter(text, editorial?.removed ?? [], segmentVersion(editorial))
     if (segments[n]) return Math.min(length, segments[n].end)
@@ -113,6 +117,20 @@ export function resolvePlaybackCutoff(text, playback, editorial, jobParts) {
 
 export function extractSpeakerLines(text, editorial, roleMap, maxEnd = text.length, limit = 80) {
   if (!text || maxEnd <= 0) return []
+  if (editorial?.version === 3 && Array.isArray(editorial.lines)) {
+    const lines = []
+    for (const line of [...editorial.lines].sort((a, b) => a.start - b.start || a.id - b.id)) {
+      if (line.start >= maxEnd) break
+      const role = roleMap.get(line.roleId)
+      const speaker = role?.name ?? (line.roleId === 'narrator' ? '旁白' : line.roleId)
+      const sliceEnd = Math.min(line.end, maxEnd)
+      const spoken = line.end <= maxEnd ? String(line.content ?? '').trim() : text.slice(line.start, sliceEnd).trim()
+      if (!spoken) continue
+      lines.push({ id: line.id, start: line.start, end: sliceEnd, roleId: line.roleId, speaker, emotion: line.emotion ?? 'neutral', text: spoken })
+      if (lines.length >= limit) break
+    }
+    return lines
+  }
   const segments = segmentChapter(text, editorial?.removed ?? [], segmentVersion(editorial))
   const annotations = editorial?.annotations ?? {}
   const lines = []

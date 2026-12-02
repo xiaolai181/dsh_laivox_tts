@@ -9,8 +9,8 @@ export function PipelineHeader({ w, tab, change, shownEngine }) {
   const id = useId()
   const chapter=w.chapter
   const state=w.scriptDraft ?? chapter?.editorial
-  const annotations=Object.values(state?.annotations ?? {})
-  const legacy=chapter?.editorial?.cast && Object.values(chapter.editorial.annotations ?? {}).every(row=>!row.instruct)
+  const annotations=state?.version === 3 && Array.isArray(state.lines) ? state.lines : Object.values(state?.annotations ?? {})
+  const legacy=state?.version === 3 ? Boolean(state.cast && state.lines.every(row => !row.instruct)) : chapter?.editorial?.cast && Object.values(chapter.editorial.annotations ?? {}).every(row=>!row.instruct)
   const bookRoles=chapter ? mergeRoles(chapter,w.roleDraft).roles : []
   const roles=chapter ? chapterRoles(bookRoles, scriptGroups(chapter, w.scriptDraft), w.roleDraft).inChapter : []
   const engine = shownEngine || w.options.engine
