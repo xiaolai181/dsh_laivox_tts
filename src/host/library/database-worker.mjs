@@ -442,6 +442,7 @@ function applyRoles(book, patches) {
   // created: only chapters that quote them go stale. A rename is neither.
   let bookWide = false
   const affected = new Set()
+  const renamed = []
   for (const patch of patches) {
     if (seen.has(patch.id)) throw fault('INVALID_INPUT')
     seen.add(patch.id)
@@ -466,6 +467,9 @@ function applyRoles(book, patches) {
       changed.set(next.id, next)
       const voicesChanged = json(next.voices) !== json(before?.voices ?? {})
       const profileChanged = Boolean(before) && (next.gender !== before.gender || next.age !== before.age)
+      if (before && patch.id !== narrator.id && next.name !== before.name && !voicesChanged && !profileChanged) {
+        renamed.push({ id: next.id, from: before.name, to: next.name })
+      }
       if (patch.id === narrator.id || profileChanged) bookWide = true
       else if (created || voicesChanged) affected.add(patch.id)
     }
@@ -483,7 +487,7 @@ function applyRoles(book, patches) {
     book, role.id, role.name, role.gender, role.age ?? '', json(role.voices))
   }
   const scope = bookWide ? 'book' : affected.size ? { roles: affected } : 'none'
-  return { roles: [...roles.values()], changed: changed.size > 0, scope }
+  return { roles: [...roles.values()], changed: changed.size > 0, scope, renamed }
 }
 
 function saveProduction({ id, book, base, patch, newId, newBookId, legacy }) {
@@ -509,7 +513,7 @@ function saveProduction({ id, book, base, patch, newId, newBookId, legacy }) {
       editorialResultJob !== base.editorialResultJob) throw fault('VERSION_CONFLICT', { id, rev: current.rev, rolesRev: current.rolesRev, editorialResultJob })
   const voiceEdit = patch.roles.length > 0
   assertIdle(current.book, voiceEdit ? null : id)
-  const { roles, changed, scope } = applyRoles(current.book, patch.roles)
+  const { roles, changed, scope, renamed } = applyRoles(current.book, patch.roles)
   const text = patch.text ?? current.text
   const title = titleOf(patch.title, current.title)
   if (text !== current.text && patch.editorial !== undefined && !legacy) throw fault('SCRIPT_TEXT_CONFLICT')
@@ -519,25 +523,26 @@ function saveProduction({ id, book, base, patch, newId, newBookId, legacy }) {
   const chapterChanged = contentChanged || title !== current.title
   if (chapterChanged) run('UPDATE chapters SET title=?,text=?,characters=length(?),editorial=? WHERE id=?',
     title, text, text, editorial === null ? null : json(editorial), id)
-  // Audio keys come from the text, the script and the voices, never the title or
-  // a role's name, so a rename keeps every revision. A voice change (or a new
-  // role, which is appended and cannot move an earlier role's voice) only
-  // revises chapters whose script quotes that role. Gender, age and the
-  // narrator still revise the whole book.
+  // 改名只让正文里出现「旧名或新名加冒号」且引用该角色的章节升版本，因为笔录体的朗读文本会变。
+  // 音色变化只升引用该角色的章节。性别、年龄和旁白仍升全书。
   if (changed) run('UPDATE books SET roles_rev=roles_rev+1 WHERE id=?', current.book)
   const bookWide = changed && (!SCOPED_ROLE_REV || scope === 'book')
   let bumped = false
   if (bookWide) {
     run('UPDATE chapters SET rev=rev+1 WHERE book=?', current.book)
     bumped = true
-  } else if (contentChanged || scope.roles?.size) {
+  } else if (contentChanged || scope.roles?.size || renamed.length) {
     const needles = scope.roles ? [...scope.roles].map(roleId => '"roleId":' + JSON.stringify(roleId)) : []
     const roleClause = needles.length ? needles.map(() => "instr(ifnull(editorial,''), ?) > 0").join(' OR ') : '0'
+    const renameClause = renamed.length
+      ? renamed.map(() => "(instr(ifnull(editorial,''), ?) > 0 AND (instr(text, ?) > 0 OR instr(text, ?) > 0 OR instr(text, ?) > 0 OR instr(text, ?) > 0))").join(' OR ')
+      : '0'
+    const renameArgs = renamed.flatMap(item => ['"roleId":' + JSON.stringify(item.id), item.from + ':', item.from + '：', item.to + ':', item.to + '：'])
     const args = [current.book]
     const self = contentChanged ? 'id=?' : '0'
     if (contentChanged) args.push(id)
     args.push(...needles)
-    run(`UPDATE chapters SET rev=rev+1 WHERE book=? AND (${self} OR ${roleClause})`, ...args)
+    run(`UPDATE chapters SET rev=rev+1 WHERE book=? AND (${self} OR ${roleClause} OR ${renameClause})`, ...args, ...renameArgs)
     bumped = contentChanged || Boolean(get('SELECT 1 hit FROM chapters WHERE id=? AND rev=?', id, current.rev + 1))
   }
   return { id, book: current.book, rev: current.rev + Number(bumped),

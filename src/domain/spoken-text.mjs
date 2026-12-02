@@ -9,13 +9,15 @@ export function stripSpeakerPrefix(text, roleName) {
   if (!bareName.test(name)) return { text: body, offset: 0, stripped: false }
   const chars = [...body]
   const nameChars = [...name]
-  if (chars.length < nameChars.length + 1) return { text: body, offset: 0, stripped: false }
+  let lead = 0
+  while (lead < chars.length && /\s/u.test(chars[lead])) lead += 1
+  if (chars.length - lead < nameChars.length + 1) return { text: body, offset: 0, stripped: false }
   for (let index = 0; index < nameChars.length; index++) {
-    if (chars[index].normalize('NFKC') !== nameChars[index]) return { text: body, offset: 0, stripped: false }
+    if (chars[lead + index].normalize('NFKC') !== nameChars[index]) return { text: body, offset: 0, stripped: false }
   }
-  const colon = chars[nameChars.length].normalize('NFKC')
+  const colon = chars[lead + nameChars.length].normalize('NFKC')
   if (colon !== ':' && colon !== '：') return { text: body, offset: 0, stripped: false }
-  let index = nameChars.length + 1
+  let index = lead + nameChars.length + 1
   while (index < chars.length && /\s/u.test(chars[index])) index += 1
   const offset = chars.slice(0, index).join('').length
   return { text: body.slice(offset), offset, stripped: true }

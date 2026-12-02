@@ -454,7 +454,7 @@ export function createEditorialService(llm, library, {
           }
           const knownIds = new Set(known.map(role => role.id))
           const palette = withSeed(paletteFrom(progress.cast, known), progress.seed, knownIds)
-          const output = spoken.length ? await recoverCastBatch(spoken, known, context, request, palette) : { items: [], roles: [] }
+          const output = spoken.length ? await recoverCastBatch(spoken, known, context, request, palette, [NARRATOR, ...allRoles]) : { items: [], roles: [] }
           const priorNarration = progress.cast.flat().filter(item => item?.roleId === NARRATOR.id && item.instruct).map(item => item.instruct)
           output.items = alignNarrationInstruct(output.items, priorNarration)
           signal.throwIfAborted()

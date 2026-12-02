@@ -43,23 +43,35 @@ export function rowAudio(part, plan) {
 
 // The audio range for a highlight. A script row can cover several synthesized
 // parts; every one of them has to be present, ready and adjacent.
-export function excerptSelection(groups, media, selectedIds) {
+export function excerptSelection(groups, media, selectedIds, unspoken = new Set()) {
   const selected = (groups ?? []).filter(part => selectedIds?.has(part.id))
   if (!selected.length || !media?.length) return null
   const wanted = new Set()
   for (const part of selected) {
     for (const id of part.sourceIds ?? [part.id]) {
+      if (unspoken.has(id)) continue
       const index = media.findIndex(item => item.id === id)
       if (index < 0) return { error: 'gap' }
       wanted.add(index)
     }
   }
+  if (wanted.size === 0) return null
   const indices = [...wanted].sort((a, b) => a - b)
   const contiguous = indices.every((index, position) => position === 0 || index === indices[position - 1] + 1)
   if (!contiguous || indices.some(index => !media[index].ready)) return { error: 'gap' }
   const seconds = indices.reduce((sum, index) => sum + (media[index].seconds || 0), 0)
   if (indices.length > 60 || seconds > 90) return { error: 'limit' }
   return { from: indices[0], to: indices.at(-1) }
+}
+
+// Segment ids that synthesis will not produce in this mode (bare speaker tags, separators, unspeakable text).
+export function unspokenSegmentIds(chapter, draft, roles, mode) {
+  const spoken = new Set(synthGroups(chapter, draft, roles, mode).flatMap(group => group.sourceIds))
+  return new Set(scriptGroups(chapter, draft).flatMap(group => group.sourceIds).filter(id => !spoken.has(id)))
+}
+
+export function marksUnspokenName(mode) {
+  return mode !== 'reading'
 }
 
 export function rowQueued(part, operation, mode, engine) {

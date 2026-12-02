@@ -1,4 +1,4 @@
-import { displayText, deferText, translate as t } from '../i18n/locale.mjs'
+import { displayText, deferText, getLanguage, translate as t } from '../i18n/locale.mjs'
 import React, { useEffect, useId, useRef, useState } from 'react'
 import { explain, formatBytes, get, getAudio, post } from '../api.mjs'
 import { useVoiceDirectory } from '../editorial/VoicePicker.jsx'

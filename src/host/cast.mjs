@@ -28,9 +28,10 @@ export const CAST = [
   '6. 旁白的叙述基调没有实质变化时，必须逐字复用 palette.narrator 或本批已写过的旁白描述，不要为了变化而换措辞；基调确实转变时才写新描述，例如「客观叙述，语气平稳。」「节奏加快，透着紧张。」「语调放缓，带着感慨。」。这不是要求旁白单调，而是相同情绪用相同措辞。',
   '',
   '【输出】',
-  'items 每条用紧凑键以节省输出：s=segmentId，r=角色 ref（已知角色用 c1、c2，旁白用 narrator，新角色用 new1），e=emotion，n=intensity，i=instruct，a=该段原文前 8 个字。',
+  'items 每条用紧凑键以节省输出：s=segmentId，r=角色 ref（已知角色用 c1、c2，旁白用 narrator，新角色用 new1），e=emotion，n=intensity，i=instruct，a=该段原文去掉空白后的前 8 个字（不足 8 个字就写到段尾，标点照算，空白不算）。',
   '每个输入 segmentId 恰好返回一条，保留原编号，禁止遗漏或重复。用 context 辅助判断，但只标注 segments。引号内对白不确定说话人时，新建“男人”“女人”“陌生人”这类称呼，不得用 narrator。没有引号、也看不出是内心独白的叙述、动作、环境，才用 narrator。不确定情绪时用 neutral、强度 0。旁白的 instruct 写「自然叙述，语气平稳。」；对白的 instruct 写「自然交谈，语速适中。」。只返回一个 JSON 对象，不要 Markdown 或任何说明文字。',
-  '示例 {"roles":[{"ref":"new1","name":"林月","gender":"female","age":"young"}],"items":[{"s":41,"r":"narrator","e":"neutral","n":0,"i":"客观叙述，语气平稳。"},{"s":42,"r":"new1","e":"tense","n":1,"i":"压低嗓音，带着警惕。"}]}',
+  '示例输入 segments [{"segmentId":41,"text":"　　他走进了房间。"},{"segmentId":42,"text":"“快走，他们马上就到了！”"}]',
+  '示例输出 {"roles":[{"ref":"new1","name":"林月","gender":"female","age":"young"}],"items":[{"s":41,"r":"narrator","e":"neutral","n":0,"i":"客观叙述，语气平稳。","a":"他走进了房间。"},{"s":42,"r":"new1","e":"tense","n":1,"i":"压低嗓音，带着警惕。","a":"“快走，他们马上"}]}',
 ].join('\n')
 const REPAIR = '本次只输出当前 segments 列出的 ID。先核对 ID 的数量和范围，再给出完整 JSON。不要解释或添加 Markdown。'
 
@@ -46,7 +47,7 @@ const foldAnchor = value => String(value ?? '').normalize('NFKC').replace(/\s+/g
 function anchorMatches(text, anchor) {
   if (anchor === undefined || anchor === null || anchor === '') return true
   if (typeof anchor !== 'string') return false
-  return foldAnchor(anchor) === foldAnchor([...text].slice(0, 8).join(''))
+  return [...foldAnchor(anchor)].slice(0, 8).join('') === [...foldAnchor(text)].slice(0, 8).join('')
 }
 
 function roleRefs(bookRoles) {
@@ -76,14 +77,15 @@ function promptRoles(bookRoles) {
   return listed
 }
 
-function castResult(value, segments, bookRoles) {
+function castResult(value, segments, bookRoles, lookupRoles = bookRoles) {
   if (!Array.isArray(value?.items) || (value.roles !== undefined && (!Array.isArray(value.roles) || value.roles.length > 12))) {
     throw new Error('MODEL_OUTPUT_INVALID')
   }
-  const roles = new Map(bookRoles.map(role => [role.id, role]))
+  const lookup = [...new Map([...lookupRoles, ...bookRoles].map(role => [role.id, role])).values()]
+  const roles = new Map(lookup.map(role => [role.id, role]))
   const byRef = roleRefs(bookRoles)
   const bySegment = new Map(segments.map(segment => [segment.id, segment]))
-  const names = Map.groupBy(bookRoles, role => roleKey(role.name))
+  const names = Map.groupBy(lookup, role => roleKey(role.name))
   names.set('narrator', [NARRATOR])
   const knownName = value => {
     const matches = names.get(roleKey(value))
@@ -138,10 +140,11 @@ function castResult(value, segments, bookRoles) {
 
 // palette carries the directions already accepted in this chapter so the model
 // can reuse narrator wording verbatim and keep each speaker's tone continuous.
-export async function recoverCastBatch(group, bookRoles, context, request, palette = { narrator: [], roles: [] }) {
+export async function recoverCastBatch(group, bookRoles, context, request, palette = { narrator: [], roles: [] }, lookupRoles = bookRoles) {
   const items = new Map()
   const known = new Map(bookRoles.map(role => [role.id, role]))
   const added = new Map()
+  const lookupIds = new Set(lookupRoles.map(role => role.id))
   let remaining = REQUESTS_PER_BATCH
   let failure = 'MODEL_CAST_INCOMPLETE'
 
@@ -158,20 +161,25 @@ export async function recoverCastBatch(group, bookRoles, context, request, palet
     const contextLines = Array.isArray(context) ? context.slice(-2) : []
     try {
       const roles = [...known.values()]
+      const refOf = new Map([...roleRefs(roles)].map(([ref, role]) => [role.id, ref]))
+      const promptPalette = {
+        narrator: palette.narrator ?? [],
+        roles: (palette.roles ?? []).filter(item => refOf.has(item.id)).map(item => ({ ref: refOf.get(item.id), instruct: item.instruct })),
+      }
       const reply = await request(repair ? CAST + '\n' + REPAIR : CAST, {
         roles: promptRoles(roles),
-        palette, context: contextLines, segments: segments.map(part => {
+        palette: promptPalette, context: contextLines, segments: segments.map(part => {
           const body = { segmentId: part.id, text: part.text }
           if (!repair) return body
           const index = group.indexOf(part)
           return { ...body, before: neighbor(group[index - 1]), after: neighbor(group[index + 1]) }
         }),
       })
-      for (const { item, role } of castResult(reply, segments, roles).values()) {
+      for (const { item, role } of castResult(reply, segments, roles, [...roles, ...lookupRoles]).values()) {
         items.set(item.id, item)
         if (!known.has(role.id)) {
           known.set(role.id, role)
-          added.set(role.id, role)
+          if (!lookupIds.has(role.id)) added.set(role.id, role)
         }
       }
       failure = 'MODEL_CAST_INCOMPLETE'

@@ -3,7 +3,7 @@ import { displayText, translate as t } from '../i18n/locale.mjs'
 import React, { useRef, useState } from 'react'
 import { useVoiceDirectory } from '../editorial/VoicePicker.jsx'
 import { modelIdentity } from '../editorial/ModelOptions.jsx'
-import { groupSpeech } from '../../domain/segment.mjs'
+import { synthGroups } from '../studio/scriptAudio.mjs'
 import { roleColor } from '../stage/roleColor.mjs'
 import { effectiveVoices, narratorDefaultFor } from '../studio/voiceLabels.mjs'
 import { planSynthesisDetail } from '../workbench/enginePitch.mjs'
@@ -14,7 +14,7 @@ export function PlanSheet({ dialog, answer, narratorSetting, account }) {
   const directory = useVoiceDirectory(options.engine)
   const chapter = plan.chapter
   const narratorDefault = narratorDefaultFor(options.engine, account, directory.voices, narratorSetting)
-  const segments = groupSpeech((chapter?.script ?? []).map(part => ({ ...part, ...chapter?.editorial?.annotations?.[part.id] }))).length
+  const segments = chapter ? synthGroups(chapter, null, chapter.roles, options.mode).length : 0
   const reusable = !plan.batch && chapter?.media?.some(part => part.ready)
   const assigned = !plan.batch && chapter ? effectiveVoices(chapter, chapter.roles, directory.voices, options.engine, chapter.voiceRule, narratorDefault) : null
   const voiceName = id => directory.voices?.find(voice => voice.id === id)?.name ?? id
