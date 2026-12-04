@@ -7,6 +7,7 @@ import { hasSpeakable } from '../domain/segment.mjs'
 // gender, so new voices are only ever appended. Appending leaves every role that
 // already had its own voice untouched. auto: false voices (regional accents)
 // are offered in the picker but never assigned automatically.
+// Use only IDs listed by the Edge Read Aloud voice directory.
 // Added after 10/10 real synthesis runs each (5 simplified, 5
 // traditional); zh-TW-YunJheNeural failed 4/10 with truncated streams and is excluded.
 // Later voices are appended. Chinese automatic assignment still walks the
@@ -20,18 +21,9 @@ export const edgeVoices = [
   { id: 'zh-TW-HsiaoYuNeural', name: '曉雨', gender: 'female', age: 'adult', auto: true },
   { id: 'zh-CN-YunyangNeural', name: '云扬', gender: 'male', age: 'adult', auto: true },
   { id: 'zh-CN-YunxiaNeural', name: '云夏', gender: 'male', age: 'child', auto: true },
-  { id: 'zh-CN-XiaohanNeural', name: '晓涵', gender: 'female', age: 'adult', auto: true },
-  { id: 'zh-CN-XiaoxuanNeural', name: '晓萱', gender: 'female', age: 'adult', auto: true },
-  { id: 'zh-CN-XiaoruiNeural', name: '晓睿', gender: 'female', age: 'adult', auto: true },
-  { id: 'zh-CN-XiaoshuangNeural', name: '晓双', gender: 'female', age: 'child', auto: true },
-  { id: 'zh-CN-YunfengNeural', name: '云枫', gender: 'male', age: 'adult', auto: true },
-  { id: 'zh-CN-YunhaoNeural', name: '云皓', gender: 'male', age: 'adult', auto: true },
-  { id: 'zh-CN-YunyeNeural', name: '云野', gender: 'male', age: 'adult', auto: true },
-  { id: 'zh-CN-YunzeNeural', name: '云泽', gender: 'male', age: 'adult', auto: true },
   { id: 'en-US-AriaNeural', name: 'Aria（美式英语）', gender: 'female', age: 'adult', auto: true },
   { id: 'en-US-JennyNeural', name: 'Jenny（美式英语）', gender: 'female', age: 'adult', auto: true },
   { id: 'en-US-GuyNeural', name: 'Guy（美式英语）', gender: 'male', age: 'adult', auto: true },
-  { id: 'en-US-DavisNeural', name: 'Davis（美式英语）', gender: 'male', age: 'adult', auto: true },
   { id: 'en-GB-SoniaNeural', name: 'Sonia（英式英语）', gender: 'female', age: 'adult', auto: true },
   { id: 'en-GB-RyanNeural', name: 'Ryan（英式英语）', gender: 'male', age: 'adult', auto: true },
   { id: 'en-US-AnaNeural', name: 'Ana（美式英语）', gender: 'female', age: 'child', auto: true },
