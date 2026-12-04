@@ -75,7 +75,7 @@ function retakeStored(row, part) {
   return Boolean(row) && part.retake === true && row.writeId && row.writeId === part.localWriteId
 }
 
-export function createJobQueue({ library, editorial, llm, gatewayFor, errorCode, logger, synthesize = synthesizePart, edgeConcurrency = EDGE_CONCURRENCY, autoResumeWaits = EDGE_AUTO_RESUME_WAITS, transientWindow = LAIVOX_TRANSIENT_WINDOW, extractScripts = EXTRACT_SCRIPT }) {
+export function createJobQueue({ library, editorial, llm, gatewayFor, errorCode, logger, synthesize = synthesizePart, edgeConcurrency = EDGE_CONCURRENCY, autoResumeWaits = EDGE_AUTO_RESUME_WAITS, transientWindow = LAIVOX_TRANSIENT_WINDOW }) {
   let guardBookExport = async (_book, run) => run()
   let flight
   let dispatcher
@@ -229,8 +229,7 @@ export function createJobQueue({ library, editorial, llm, gatewayFor, errorCode,
     const choice = spec.laivoxNarratorDefault
     const narratorDefault = gateway && (!choice?.account || choice.account === gateway.account) ? choice ?? null : null
     const legacyCast = Array.isArray(progress.cast) && progress.cast.length > 0 && progress.script !== 'extract-v1'
-    const extractJob = spec.cast ? extractScripts : chapter.editorial?.version === 3
-    if ((spec.mode === 'multi' || (spec.purpose === 'cast' && spec.mode === 'reading')) && !legacyCast && !progress.parts?.length && extractJob) {
+    if (EXTRACT_SCRIPT && (spec.mode === 'multi' || (spec.purpose === 'cast' && spec.mode === 'reading')) && !legacyCast && !progress.parts?.length && (spec.cast || chapter.editorial?.version === 3)) {
       progress.script = 'extract-v1'
       progress.speakText = 'extract-v1'
       progress.segmentVersion = 3
@@ -955,7 +954,7 @@ export function createJobQueue({ library, editorial, llm, gatewayFor, errorCode,
       signal?.throwIfAborted()
       const estimated = await library.estimateGroup(group.map(row => row.id), input, {
         cleanWindow: CLEAN_WINDOW, castWindow: { chars: CAST_WINDOW, segments: castSegmentsFor(resolved) },
-        extract: extractScripts, extractChars: extractWindowChars(resolved),
+        extract: EXTRACT_SCRIPT, extractChars: extractWindowChars(resolved),
       })
       for (const item of estimated) counted.set(item.id, item)
     }
