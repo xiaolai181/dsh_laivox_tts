@@ -2,6 +2,8 @@ import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from 're
 import { explain, get, upload } from '../api.mjs'
 import { Decision, Overlay } from '../components/Overlay.jsx'
 import { Sheet } from '../components/Sheet.jsx'
+import { TermsConsentDialog } from '../components/TermsConsentDialog.jsx'
+import { DownloadDisclaimerDialog, useDownloadDisclaimer } from '../components/DownloadDisclaimerDialog.jsx'
 import { workbenchInsets } from '../components/frame.mjs'
 import { PlanSheet } from '../sheets/PlanSheet.jsx'
 import { ToastRegion } from '../components/Toast.jsx'
@@ -17,7 +19,7 @@ import { TransportDock } from '../player/TransportDock.jsx'
 import { shortcutAction, stepRate } from '../player/shortcuts.mjs'
 import { continueDecision } from '../player/continuePlan.mjs'
 import { mergeRoles } from '../workbench/state.mjs'
-import { useWorkbench } from '../workbench/useWorkbench.mjs'
+import { CURRENT_TERMS_VERSION, useWorkbench } from '../workbench/useWorkbench.mjs'
 import { productionView } from '../workbench/productionView.mjs'
 import { useScene } from '../workbench/useScene.mjs'
 import { TopBar } from './TopBar.jsx'
@@ -261,6 +263,8 @@ export function Shell({ player, navigation, memory, isPanelActive, useSessions, 
     action()
   }
 
+  const downloadDisclaimer = useDownloadDisclaimer(w.keyInfo?.termsPage)
+
   const shelf = <LibraryView books={books} chapters={shelfChapters} selectedBook={shelfBook} active={chapter?.id}
     mode={viewShelfMode} split={shelfSplit} openShelfDetail={() => setShelfDetail(true)} closeShelfDetail={exitShelfDetail} openBook={id => nav({ book: id })}
     booksQuery={booksQuery} changeBooksQuery={setBooksQuery} chapterQuery={shelfQuery} changeChapterQuery={setShelfQuery}
@@ -287,7 +291,7 @@ export function Shell({ player, navigation, memory, isPanelActive, useSessions, 
     generateBatch={() => void w.generate('generate', true, '', { batchBook: shelfBookId })} disabled={busy}
     append={() => nav({ new: true, book: shelfBook.id, bookTitle: shelfBook.title })}
     exportState={w.exportState} exportFormat={w.exportFormat} setExportFormat={w.setExportFormat}
-    exportBook={w.exportBook} cancelExport={w.cancelExport} openBookNotes={openNotes} options={options} renameBook={async (id, title) => {
+    exportBook={w.exportBook} cancelExport={w.cancelExport} confirmAudioDownload={downloadDisclaimer.requestDownload} openBookNotes={openNotes} options={options} renameBook={async (id, title) => {
       const saved = await w.renameBook(id, title)
       if (saved) setShelfPick(current => current?.id === id ? { ...current, title: title.trim() } : current)
       return saved
@@ -350,7 +354,7 @@ export function Shell({ player, navigation, memory, isPanelActive, useSessions, 
           tab={page==='import' && w.importEntry ? 'books' : scene.libraryTab} setTab={page==='import' && w.importEntry ? null : selectLibraryTab}
           compactHeader={scene.libraryTab==='books' && !(page==='import' && w.importEntry) && viewShelfMode==='detail'}
           split={scene.libraryTab==='books' && !(page==='import' && w.importEntry) && viewShelfMode==='split'}>
-          {scene.libraryTab==='snippets' && !(page==='import' && w.importEntry) ? <SnippetsView useSessions={useSessions} version={w.shelfVersion} decide={w.decide} notify={notify}
+          {scene.libraryTab==='snippets' && !(page==='import' && w.importEntry) ? <SnippetsView useSessions={useSessions} version={w.shelfVersion} decide={w.decide} notify={notify} confirmAudioDownload={downloadDisclaimer.requestDownload}
             open={(chapter,job)=>nav({chapter,job,autoplay:true})} openBook={showOnShelf} forget={w.forgetBooks}
             renamed={book=>{w.refreshShelf();if(chapter?.book===book)void w.refresh().catch(()=>{})}} openSettings={()=>scene.openSheet('settings','storage')}/>
           : page==='import' && w.importEntry ? <ImportPreview key={w.importEntry.data.id} entry={w.importEntry} close={()=>w.setPage('reader')} refresh={w.refreshShelf} decide={w.decide} openBook={id=>nav({book:id})} published={()=>notify(deferText(() => t('电子书已导入到书架。')))}/> : shelf}
@@ -358,7 +362,7 @@ export function Shell({ player, navigation, memory, isPanelActive, useSessions, 
       </div>
     </div>
     {!(scene.scene === 'library' || (scene.scene === 'studio' && w.creating)) && <SaveBar w={w} save={save}/>}
-    <TransportDock player={player} chapter={chapter} view={view} refresh={w.refresh} listenOlder={w.listenOlder} notify={notify} listenFrom={w.listenFrom} clearListen={w.clearListen} jumpBookmark={chapter?.playback?.bookmark?jumpBookmark:null} clearAudio={chapter?.media?.some(part=>part.ready)?()=>w.clearAudio({chapter:chapter.id}):null} openNotes={openNotes} askAi={askAi}/>
+    <TransportDock player={player} chapter={chapter} view={view} refresh={w.refresh} listenOlder={w.listenOlder} notify={notify} listenFrom={w.listenFrom} clearListen={w.clearListen} jumpBookmark={chapter?.playback?.bookmark?jumpBookmark:null} clearAudio={chapter?.media?.some(part=>part.ready)?()=>w.clearAudio({chapter:chapter.id}):null} openNotes={openNotes} askAi={askAi} confirmAudioDownload={downloadDisclaimer.requestDownload}/>
     <ToastRegion message={w.notice} onDismiss={w.clearNotice}/>
     {shelfOpen && width<1024 && <Overlay title={t("目录")} variant="shelf" close={()=>setShelfOpen(false)} {...appearance}>{rail}<button onClick={()=>{setShelfOpen(false);chooseScene('library')}}>{t("打开书架")}</button></Overlay>}
     {scene.sheet==='queue' && <Sheet title={t("任务")} close={closePanel}>
@@ -369,5 +373,17 @@ export function Shell({ player, navigation, memory, isPanelActive, useSessions, 
     {scene.sheet==='notes' && notesTarget?.book && <Sheet title={t("听书批注")} close={closePanel}><NotesSheet key={notesTarget.book || 'none'} book={notesTarget.book} bookTitle={notesTarget.bookTitle} draftNote={notesTarget.draft} navigate={target => void nav(target)} close={closePanel} notify={notify} onChanged={() => void w.reloadNotes()}/></Sheet>}
     {w.dialog?.kind==='plan' && <Sheet key="plan" title={t("制作单")} className="lv-sheet-plan" suspended={Boolean(scene.sheet)} close={()=>w.answer(null)}><PlanSheet dialog={w.dialog} answer={w.answer} narratorSetting={w.settings.values.laivoxNarratorDefault} account={w.keyInfo?.account}/></Sheet>}
     {w.dialog && w.dialog.kind!=='plan' && <Decision dialog={w.dialog} answer={w.answer} {...appearance}/>}
+    {w.settingsLoaded && w.confirmedTermsVersion !== CURRENT_TERMS_VERSION && <TermsConsentDialog
+      keyInfo={w.keyInfo}
+      onConfirm={w.confirmTerms}
+      {...appearance}
+    />}
+    <DownloadDisclaimerDialog
+      open={downloadDisclaimer.open}
+      termsPage={downloadDisclaimer.termsPage}
+      onConfirm={downloadDisclaimer.confirmDownload}
+      onCancel={downloadDisclaimer.cancelDownload}
+      {...appearance}
+    />
   </main>
 }

@@ -1,6 +1,6 @@
 import { KEEP_PREVIOUS_AUDIO } from '../domain/production.mjs'
 import { narratorDefaultFor } from '../domain/voice-assignment.mjs'
-import { engineErrorCode, KEY_PAGE, laivoxAuthorize, laivoxCatalog, laivoxHandoff, laivoxPackCatalog, laivoxStatusView, laivoxUsage, PACK_PAGE, START_PAGE } from './engines/index.mjs'
+import { engineErrorCode, KEY_PAGE, laivoxAuthorize, laivoxCatalog, laivoxHandoff, laivoxPackCatalog, laivoxReportTermsConsent, laivoxStatusView, laivoxUsage, PACK_PAGE, PRIVACY_PAGE, START_PAGE, TERMS_PAGE } from './engines/index.mjs'
 import { choosePlayable, isComplete, staleReason } from './playable.mjs'
 import { edgeVoices } from './edge.mjs'
 import { modelDirectory, modelReasoning } from './editorial.mjs'
@@ -262,7 +262,19 @@ export function registerAPI(ctx, { library, jobs, imports, chat, gatewayFor, key
     }
     return modelReasoning(ctx.llm, provider, model, request.signal)
   })
-  route('key', 'GET', async () => ({ ...await keyStatus(), keyPage: KEY_PAGE, packPage: PACK_PAGE, startPage: START_PAGE }))
+  route('key', 'GET', async () => ({
+    ...await keyStatus(),
+    keyPage: KEY_PAGE,
+    packPage: PACK_PAGE,
+    startPage: START_PAGE,
+    termsPage: TERMS_PAGE,
+    privacyPage: PRIVACY_PAGE,
+  }))
+  route('laivox/terms-consent', 'POST', async (request, _params, body) => {
+    const status = await keyStatus()
+    if (!status?.configured) return { ok: false, skipped: true }
+    return laivoxReportTermsConsent(gatewayFor, body, request.signal)
+  })
   route('laivox/handoff', 'POST', request => laivoxHandoff(gatewayFor, request.signal))
   // LaiVox account, membership and usage: only asked when the LaiVox card is open
   // or a paused job offers to open a usage day.

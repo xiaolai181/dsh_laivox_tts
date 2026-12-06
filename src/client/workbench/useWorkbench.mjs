@@ -40,6 +40,8 @@ const livePlayback = player => {
   return live.chapter && live.job && ['playing', 'buffering', 'paused', 'blocked'].includes(live.phase) ? live : null
 }
 
+export const CURRENT_TERMS_VERSION = '2026-12-06'
+
 export function useWorkbench(player, navigation, memory) {
   const pending = useSyncExternalStore(navigation.subscribe, navigation.getSnapshot)
   const active = useRef(null)
@@ -72,6 +74,9 @@ export function useWorkbench(player, navigation, memory) {
   const [exportFormat, setExportFormat] = useState('mp3')
   const [jumpAnchor, setJumpAnchor] = useState(null)
   const [chapterNotes, setChapterNotes] = useState([])
+  const [settingsLoaded, setSettingsLoaded] = useState(false)
+  const [confirmedTermsVersion, setConfirmedTermsVersion] = useState('')
+  const termsSyncRef = useRef('')
   const jumpSeq = useRef(0)
   const life = useRef(false)
   const navOrder = useRef(0)
@@ -820,6 +825,11 @@ export function useWorkbench(player, navigation, memory) {
   function saveSetting(changes) {
     return settingSaves.current.save(Object.hasOwn(changes, 'selection') ? { ...changes, selection: storedSelection(changes.selection) } : changes)
   }
+  async function confirmTerms() {
+    const ok = await saveSetting({ termsAcceptedVersion: CURRENT_TERMS_VERSION })
+    if (ok) setConfirmedTermsVersion(CURRENT_TERMS_VERSION)
+    return ok
+  }
   // Production choices apply to this session at once and become the default.
   function chooseOptions(changes) {
     reviseOptions(previous => ({ ...previous, ...changes }))
@@ -970,7 +980,13 @@ export function useWorkbench(player, navigation, memory) {
     void get('settings', {}, abort.signal).then(value => {
       if (abort.signal.aborted) return
       // A save already under way knows a newer revision than this read.
-      if (!settingSaves.current.adopt(value)) return
+      if (!settingSaves.current.adopt(value)) {
+        setConfirmedTermsVersion(memory.settings?.values?.termsAcceptedVersion ?? '')
+        setSettingsLoaded(true)
+        return
+      }
+      setConfirmedTermsVersion(value?.values?.termsAcceptedVersion ?? '')
+      setSettingsLoaded(true)
       if (!memory.options) setOptions(modeOptions(value.values))
       repaint()
     }).catch(error => { if (!abort.signal.aborted) errors(error) })
@@ -1244,7 +1260,7 @@ export function useWorkbench(player, navigation, memory) {
     const opts = typeof optionsOrFormat === 'string' ? { format: optionsOrFormat } : (optionsOrFormat ?? {})
     const chosen = opts.format === 'wav' ? 'wav' : 'mp3'
     const mode = opts.mode === 'single' ? 'single' : 'zip'
-    const subtitles = ['lrc', 'srt', 'both'].includes(opts.subtitles) ? opts.subtitles : 'none'
+    const subtitles = 'none'
     stopExportPoll()
     const id = crypto.randomUUID()
     const abort = new AbortController()
@@ -1253,14 +1269,14 @@ export function useWorkbench(player, navigation, memory) {
     setExportFormat(chosen)
     setExportState({ book, id, format: chosen, mode, state: 'running', done: 0, total: 0, bytes: 0, error: '' })
     const base = String(title || 'novel').trim() || 'novel'
-    const ext = mode === 'single' && subtitles === 'none' ? chosen : 'zip'
+    const ext = mode === 'single' ? chosen : 'zip'
     const anchor = document.createElement('a')
     anchor.href = url('media/book', {
       book,
       format: chosen,
       mode,
       subtitles,
-      speakers: opts.speakers === false ? '0' : '1',
+      speakers: '0',
       ...(opts.chapters ? { chapters: opts.chapters } : {}),
       ...(opts.from ? { from: opts.from } : {}),
       ...(opts.to ? { to: opts.to } : {}),
@@ -1433,6 +1449,20 @@ export function useWorkbench(player, navigation, memory) {
     pendingListen.current = null
   }
   useEffect(() => consumeListen(chapter), [chapter])
+  useEffect(() => {
+    if (!settingsLoaded || confirmedTermsVersion !== CURRENT_TERMS_VERSION) return
+    if (!keyInfo?.configured || !keyInfo?.keyFingerprint) return
+    const target = keyInfo.keyFingerprint + ':' + CURRENT_TERMS_VERSION
+    if (memory.settings?.values?.termsSyncedFor === target || termsSyncRef.current === target) return
+    termsSyncRef.current = target
+    post('laivox/terms-consent', { termsVersion: CURRENT_TERMS_VERSION })
+      .then(result => {
+        if (life.current && result?.ok) return saveSetting({ termsSyncedFor: target })
+      })
+      .catch(() => {
+        if (termsSyncRef.current === target) termsSyncRef.current = ''
+      })
+  }, [settingsLoaded, confirmedTermsVersion, keyInfo?.configured, keyInfo?.keyFingerprint, memory.settings?.values?.termsSyncedFor])
   useEffect(() => player.subscribe(() => {
     const snap = player.getSnapshot()
     const part = snap.segments[snap.n]
@@ -1452,7 +1482,7 @@ export function useWorkbench(player, navigation, memory) {
     chapter, book, appendBook, creating: Boolean(creation) || !chapter, creationSaved: Boolean(creation?.savedChapter),
     creationPending: memory.operations.has('save:new'), newDraft, editNewDraft,
     draft, scriptDraft, roleDraft, dirty, busy, booting, page, setPage, panel, setPanel,
-    options, reviseOptions, models, reloadModels, keyInfo, packLink, packRequest: requestHandoff, packIdentity, preparePackLink, notePackOpened, keySavedAt, resumedAfterKey, reloadKey, settings: memory.settings, saveSetting, chooseOptions,
+    options, reviseOptions, models, reloadModels, keyInfo, packLink, packRequest: requestHandoff, packIdentity, preparePackLink, notePackOpened, keySavedAt, resumedAfterKey, reloadKey, settings: memory.settings, settingsLoaded, confirmedTermsVersion, confirmTerms, saveSetting, chooseOptions,
     error: typeof error === 'string' || isDeferredText(error) ? displayText(error) : explain(error), errorCode: error?.message,
     notice: liveNotice, setNotice, clearNotice, flashNotice, openUsageDayAction, errors, clearError: () => { setError(''); setBlocked(null) }, blocked, decide, dialog, answer, memory, selection, setSelection, shelfVersion,
     selectRows, invertRows, clearSelection, selectBook,

@@ -537,7 +537,7 @@ function LaivoxCardGate({ active, focus, keyInfo, packHref, packRequest, packIde
   </section>
 }
 
-function AboutUpdate() {
+function AboutUpdate({ keyInfo }) {
   const [info, setInfo] = useState(null)
   const [checking, setChecking] = useState(false)
   const [updating, setUpdating] = useState(false)
@@ -601,6 +601,10 @@ function AboutUpdate() {
       <button type="button" onClick={() => void copyCommand()}>{copied ? t('已复制') : t('复制更新命令')}</button>
     </div>
     <small>{t("仅在你主动点击「检查更新」时联网查询，平时不会后台请求。")}</small>
+    {(keyInfo?.termsPage || keyInfo?.privacyPage) && <div className="lv-inline">
+      {keyInfo?.termsPage && <a href={keyInfo.termsPage + '#disclaimer'} target="_blank" rel="noopener noreferrer">{t("用户服务协议与免责声明 ↗")}</a>}
+      {keyInfo?.privacyPage && <a href={keyInfo.privacyPage} target="_blank" rel="noopener noreferrer">{t("隐私政策 ↗")}</a>}
+    </div>}
   </section>
 }
 
@@ -622,6 +626,6 @@ export function SettingsSheet({ w, space, focus, player }) {
     <Conversation values={values} save={w.saveSetting}/>
     <Appearance values={values} save={w.saveSetting}/>
     <Storage values={values} save={w.saveSetting} space={space} compact={w.compact} decide={w.decide} changed={w.refreshShelf}/>
-    <AboutUpdate/>
+    <AboutUpdate keyInfo={w.keyInfo}/>
   </div>
 }

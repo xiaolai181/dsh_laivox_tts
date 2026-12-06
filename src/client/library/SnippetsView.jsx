@@ -54,7 +54,7 @@ function Row({ item, retention, now, busy, play, exportAs, edit, remove, pending
 // The conversation readings: listen, export, rename, save to the shelf or delete
 // them. They expire after the retention period set in settings (counted from the
 // last listen); readings being made are never deleted.
-export function SnippetsView({ useSessions, version, decide, notify, open, openBook, forget, renamed, openSettings }) {
+export function SnippetsView({ useSessions, version, decide, notify, confirmAudioDownload, open, openBook, forget, renamed, openSettings }) {
   const [offset, setOffset] = useState(0)
   const [state, setState] = useState({ value: null, error: '' })
   const [attempt, reload] = useState(0)
@@ -138,9 +138,16 @@ export function SnippetsView({ useSessions, version, decide, notify, open, openB
   // lock the whole list. Progress and cancel are on the row.
   const downloads = useSyncExternalStore(subscribeDownloads, downloadsSnapshot)
   const pendingFor = item => ['wav', 'mp3'].map(format => downloads.get(downloadKey(item.job, format))).find(entry => entry?.phase === 'preparing')
-  async function exportAs(item, format) {
-    const failure = await startChapterDownload({ job: item.job, format, title: item.title, notify })
-    if (failure) notify(failure)
+  function exportAs(item, format) {
+    const run = async () => {
+      const failure = await startChapterDownload({ job: item.job, format, title: item.title, notify })
+      if (failure) notify(failure)
+    }
+    if (confirmAudioDownload) {
+      confirmAudioDownload(run)
+      return
+    }
+    void run()
   }
 
   const total = Number(value?.total) || 0

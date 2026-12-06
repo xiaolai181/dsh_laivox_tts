@@ -9,9 +9,8 @@ import { INSTRUCT_PRESETS, presetIntensity } from '../../domain/voice-direction.
 import { roleColor } from '../stage/roleColor.mjs'
 import { segmentChapter, segmentVersion } from '../../domain/segment.mjs'
 import { explain, get, post, url } from '../api.mjs'
-import { startExcerptDownload } from '../workbench/downloads.mjs'
 import { chapterRoles } from '../workbench/state.mjs'
-import { excerptSelection, marksUnspokenName, rowAudio, rowChanged, rowQueued, rowRetakeState, scriptGroups, synthGroups, unspokenSegmentIds } from './scriptAudio.mjs'
+import { marksUnspokenName, rowAudio, rowChanged, rowQueued, rowRetakeState, scriptGroups, synthGroups, unspokenSegmentIds } from './scriptAudio.mjs'
 import { stripSpeakerPrefix } from '../../domain/spoken-text.mjs'
 import { edgeDeliveryNote } from '../workbench/enginePitch.mjs'
 import { productionView } from '../workbench/productionView.mjs'
@@ -285,17 +284,6 @@ export function ScriptList({ chapter, roles, draft, setDraft, restoreDraft, stal
   function controls(part, label) {
     return <ScriptRowEditor part={part} roles={listedRoles} others={split.others} disabled={readOnly} label={label} change={patch=>change(part,patch)} newRole={newRole} engine={engine}/>
   }
-  const batchExcerpt = () => {
-    const jobId = chapter.playbackJob?.id
-    const media = chapter.media ?? []
-    if (!jobId || !media.length || !selection.size) return
-    const picked = excerptSelection(groups, media, selection, unspoken)
-    if (!picked) return
-    if (picked.error === 'limit') { notify(deferText(() => t('高光片段最多 60 段、90 秒。'))); return }
-    if (picked.error) { notify(deferText(() => t('请选择连续且都已合成的段落。'))); return }
-    void startExcerptDownload({ job: jobId, from: picked.from, to: picked.to, format: 'mp3', subtitles: 'srt', speakers: true, title: chapter.title, notify })
-  }
-  const canExcerpt = Boolean(chapter.playbackJob?.id && chapter.media?.some(m => m.ready) && selection.size > 0)
   return <section className="lv-editor" aria-label={t("角色与台词")}>
     <div className="lv-heading"><small>{(chapter.media?.length || synthGroups(chapter, shownDraft, roles, mode).length)}{" " + t("段 · 按当前模式：")}{mode === 'multi' ? t('多角色演绎') : t('单人朗读')} · {draft ? t('修改尚未保存') : t('点击「调整」编辑配音')}{plan?.status === 'ok' ? t(" · 已合成 {v1} / {v2} 段", { v1: groups.filter(part => !isUnspokenRow(part) && rowAudio(part, plan).audio === 'ready' && !rowChanged(part, usingLines ? state.lines : state.annotations, usingLines ? chapter.editorial?.lines : chapter.editorial?.annotations)).length, v2: groups.filter(part => !isUnspokenRow(part)).length }) : ''}</small>
       {engine === 'edge' && mode === 'multi' && <small>{edgeDeliveryNote('multi')}</small>}
@@ -319,8 +307,7 @@ export function ScriptList({ chapter, roles, draft, setDraft, restoreDraft, stal
       {selecting && <div className="lv-inline"><span>{t("已选") + " "}{selection.size}{" " + t("段")}</span><button disabled={readOnly} onClick={()=>setSelection(new Set(filtered.map(part=>part.id)))}>{t("全选筛选结果")}</button>
         <select aria-label={t("批量改派说话人")} disabled={readOnly || !selection.size} value="" onChange={e=>batchChange({roleId:e.target.value})}><option value="">{t("改派说话人")}</option>{roles.map(role=><option key={role.id} value={role.id}>{roleDisplayName(role)}</option>)}</select>
         <select aria-label={t("批量设置情绪")} disabled={readOnly || !selection.size} value="" onChange={e => { const value = e.target.value; if (!INSTRUCT_PRESETS[value]) return; batchChange({ emotion: value, intensity: presetIntensity(value) }) }}><option value="">{t("设置情绪")}</option>{Object.entries(labels).map(([id,label])=><option key={id} value={id}>{t(label)}</option>)}</select>
-        <button disabled={readOnly || !selection.size} onClick={()=>batchChange({instruct:undefined})}>{t("清除语气")}</button>
-        {canExcerpt && <button type="button" onClick={batchExcerpt}>{t("导出高光片段")}</button>}</div>}
+        <button disabled={readOnly || !selection.size} onClick={()=>batchChange({instruct:undefined})}>{t("清除语气")}</button></div>}
     </div>
     <div className="lv-script" ref={listRef} onKeyDown={onRowKey}>{pageRows.map((part, index) => {
       const { roleId, emotion } = part

@@ -4,7 +4,7 @@ import { createZipStream, ZIP_LIMIT } from './zip.mjs'
 import { encodeWav, wavHeader } from './wav.mjs'
 import { planComplete } from './plan.mjs'
 import { decodeStoredAudio, logicalFrames, logicalPcmBytes } from './stored-audio.mjs'
-import { buildId3v2TitleTag, buildSubtitleCues, formatLrc, formatScriptMarkdown, formatSrt } from '../domain/subtitles.mjs'
+import { buildId3v2TitleTag } from '../domain/subtitles.mjs'
 
 const EXPORT_TTL = 60_000
 const EXPORT_LIMIT = 0xffffffff
@@ -224,40 +224,6 @@ export function registerMediaRoutes(route, library, encodePcm = sharedEncodePcm,
     return planBookExport(library, book, format, signal, options)
   }
 
-  async function rolesMapFor(book) {
-    const map = new Map()
-    const list = await library.roles?.(book)
-    for (const role of Array.isArray(list) ? list : []) map.set(role.id, role)
-    return map
-  }
-
-  async function subtitleChapterData(entry) {
-    const job = await library.job(entry.job)
-    const keys = new Map((await library.audioKeys(entry.row.id)).map(item => [item.key, item]))
-    const parts = (job?.progress?.parts ?? []).map(part => {
-      const item = keys.get(part.key)
-      return { text: part.text, roleId: part.roleId, seconds: item ? logicalFrames(item) / item.rate : 0 }
-    })
-    return { title: entry.row.title, parts }
-  }
-
-  async function buildSubtitlesPayload(plan, { book, subtitles, includeSpeaker, chapterGapSeconds, signal }) {
-    if (!subtitles || subtitles === 'none') return null
-    const roles = await rolesMapFor(book)
-    const chapters = []
-    for (const entry of plan.ready) {
-      signal?.throwIfAborted?.()
-      chapters.push(await subtitleChapterData(entry))
-    }
-    const formats = subtitles === 'both' ? ['srt', 'lrc'] : [subtitles]
-    const buildFiles = (subset, prefix) => formats.map(kind => {
-      const { cues } = buildSubtitleCues(subset, { roles, includeSpeaker, chapterGapSeconds })
-      const text = kind === 'lrc' ? formatLrc(cues, { title: subset.length === 1 ? subset[0].title : plan.title, author: 'LaiVox' }) : formatSrt(cues)
-      return { name: `${prefix}.${kind}`, content: Buffer.from(text, 'utf8') }
-    })
-    return { roles, chapters, formats, buildFiles }
-  }
-
   async function chapterRows(entry) {
     const job = await library.job(entry.job)
     const keys = new Map((await library.audioKeys(entry.row.id)).map(item => [item.key, item]))
@@ -443,31 +409,7 @@ export function registerMediaRoutes(route, library, encodePcm = sharedEncodePcm,
     }
   })
 
-  route('media/chapter/subtitles', 'GET', async (request, params) => {
-    const format = params.get('format') === 'lrc' ? 'lrc' : params.get('format') === 'md' ? 'md' : 'srt'
-    const includeSpeaker = params.get('speakers') !== '0'
-    const job = await library.job(params.get('job'))
-    const parts = job?.progress?.parts
-    if (!parts?.length) return notFound()
-    if (job.spec?.purpose !== 'generate' || !planComplete(job.progress)) throw new Error('AUDIO_INCOMPLETE')
-    const chapter = await library.chapter(job.chapter)
-    if (!chapter) return notFound()
-    const keys = new Map((await library.audioKeys(job.chapter)).map(item => [item.key, item]))
-    if (parts.some(part => !keys.has(part.key))) throw new Error('AUDIO_MISSING')
-    const roles = await rolesMapFor(chapter.book)
-    const entryParts = parts.map(part => {
-      const item = keys.get(part.key)
-      return { text: part.text, roleId: part.roleId, seconds: item ? logicalFrames(item) / item.rate : 0 }
-    })
-    const subset = [{ title: chapter.title, parts: entryParts }]
-    const { cues } = buildSubtitleCues(subset, { roles, includeSpeaker, chapterGapSeconds: 0 })
-    const content = format === 'lrc' ? formatLrc(cues, { title: chapter.title, author: chapter.bookTitle })
-      : format === 'md' ? formatScriptMarkdown(subset, { bookTitle: chapter.bookTitle, roles })
-      : formatSrt(cues)
-    const name = `${String(chapter.ordinal).padStart(3, '0')}-${sanitizeName(chapter.title, '章节')}.${format}`
-    const mime = format === 'md' ? 'text/markdown; charset=utf-8' : 'text/plain; charset=utf-8'
-    return new Response(content, { headers: { 'Content-Type': mime, 'Content-Disposition': attachment(name) } })
-  })
+  route('media/chapter/subtitles', 'GET', () => Response.json({ error: 'EXPORT_DISABLED' }, { status: 403 }))
 
   route('media/export-plan', 'GET', async (request, params) => {
     const book = params.get('book')
@@ -476,7 +418,7 @@ export function registerMediaRoutes(route, library, encodePcm = sharedEncodePcm,
     const mode = params.get('mode') === 'single' ? 'single' : 'zip'
     const filter = parseSelectionFilter(params)
     const plan = await planBook(book, format, request.signal, { ...filter, requireSameFormat: mode === 'single' })
-    const estimatedBytes = estimateZip(plan, format, { mode, subtitles: params.get('subtitles') ?? 'none' })
+    const estimatedBytes = estimateZip(plan, format, { mode, subtitles: 'none' })
     const estimatedBuildSeconds = plan.ready.length
       ? Math.max(1, Math.round(plan.totalSeconds * (format === 'mp3' ? 0.04 : 0.01)))
       : 0
@@ -514,9 +456,7 @@ export function registerMediaRoutes(route, library, encodePcm = sharedEncodePcm,
     if (typeof book !== 'string' || !book) throw new Error('INVALID_INPUT')
     const format = params.get('format') === 'wav' ? 'wav' : 'mp3'
     const mode = params.get('mode') === 'single' ? 'single' : 'zip'
-    const subtitlesRaw = params.get('subtitles')
-    const subtitles = ['lrc', 'srt', 'both'].includes(subtitlesRaw) ? subtitlesRaw : 'none'
-    const includeSpeaker = params.get('speakers') !== '0'
+    const subtitles = 'none'
     const filter = parseSelectionFilter(params)
     const id = exportIdOf(params.get('export'))
     if (exportCancels.has(id) || exports.get(id)?.state === 'running') throw new Error('INVALID_INPUT')
@@ -554,26 +494,13 @@ export function registerMediaRoutes(route, library, encodePcm = sharedEncodePcm,
       }
       if (estimateZip(plan, format, { mode, subtitles }) > ZIP_LIMIT) throw new Error('ZIP_TOO_LARGE')
       const baseName = sanitizeName(plan.title, '小说配音（LaiVox）')
-      const subtitlePack = await buildSubtitlesPayload(plan, {
-        book,
-        subtitles,
-        includeSpeaker,
-        chapterGapSeconds: mode === 'single' ? CHAPTER_GAP_SECONDS : 0,
-        signal,
-      })
-      if (mode === 'single' && !subtitlePack) {
+      if (mode === 'single') {
         const iterator = singleBookAudio(plan, format, signal, state, bookEncode)[Symbol.asyncIterator]()
         const stream = downloadStream(iterator, signal, finish, bytes => { state.bytes += bytes })
         const contentType = format === 'wav' ? 'audio/wav' : 'audio/mpeg'
         return new Response(stream, { headers: { 'Content-Type': contentType, 'Content-Disposition': attachment(`${baseName}.${format}`) } })
       }
-      const entries = mode === 'single'
-        ? [
-            { name: `${baseName}.${format}`, content: singleBookAudio(plan, format, signal, state, bookEncode) },
-            ...subtitlePack.buildFiles(subtitlePack.chapters, baseName),
-            { name: 'README.txt', content: Buffer.from(readmeFor(plan, format)) },
-          ]
-        : entriesFor(plan, format, state, subtitlePack, bookEncode, signal)
+      const entries = entriesFor(plan, format, state, null, bookEncode, signal)
       const name = baseName + '.zip'
       const disposition = attachment(name)
       const zip = createZipStream(entries)
@@ -595,105 +522,7 @@ export function registerMediaRoutes(route, library, encodePcm = sharedEncodePcm,
     }
   })
 
-  route('media/excerpt', 'GET', async (request, params) => {
-    const jobId = params.get('job')
-    const fromRaw = params.get('from')
-    const toRaw = params.get('to')
-    if (typeof jobId !== 'string' || !jobId || !/^\d+$/u.test(fromRaw ?? '') || !/^\d+$/u.test(toRaw ?? '')) {
-      throw new Error('INVALID_INPUT')
-    }
-    const from = Number(fromRaw)
-    const to = Number(toRaw)
-    const job = await library.job(jobId)
-    if (!job || job.spec?.purpose !== 'generate') throw new Error('JOB_NOT_FOUND')
-    const parts = job.progress?.parts ?? []
-    if (from < 0 || to < from || to >= parts.length) throw new Error('INVALID_INPUT')
-    const slice = parts.slice(from, to + 1)
-    if (slice.length > 60) throw new Error('EXCERPT_TOO_LONG')
-    const header = await library.chapterHeader(job.chapter)
-    if (!header) throw new Error('CHAPTER_NOT_FOUND')
-
-    const formatParam = params.get('format')
-    const format = ['mp3', 'wav', 'zip'].includes(formatParam) ? formatParam : 'mp3'
-    const subtitlesRaw = params.get('subtitles')
-    const subtitles = ['none', 'srt', 'lrc', 'both'].includes(subtitlesRaw) ? subtitlesRaw
-      : (format === 'zip' ? 'srt' : 'none')
-    const includeSpeaker = params.get('speakers') !== '0'
-
-    const keys = new Map((await library.audioKeys(header.id)).map(item => [item.key, item]))
-    const rows = slice.map(part => keys.get(part.key))
-    if (!rows.length || rows.some(row => !row)) throw new Error('AUDIO_MISSING')
-    const first = rows[0]
-    if (rows.some(row => row.rate !== first.rate || row.channels !== first.channels)) {
-      throw new Error('WAV_FORMAT_MISMATCH')
-    }
-    const totalFrames = rows.reduce((sum, row) => sum + logicalFrames(row), 0)
-    const totalSeconds = totalFrames / first.rate
-    if (totalSeconds > 90) throw new Error('EXCERPT_TOO_LONG')
-    const audioFormat = format === 'wav' ? 'wav' : 'mp3'
-    if (audioFormat === 'mp3' && !mp3RateSupported(first.rate)) throw new Error('MP3_UNSUPPORTED_FORMAT')
-
-    const release = occupy({ book: header.book, chapter: header.id })
-    const signal = request.signal
-    const baseName = sanitizeName(`${header.title}-高光片段`, '高光片段')
-    try {
-      const makeAudioIter = async function* () {
-        if (audioFormat === 'wav') {
-          const totalBytes = rows.reduce((sum, row) => sum + logicalPcmBytes(row), 0)
-          yield wavHeader(totalBytes, first.rate, first.channels)
-          yield* pcmRows(header.id, rows, signal)
-          return
-        }
-        yield buildId3v2TitleTag(`${header.bookTitle} - ${header.title}`)
-        yield* encodePcm(first.rate, first.channels, pcmRows(header.id, rows, signal))
-      }
-
-      if (format !== 'zip' && subtitles === 'none') {
-        const iterator = makeAudioIter()[Symbol.asyncIterator]()
-        const stream = downloadStream(iterator, signal, () => release())
-        const contentType = audioFormat === 'wav' ? 'audio/wav' : 'audio/mpeg'
-        return new Response(stream, {
-          headers: { 'Content-Type': contentType, 'Content-Disposition': attachment(`${baseName}.${audioFormat}`) },
-        })
-      }
-
-      const roles = await rolesMapFor(header.book)
-      const subParts = slice.map((part, idx) => ({
-        text: part.text,
-        roleId: part.roleId,
-        seconds: logicalFrames(rows[idx]) / first.rate,
-      }))
-      const subData = [{ title: header.title, parts: subParts }]
-      const subFormats = subtitles === 'both' ? ['srt', 'lrc'] : [subtitles === 'none' ? 'srt' : subtitles]
-      const { cues } = buildSubtitleCues(subData, { roles, includeSpeaker, chapterGapSeconds: 0 })
-      const entries = [
-        { name: `${baseName}.${audioFormat}`, content: makeAudioIter() },
-        ...subFormats.map(kind => {
-          const text = kind === 'lrc' ? formatLrc(cues, { title: header.title, author: header.bookTitle }) : formatSrt(cues)
-          return { name: `${baseName}.${kind}`, content: Buffer.from(text, 'utf8') }
-        }),
-        { name: `${baseName}.txt`, content: Buffer.from(formatScriptMarkdown(subData, { bookTitle: header.bookTitle, roles }), 'utf8') },
-      ]
-      const zip = createZipStream(entries)
-      const reader = zip.getReader()
-      const stream = downloadStream({
-        next: () => reader.read(),
-        return() {
-          try { return reader.cancel() }
-          finally { reader.releaseLock() }
-        },
-      }, signal, state => {
-        if (state === 'done') reader.releaseLock()
-        release()
-      })
-      return new Response(stream, {
-        headers: { 'Content-Type': 'application/zip', 'Content-Disposition': attachment(`${baseName}.zip`) },
-      })
-    } catch (error) {
-      release()
-      throw error
-    }
-  })
+  route('media/excerpt', 'GET', () => Response.json({ error: 'EXPORT_DISABLED' }, { status: 403 }))
 
   return { async clear(target) {
     const row = target.chapter ? await library.chapterHeader(target.chapter) : null

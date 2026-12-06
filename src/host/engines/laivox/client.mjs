@@ -13,6 +13,9 @@ export const KEY_PAGE = 'https://www.xiao-lai.cn/xs/login/keys/'
 export const START_PAGE = 'https://www.xiao-lai.cn/xs/login/?purpose=start'
 // Where users buy or renew the read-aloud pack (the web page decides whether an order is allowed).
 export const PACK_PAGE = 'https://www.xiao-lai.cn/xs/login/pack/'
+// Terms of Service (with #disclaimer anchor) and Privacy Policy pages.
+export const TERMS_PAGE = 'https://www.xiao-lai.cn/xs/privacy/terms/'
+export const PRIVACY_PAGE = 'https://www.xiao-lai.cn/xs/privacy/'
 const MAX_AUDIO_BYTES = 24 * 1024 * 1024
 const MAX_PREVIEW_BYTES = 4 * 1024 * 1024
 
@@ -253,6 +256,7 @@ export function createGateway(key, { onAuthFailure, hints = {} } = {}) {
   return {
     status: signal => request('/status', signal),
     catalog: signal => request('/catalog', signal),
+    termsConsent: (version, signal) => request('/terms-consent', signal, { terms_version: version }),
     // A short code the pack page exchanges for a buy-only session. The code is not a key.
     async handoff(signal) {
       const data = await request('/web-handoff', signal, {})

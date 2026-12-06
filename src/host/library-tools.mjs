@@ -237,7 +237,7 @@ export function createLibraryTools({ library, jobs, imports, services = {} }) {
 
   const exportTool = {
     name: 'laivox_export',
-    description: '为 LaiVox 书架中已有音频的书籍（或指定章节范围）生成导出卡片，支持合并单文件 MP3 或分章 ZIP，以及附带说话人角色名的 SRT/LRC 字幕（只读，不消耗模型额度）。',
+    description: '为 LaiVox 书架中已有音频的书籍（或指定章节范围）生成纯音频导出卡片，支持合并单文件 MP3/WAV 或分章 ZIP（只读，不消耗模型额度）。',
     parameters: {
       type: 'object',
       required: ['book'],
@@ -248,8 +248,6 @@ export function createLibraryTools({ library, jobs, imports, services = {} }) {
         to: { type: 'integer', minimum: 1, maximum: 5000 },
         format: { type: 'string', enum: ['mp3', 'wav'] },
         mode: { type: 'string', enum: ['zip', 'single'] },
-        subtitles: { type: 'string', enum: ['none', 'srt', 'lrc', 'both'] },
-        speakers: { type: 'boolean' },
       },
     },
     output: {
@@ -277,8 +275,8 @@ export function createLibraryTools({ library, jobs, imports, services = {} }) {
       if (from !== null && to !== null && from > to) throw new Error('INVALID_INPUT')
       const format = args?.format === 'wav' ? 'wav' : 'mp3'
       const mode = args?.mode === 'single' ? 'single' : 'zip'
-      const subtitles = ['none', 'srt', 'lrc', 'both'].includes(args?.subtitles) ? args.subtitles : 'srt'
-      const speakers = args?.speakers !== false
+      const subtitles = 'none'
+      const speakers = false
       const plan = await planBookExport(library, book.id, format, signal, { from, to, requireSameFormat: mode === 'single' })
       if (!plan.ready.length) {
         throw Object.assign(new Error('AUDIO_INCOMPLETE'), {

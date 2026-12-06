@@ -91,6 +91,7 @@ export const messages = {
   NOTES_LIMIT: '这本书的批注数量已达 5,000 条上限，请清理后再添加。',
   NOTES_RATE_LIMIT: '本会话添加批注过于频繁，请稍后再试或直接在工作台记录。',
   EXCERPT_TOO_LONG: '高光片段一次最多导出 90 秒或 60 段，请缩小选区范围。',
+  EXPORT_DISABLED: '当前版本仅支持导出音频，不再提供字幕或高光片段导出。',
   ATTACHMENTS_UNAVAILABLE: '当前会话无法读取附件，请改用文本输入或粘贴正文。',
   AUDIO_MISSING: '这段音频已不存在，请重新生成。',
   BOOK_NOT_FOUND: '这本书已不在书架中，请刷新书架。',

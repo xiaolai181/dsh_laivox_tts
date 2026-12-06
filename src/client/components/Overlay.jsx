@@ -3,7 +3,7 @@ import { Icon } from './Icon.jsx'
 import { workbenchFrame } from './frame.mjs'
 import React, { useLayoutEffect, useId, useRef } from 'react'
 
-export function Overlay({ title, close, children, variant = 'drawer', theme, skin }) {
+export function Overlay({ title, close, children, variant = 'drawer', dismissible = true, theme, skin }) {
   const node = useRef(null)
   const closing = useRef(close)
   const label = useId()
@@ -40,10 +40,10 @@ export function Overlay({ title, close, children, variant = 'drawer', theme, ski
     }
   }, [])
   return <dialog ref={node} className={'lv-ui lv-overlay lv-overlay-' + variant} data-skin={skin} data-theme={theme} aria-labelledby={label}
-    onCancel={event => { event.preventDefault(); closing.current() }}
-    onClick={event => { if (event.target === event.currentTarget) closing.current() }}>
+    onCancel={event => { event.preventDefault(); if (dismissible) closing.current() }}
+    onClick={event => { if (dismissible && event.target === event.currentTarget) closing.current() }}>
     <section className="lv-overlay-body">
-      <header className="lv-heading"><h2 id={label}>{title}</h2><button type="button" onClick={close} aria-label={t("关闭")}><Icon name="X"/></button></header>
+      <header className="lv-heading"><h2 id={label}>{title}</h2>{dismissible && <button type="button" onClick={close} aria-label={t("关闭")}><Icon name="X"/></button>}</header>
       {children}
     </section>
   </dialog>

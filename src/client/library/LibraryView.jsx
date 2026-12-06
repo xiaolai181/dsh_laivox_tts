@@ -19,7 +19,7 @@ function exportText(state) {
 
 const chapterKey = chapter => chapter.offset + ':' + chapter.count
 const EXPORT_PREFS_KEY = 'lv-export-prefs'
-const DEFAULT_EXPORT_PREFS = { format: 'mp3', mode: 'zip', subtitles: 'srt', speakers: true }
+const DEFAULT_EXPORT_PREFS = { format: 'mp3', mode: 'zip', subtitles: 'none', speakers: false }
 
 function loadExportPrefs() {
   try {
@@ -29,8 +29,8 @@ function loadExportPrefs() {
     return {
       format: parsed?.format === 'wav' ? 'wav' : 'mp3',
       mode: parsed?.mode === 'single' ? 'single' : 'zip',
-      subtitles: ['none', 'srt', 'lrc', 'both'].includes(parsed?.subtitles) ? parsed.subtitles : 'srt',
-      speakers: parsed?.speakers !== false,
+      subtitles: 'none',
+      speakers: false,
     }
   } catch { return DEFAULT_EXPORT_PREFS }
 }
@@ -196,7 +196,7 @@ export function LibraryView({ books, chapters, selectedBook, active, mode = 'boo
   booksQuery, changeBooksQuery, chapterQuery, changeChapterQuery,
   selectShelfBook, openChapter, listenChapter, clearAudio, uploading, cancelUpload, continueImport,
   batch, toggleBatch, selection, toggleChapter, selectRows, invertRows, clearSelection, selectBook, generateBatch, recastSelected,
-  exportState, exportFormat, setExportFormat, exportBook, cancelExport, renameBook, deleteBook,
+  exportState, exportFormat, setExportFormat, exportBook, cancelExport, confirmAudioDownload, renameBook, deleteBook,
   openBookNotes, disabled, append, options }) {
   const data = books.value
   const contents = chapters.value
@@ -246,8 +246,8 @@ export function LibraryView({ books, chapters, selectedBook, active, mode = 'boo
       book,
       format: exportCfg.format,
       mode: exportCfg.mode,
-      subtitles: exportCfg.subtitles,
-      speakers: exportCfg.speakers ? '1' : '0',
+      subtitles: 'none',
+      speakers: '0',
       ...(exportCfg.scope === 'range' ? { from: exportCfg.from, to: exportCfg.to } : {}),
       ...(exportCfg.scope === 'selected' && selectedIdsKey ? { chapters: selectedIdsKey } : {}),
     }
@@ -311,8 +311,13 @@ export function LibraryView({ books, chapters, selectedBook, active, mode = 'boo
       <button disabled={disabled} onClick={() => { close(); clearAudio({ book }) }}>{t("清理书中音频")}</button>
       <hr className="lv-menu-divider"/>
       {['mp3', 'wav'].map(format => <button key={format} disabled={disabled || exportInfo?.state === 'running'}
-        onClick={() => { close(); exportBook(book, format, selectedBook.title) }}>{t('导出整本 · {format}', { format: format.toUpperCase() })}</button>)}
-      <button disabled={disabled || exportInfo?.state === 'running'} onClick={() => { close(); setExportOpen(open => !open) }}>{t("高级导出与字幕…")}</button>
+        onClick={() => {
+          close()
+          const run = () => exportBook(book, format, selectedBook.title)
+          if (confirmAudioDownload) confirmAudioDownload(run)
+          else run()
+        }}>{t('导出整本 · {format}', { format: format.toUpperCase() })}</button>)}
+      <button disabled={disabled || exportInfo?.state === 'running'} onClick={() => { close(); setExportOpen(open => !open) }}>{t("高级导出…")}</button>
       {openBookNotes && <button disabled={disabled} onClick={() => { close(); openBookNotes({ book, bookTitle: selectedBook.title }) }}>{t("听书批注与导出…")}</button>}
       <hr className="lv-menu-divider"/>
       <button className="lv-destructive" disabled={disabled} onClick={() => { close(); deleteBook(book, {
@@ -374,17 +379,22 @@ export function LibraryView({ books, chapters, selectedBook, active, mode = 'boo
         <button type="button" onClick={() => setRenaming(false)}>{t("取消")}</button>
       </form>}
       {exportInfo && <small className="lv-export" role="status">{exportText(exportInfo)}{exportInfo.state === 'running' && <>{" "}<button type="button" className="lv-link" onClick={() => cancelExport?.()}>{t('取消')}</button></>}</small>}
-      {exportOpen && <form className="lv-export-panel" aria-label={t("高级导出与字幕")} onSubmit={event => {
+      {exportOpen && <form className="lv-export-panel" aria-label={t("高级导出")} onSubmit={event => {
         event.preventDefault()
-        exportBook(book, {
+        const payload = {
           format: exportCfg.format,
           mode: exportCfg.mode,
-          subtitles: exportCfg.subtitles,
-          speakers: exportCfg.speakers,
+          subtitles: 'none',
+          speakers: false,
           ...(exportCfg.scope === 'range' ? { from: exportCfg.from, to: exportCfg.to } : {}),
           ...(exportCfg.scope === 'selected' && selectedIdsKey ? { chapters: selectedIdsKey } : {}),
-        }, selectedBook.title)
-        setExportOpen(false)
+        }
+        const run = () => {
+          exportBook(book, payload, selectedBook.title)
+          setExportOpen(false)
+        }
+        if (confirmAudioDownload) confirmAudioDownload(run)
+        else run()
       }}>
         <div className="lv-inline">
           <label>{t("范围") + " "}<select value={exportCfg.scope} onChange={e => updateExportCfg({ scope: e.target.value })}>
@@ -406,14 +416,7 @@ export function LibraryView({ books, chapters, selectedBook, active, mode = 'boo
             <option value="mp3">MP3</option>
             <option value="wav">WAV</option>
           </select></label>
-          <label>{t("字幕") + " "}<select value={exportCfg.subtitles} onChange={e => updateExportCfg({ subtitles: e.target.value })}>
-            <option value="none">{t("不附字幕")}</option>
-            <option value="srt">SRT</option>
-            <option value="lrc">LRC</option>
-            <option value="both">SRT + LRC</option>
-          </select></label>
         </div>
-        {exportCfg.subtitles !== 'none' && <label className="lv-check"><input type="checkbox" checked={exportCfg.speakers} onChange={e => updateExportCfg({ speakers: e.target.checked })}/>{" " + t("字幕中标明说话人角色名")}</label>}
         <small role="status">{planLoading ? t("正在计算预计时长…")
           : exportPlan?.exceedsLimit ? t("导出内容超过 4GB 上限，请缩小范围。")
           : planError ? t("这个范围无法导出，请重新选择。")
@@ -422,7 +425,7 @@ export function LibraryView({ books, chapters, selectedBook, active, mode = 'boo
             mins: Math.max(1, Math.round((exportPlan.totalSeconds || 0) / 60)),
             eta: exportPlan.estimatedBuildSeconds || 1,
           }) + (exportPlan.skippedCount ? t("（跳过 {count} 章）", { count: exportPlan.skippedCount }) : '')
-          : t("选择导出范围与字幕格式。")}</small>
+          : t("选择导出范围与音频格式。")}</small>
         <div className="lv-inline">
           <button type="submit" className="lv-primary" disabled={disabled || exportInfo?.state === 'running' || !exportPlan || exportPlan.readyCount === 0 || exportPlan.exceedsLimit}>{t("开始导出")}</button>
           <button type="button" onClick={() => setExportOpen(false)}>{t("关闭")}</button>

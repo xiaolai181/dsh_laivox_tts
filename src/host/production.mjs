@@ -92,6 +92,8 @@ export function createProductionService(library, gatewayFor) {
           (key === 'snippetRetention' && !['1d', '7d', '30d', 'never'].includes(value)) ||
           (key === 'speechVoices' && !validSpeechVoices(value)) ||
           (key === 'laivoxNarratorDefault' && !narratorDefaultShape(value)) ||
+          (key === 'termsAcceptedVersion' && (typeof value !== 'string' || value.length > 32 || !/^[A-Za-z0-9._-]*$/u.test(value))) ||
+          (key === 'termsSyncedFor' && (typeof value !== 'string' || value.length > 96 || !/^[A-Za-z0-9._:-]*$/u.test(value))) ||
           (key === 'audioLimit' && (!Number.isSafeInteger(value) || value < 512 * 1024 ** 2 || value > 20 * 1024 ** 3)) ||
           (key === 'selection' && value !== null && (!value ||
             !['provider', 'model'].every(k => typeof value[k] === 'string' && value[k].length <= 256) ||

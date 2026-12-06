@@ -86,10 +86,16 @@ export function createLaivoxSession({ credentials, now = Date.now }) {
   async function readKeyStatus() {
     const { configured, masked, source } = await credentials.describe(keyRef)
     const keySource = typeof source === 'string' ? source : null
-    if (!configured) return { configured, masked, source: keySource, account: null }
+    if (!configured) return { configured, masked, source: keySource, account: null, keyFingerprint: null }
     const credential = await credentials.resolve(keyRef)
     const digest = credential ? digestOf(credential.value) : null
-    return { configured, masked, source: keySource, account: digest && cached?.digest === digest ? cached.account : null }
+    return {
+      configured,
+      masked,
+      source: keySource,
+      account: digest && cached?.digest === digest ? cached.account : null,
+      keyFingerprint: digest,
+    }
   }
 
   const keyStatus = () => inKeyOrder(readKeyStatus)

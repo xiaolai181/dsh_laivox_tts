@@ -28,6 +28,11 @@ export function importFileView({ phase, block } = {}) {
   return { kind: 'staged', id: match[1], chapters: Number(match[2]), characters: Number(match[3]), title: match[4] }
 }
 
+export function normalizeExportCardParams(params) {
+  const base = params && typeof params === 'object' ? params : {}
+  return { ...base, subtitles: 'none', speakers: '0' }
+}
+
 export function exportCardView({ phase, block } = {}) {
   const stage = phase ?? block?.phase
   if (stage !== 'result') return { kind: 'running' }

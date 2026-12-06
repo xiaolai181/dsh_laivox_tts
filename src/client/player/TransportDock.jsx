@@ -15,7 +15,7 @@ function newerLabel(newer) {
   if (newer.state === 'paused') return t('新版已暂停 {done}/{total}', { done: newer.done, total: newer.total })
   return t('新版制作中 {done}/{total} · 听新版进度', { done: newer.done, total: newer.total })
 }
-export function TransportDock({ player, chapter, view, refresh, listenOlder, notify, jumpBookmark, clearAudio, listenFrom, clearListen, openNotes, askAi }) {
+export function TransportDock({ player, chapter, view, refresh, listenOlder, notify, jumpBookmark, clearAudio, listenFrom, clearListen, openNotes, askAi, confirmAudioDownload }) {
   const s=useSyncExternalStore(player.subscribe,player.getSnapshot)
   const [now,setNow]=useState(Date.now())
   useEffect(()=>{if(!s.sleep?.until)return;setNow(Date.now());const timer=setInterval(()=>setNow(Date.now()),1000);return ()=>clearInterval(timer)},[s.sleep?.until])
@@ -24,9 +24,16 @@ export function TransportDock({ player, chapter, view, refresh, listenOlder, not
   const downloads=useSyncExternalStore(subscribeDownloads,downloadsSnapshot)
   const preparing=format=>downloads.get(downloadKey(s.job,format))?.phase==='preparing'
   const pending=[...downloads.values()].find(entry=>entry?.phase==='preparing')
-  async function download(format) {
-    const failure=await startChapterDownload({job:s.job,format,title:s.title,notify})
-    if(failure)notify(failure)
+  function download(format) {
+    const run = async () => {
+      const failure = await startChapterDownload({ job: s.job, format, title: s.title, notify })
+      if (failure) notify(failure)
+    }
+    if (confirmAudioDownload) {
+      confirmAudioDownload(run)
+      return
+    }
+    void run()
   }
   const playing=['playing','buffering'].includes(s.phase)
   const ready=s.segments.filter(part=>part.ready).length
@@ -84,7 +91,6 @@ export function TransportDock({ player, chapter, view, refresh, listenOlder, not
             askAi({ bookTitle: chapter.bookTitle, ordinal: chapter.ordinal, chapterTitle: chapter.title, speaker: roleName, quote: quote.trim().slice(0, 400) })
           }}>{t("问 AI 这一段")}</button>}
           {all && ['wav','mp3'].map(format=><button key={format} disabled={preparing(format)} onClick={()=>void download(format)}>{preparing(format)?downloadLabel(downloads.get(downloadKey(s.job,format))):format==='wav'?t("下载 WAV"):t("下载 MP3")}</button>)}
-          {all && ['srt','lrc'].map(format=><button key={format} disabled={preparing(format)} onClick={()=>void download(format)}>{format==='srt'?t("导出 SRT 字幕"):t("导出 LRC 字幕")}</button>)}
           {clearAudio && <button onClick={clearAudio}>{t("清理本章音频")}</button>}</div></Popover>
       </div>
     </div>

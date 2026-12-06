@@ -209,3 +209,11 @@ export async function laivoxPackCatalog(gatewayFor, signal, now = Date.now()) {
   catalogCache = { at: now, value }
   return value
 }
+
+export async function laivoxReportTermsConsent(gatewayFor, body, signal) {
+  const raw = typeof body?.termsVersion === 'string' ? body.termsVersion.trim() : ''
+  if (!/^[A-Za-z0-9._-]{1,32}$/u.test(raw)) throw new Error('INVALID_INPUT')
+  const { client, account } = await gatewayFor(undefined, signal)
+  const data = await client.termsConsent(raw, signal)
+  return { ok: true, account, terms_version: typeof data?.terms_version === 'string' ? data.terms_version : raw }
+}
