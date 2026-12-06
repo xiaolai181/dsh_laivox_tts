@@ -5,7 +5,7 @@ import { openLibrary } from './library/repository.mjs'
 import { migrateLegacy } from './library/migrate-v1.mjs'
 import { createStreamGate } from './model-stream.mjs'
 import { createImportService } from './import/index.mjs'
-import { createLaivoxSession } from './engines/index.mjs'
+import { createAnnouncementsService, createLaivoxSession } from './engines/index.mjs'
 import { createEditorialService } from './editorial.mjs'
 import { createJobQueue } from './jobs.mjs'
 import { registerChat } from './chat.mjs'
@@ -45,7 +45,8 @@ export async function start(ctx, { samplesDir } = {}) {
     registerAPI(ctx, { library: dead, jobs: dead, imports: dead, chat: { proposals: async () => [] },
       gatewayFor: async () => { throw error }, keyStatus: async () => { throw error }, setKey: async () => { throw error },
       clearKey: async () => { throw error }, migrationWarning: false, voicePreview: dead, mp3: dead, snippets: dead,
-      speech: dead, deliverables: dead, updateChecker })
+      speech: dead, deliverables: dead, updateChecker,
+      announcements: { load: async () => ({ enabled: false, version: '', fetchedAt: null, skewMs: 0, items: [], dismissed: {} }), dismiss: async () => ({ ok: false, dismissed: {} }) } })
     ctx.logger?.warn('LaiVox library cannot open: ' + error.message)
     return
   }
@@ -57,6 +58,7 @@ export async function start(ctx, { samplesDir } = {}) {
 
   // LaiVox key and account: only used when the user picks LaiVox or saves a key.
   const { gatewayFor, keyStatus, setKey, clearKey } = createLaivoxSession({ credentials: ctx.credentials })
+  const announcements = createAnnouncementsService({ root, keyStatus, library, logger: ctx.logger })
 
   const jobs = createJobQueue({ library, editorial, llm: ctx.llm, gatewayFor, errorCode, logger: ctx.logger })
   const voicePreview = createVoicePreviewService({ gatewayFor })
@@ -87,7 +89,7 @@ export async function start(ctx, { samplesDir } = {}) {
   const deliverables = createDeliverableImports({ imports, services: { sessionQuery: optional('sessionQuery'), fs: optional('fs'),
     workspaceRoot: () => optional('sandboxPolicy')()?.workspaceRoot } })
   const chat = registerChat(ctx, { library, jobs, imports, errorCode, speech })
-  registerAPI(ctx, { library, jobs, imports, chat, gatewayFor, keyStatus, setKey, clearKey, migrationWarning, voicePreview, mp3, snippets, speech, deliverables, updateChecker })
+  registerAPI(ctx, { library, jobs, imports, chat, gatewayFor, keyStatus, setKey, clearKey, migrationWarning, voicePreview, mp3, snippets, speech, deliverables, updateChecker, announcements })
   // Expired conversation readings and old import drafts: once now, then hourly.
   void snippets.sweep()
   sweepTimer = setInterval(() => { void snippets.sweep() }, SWEEP_INTERVAL)

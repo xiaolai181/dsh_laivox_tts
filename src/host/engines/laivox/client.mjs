@@ -16,6 +16,19 @@ export const PACK_PAGE = 'https://www.xiao-lai.cn/xs/login/pack/'
 // Terms of Service (with #disclaimer anchor) and Privacy Policy pages.
 export const TERMS_PAGE = 'https://www.xiao-lai.cn/xs/privacy/terms/'
 export const PRIVACY_PAGE = 'https://www.xiao-lai.cn/xs/privacy/'
+export const ANNOUNCEMENTS_URL = 'https://www.xiao-lai.cn/xs/assets/dsh-announcements.json'
+const ANNOUNCEMENT_LINK_HOSTS = ['.xiao-lai.cn', '.discord.gg', '.discord.com']
+
+export function isAllowedAnnouncementLink(rawUrl) {
+  try {
+    const parsed = new URL(rawUrl)
+    if (parsed.protocol !== 'https:' || parsed.username || parsed.password || parsed.port) return false
+    const hostname = parsed.hostname.toLowerCase()
+    return ANNOUNCEMENT_LINK_HOSTS.some(suffix => hostname === suffix.slice(1) || hostname.endsWith(suffix))
+  } catch {
+    return false
+  }
+}
 const MAX_AUDIO_BYTES = 24 * 1024 * 1024
 const MAX_PREVIEW_BYTES = 4 * 1024 * 1024
 

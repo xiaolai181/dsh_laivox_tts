@@ -222,8 +222,12 @@ export async function chapterProjection(library, id, requestedJob, detail = true
   return { ...state, cleanPreview, script }
 }
 
-export function registerAPI(ctx, { library, jobs, imports, chat, gatewayFor, keyStatus, setKey, clearKey, migrationWarning, voicePreview, mp3, snippets, speech, deliverables, updateChecker }) {
+export function registerAPI(ctx, { library, jobs, imports, chat, gatewayFor, keyStatus, setKey, clearKey, migrationWarning, voicePreview, mp3, snippets, speech, deliverables, updateChecker, announcements }) {
   const production = createProductionService(library, gatewayFor)
+  const safeAnnouncements = announcements ?? {
+    load: async () => ({ enabled: false, version: '', fetchedAt: null, skewMs: 0, items: [], dismissed: {} }),
+    dismiss: async () => ({ ok: false, dismissed: {} }),
+  }
   function route(path, method, action, raw = false) {
     ctx.connection.fetch.register({
       path: '/api/' + PLUGIN_ID + '/' + path, methods: [method], requestBody: method === 'POST' ? 'streaming' : 'buffered',
@@ -275,6 +279,8 @@ export function registerAPI(ctx, { library, jobs, imports, chat, gatewayFor, key
     if (!status?.configured) return { ok: false, skipped: true }
     return laivoxReportTermsConsent(gatewayFor, body, request.signal)
   })
+  route('announcements', 'GET', (request, params) => safeAnnouncements.load({ force: params.get('force') === '1', signal: request.signal }))
+  route('announcements/dismiss', 'POST', (_request, _params, body) => safeAnnouncements.dismiss(body?.id, body?.key))
   route('laivox/handoff', 'POST', request => laivoxHandoff(gatewayFor, request.signal))
   // LaiVox account, membership and usage: only asked when the LaiVox card is open
   // or a paused job offers to open a usage day.

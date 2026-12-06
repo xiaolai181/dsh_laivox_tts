@@ -1598,5 +1598,11 @@
   "选择导出范围与音频格式。": "Choose export range and audio format.",
   "用户服务协议与免责声明 ↗": "Terms of Service & Disclaimer ↗",
   "隐私政策 ↗": "Privacy Policy ↗",
-  "当前版本仅支持导出音频，不再提供字幕或高光片段导出。": "This version only supports audio export; subtitle and highlight excerpt exports are no longer available."
+  "当前版本仅支持导出音频，不再提供字幕或高光片段导出。": "This version only supports audio export; subtitle and highlight excerpt exports are no longer available.",
+  "{range} 维护": "Maintenance: {range}",
+  "维护中，预计 {end} 恢复": "Under maintenance, expected back at {end}",
+  "还有 {count} 条": "{count} more",
+  "展开": "Expand",
+  "公告与通知": "Announcements",
+  "当前暂无公告。": "No active announcements."
 }

@@ -40,3 +40,18 @@
   .lv-top .lv-brand, .lv-task-pill .lv-task-label, .lv-task-pill i { display:none; }
   .lv-task-pill .lv-task-compact { display:grid; place-items:center; min-width:24px; }
 }
+.lv-announce { display:grid; gap:6px; margin:12px 16px 0; padding:10px 12px; border:1px solid var(--lv-line); border-left:3px solid var(--lv-accent); border-radius:var(--lv-r-m); background:var(--lv-surface-2); color:var(--lv-ink); font-size:13px; line-height:1.5; }
+.lv-announce.is-warning { border-left-color:var(--lv-warn); }
+.lv-announce.is-critical { border-left-color:var(--lv-danger); }
+.lv-announce-head { display:flex; align-items:flex-start; justify-content:space-between; gap:10px; }
+.lv-announce-text { display:grid; gap:2px; min-width:0; }
+.lv-announce-oneline { display:block; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+.lv-announce-headline { font-weight:600; color:var(--lv-ink); }
+.lv-announce-body { color:var(--lv-ink); overflow-wrap:anywhere; }
+.lv-announce-toggle { flex:none; border:0; background:transparent; color:var(--lv-ink-mute); padding:2px 6px; font-size:12px; }
+.lv-announce-actions { display:flex; flex-wrap:wrap; align-items:center; gap:8px; }
+.lv-announce-link { color:var(--lv-accent); font-weight:600; text-decoration:none; font-size:12px; }
+.lv-announce-link:hover { text-decoration:underline; }
+.lv-announce-btn { font-size:12px; padding:3px 9px; min-height:26px; }
+.lv-announce-dismiss { margin-inline-start:auto; }
+@container (max-width:759px) { .lv-announce { margin:10px 10px 0; padding:9px 10px; } }

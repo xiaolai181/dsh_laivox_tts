@@ -1,5 +1,6 @@
 // LaiVox engine: the paid, optional TTS service. Nothing outside src/host/engines/
 // imports these files directly; the rest of the plugin goes through ../index.mjs.
+export { ANNOUNCEMENT_FETCH_INTERVAL_MS, createAnnouncementsService } from './announcements.mjs'
 export { CLIENT_VERSION, GatewayError, KEY_PAGE, PACK_PAGE, PRIVACY_PAGE, START_PAGE, TERMS_PAGE } from './client.mjs'
 export { classifyLaivox, laivoxErrorCode, laivoxPauseInfo, LAIVOX_TRANSIENT_CODES } from './errors.mjs'
 export { createLaivoxSession } from './session.mjs'

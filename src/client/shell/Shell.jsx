@@ -4,6 +4,8 @@ import { Decision, Overlay } from '../components/Overlay.jsx'
 import { Sheet } from '../components/Sheet.jsx'
 import { TermsConsentDialog } from '../components/TermsConsentDialog.jsx'
 import { DownloadDisclaimerDialog, useDownloadDisclaimer } from '../components/DownloadDisclaimerDialog.jsx'
+import { AnnouncementBanner } from '../components/AnnouncementBanner.jsx'
+import { useAnnouncements } from '../announcements/useAnnouncements.mjs'
 import { workbenchInsets } from '../components/frame.mjs'
 import { PlanSheet } from '../sheets/PlanSheet.jsx'
 import { ToastRegion } from '../components/Toast.jsx'
@@ -28,6 +30,16 @@ import { StageScene } from '../stage/StageScene.jsx'
 import { StudioScene } from '../studio/StudioScene.jsx'
 import { SaveBar } from '../studio/SaveBar.jsx'
 import { deferText, getLanguage, translate as t } from '../i18n/locale.mjs'
+
+const LAIVOX_OUTAGE_ERRORS = new Set([
+  'SERVICE_UNAVAILABLE',
+  'LAIVOX_RATE_LIMIT',
+  'LAIVOX_AUDIO_UNAVAILABLE',
+  'LAIVOX_POLL_TIMEOUT',
+  'LAIVOX_REQUEST_FAILED',
+  'LAIVOX_SUBMIT_PENDING',
+  'LAIVOX_ABUSE_BLOCKED',
+])
 
 function useResults(path, scope, size, initialOffset, version, query) {
   const [offset, setOffset] = useState(initialOffset)
@@ -264,6 +276,22 @@ export function Shell({ player, navigation, memory, isPanelActive, useSessions, 
   }
 
   const downloadDisclaimer = useDownloadDisclaimer(w.keyInfo?.termsPage)
+  const laivoxActive = options.engine === 'laivox' || Boolean(w.keyInfo?.configured)
+  const [outageSignal, setOutageSignal] = useState(0)
+  const lastOutageKey = useRef('')
+  useEffect(() => {
+    const opError = chapter?.operation?.engine === 'laivox' && LAIVOX_OUTAGE_ERRORS.has(chapter?.operation?.error)
+      ? chapter.operation.error : ''
+    const errKey = LAIVOX_OUTAGE_ERRORS.has(w.errorCode) ? `err:${w.errorCode}` : ''
+    const nextKey = opError ? `op:${chapter?.operation?.id || ''}:${opError}` : errKey
+    if (nextKey && nextKey !== lastOutageKey.current) {
+      lastOutageKey.current = nextKey
+      setOutageSignal(n => n + 1)
+    } else if (!nextKey) {
+      lastOutageKey.current = ''
+    }
+  }, [chapter?.operation?.id, chapter?.operation?.engine, chapter?.operation?.error, w.errorCode])
+  const announcements = useAnnouncements({ enabled: laivoxActive, outageSignal })
 
   const shelf = <LibraryView books={books} chapters={shelfChapters} selectedBook={shelfBook} active={chapter?.id}
     mode={viewShelfMode} split={shelfSplit} openShelfDetail={() => setShelfDetail(true)} closeShelfDetail={exitShelfDetail} openBook={id => nav({ book: id })}
@@ -348,6 +376,11 @@ export function Shell({ player, navigation, memory, isPanelActive, useSessions, 
       <div className="lv-scene-room">
         {w.error && !scene.sheet && scene.sheet !== 'settings' && <div className="lv-inline lv-error" role="alert">{w.error}{w.memory.activeId && !w.creationSaved && <button onClick={()=>w.reloadChapter().then(w.clearError).catch(w.errors)}>{t("重新加载")}</button>}</div>}
         {blockedActions()}
+        <AnnouncementBanner
+          announcements={announcements}
+          hasOtherBanner={Boolean((w.error && !scene.sheet && scene.sheet !== 'settings') || w.blocked)}
+          onMore={() => scene.openSheet('settings', 'announcements')}
+        />
         {scene.scene==='listen' && <StageScene w={w} player={player} immersive={scene.immersive} setImmersive={scene.setImmersive} navigate={id=>nav({chapter:id})} listenFrom={w.listenFrom} create={()=>nav({new:true})} openImport={()=>fileInput.current.click()} books={books.value?.books} openBook={id=>nav({book:id})} openLibrary={()=>chooseScene('library')} openNotes={openNotes} askAi={askAi}/>}
         {scene.scene==='studio' && <StudioScene w={w} player={player} tab={scene.studioTab} change={scene.setStudioTab} roleData={roleData} staleScript={staleScript} saveCreation={saveCreation} cancelCreation={cancelCreation} openQueue={()=>openQueue({chapter:chapter?.id})}/>}
         {scene.scene==='library' && <LibraryScene create={()=>nav({new:true})} creatingDisabled={busy} importFile={()=>fileInput.current.click()} uploading={uploading}
@@ -369,7 +402,7 @@ export function Shell({ player, navigation, memory, isPanelActive, useSessions, 
       <QueueSheet scope={w.queueScope} clearScope={()=>w.setQueueScope(null)} actions={w.actions} refreshKey={activity} decide={w.decide} notify={notify}
         run={async(id,action)=>{const result=await w.jobAction(id,action);bumpActivity(n=>n+1);return result}} close={closePanel} open={(chapter,job)=>nav({chapter,job})} openStorage={()=>scene.openSheet('settings','storage')}/>
     </Sheet>}
-    {scene.sheet==='settings' && <Sheet title={t("设置")} close={closePanel}>{w.error && <p role="alert">{w.error}</p>}<SettingsSheet focus={scene.focus} w={w} space={books.value?.space} player={player}/></Sheet>}
+    {scene.sheet==='settings' && <Sheet title={t("设置")} close={closePanel}>{w.error && <p role="alert">{w.error}</p>}<SettingsSheet focus={scene.focus} w={w} space={books.value?.space} player={player} announcements={announcements} laivoxActive={laivoxActive}/></Sheet>}
     {scene.sheet==='notes' && notesTarget?.book && <Sheet title={t("听书批注")} close={closePanel}><NotesSheet key={notesTarget.book || 'none'} book={notesTarget.book} bookTitle={notesTarget.bookTitle} draftNote={notesTarget.draft} navigate={target => void nav(target)} close={closePanel} notify={notify} onChanged={() => void w.reloadNotes()}/></Sheet>}
     {w.dialog?.kind==='plan' && <Sheet key="plan" title={t("制作单")} className="lv-sheet-plan" suspended={Boolean(scene.sheet)} close={()=>w.answer(null)}><PlanSheet dialog={w.dialog} answer={w.answer} narratorSetting={w.settings.values.laivoxNarratorDefault} account={w.keyInfo?.account}/></Sheet>}
     {w.dialog && w.dialog.kind!=='plan' && <Decision dialog={w.dialog} answer={w.answer} {...appearance}/>}

@@ -11,6 +11,7 @@ import { ensurePackLink, notePackOpened, usePackLink } from '../workbench/packLi
 import { previewChannel } from '../player/previewChannel.mjs'
 import { ActivityMark, LevelBar, StorageUsage } from '../components/Metrics.jsx'
 import { Icon } from '../components/Icon.jsx'
+import { describeAnnouncement } from '../announcements/format.mjs'
 import { LAIVOX_DEFAULT_NARRATOR, narratorDefaultFor, recommendedLaivoxNarrators } from '../../domain/voice-assignment.mjs'
 
 // Every control here takes effect and is saved as soon as it changes; there is
@@ -608,7 +609,33 @@ function AboutUpdate({ keyInfo }) {
   </section>
 }
 
-export function SettingsSheet({ w, space, focus, player }) {
+function AnnouncementsCard({ items = [], now, enabled }) {
+  if (!enabled && items.length === 0) return null
+  const locale = getLanguage()
+  return <section className="lv-card">
+    <h3 id="lv-announcements">{t('公告与通知')}</h3>
+    {items.length === 0 ? (
+      <small>{t('当前暂无公告。')}</small>
+    ) : (
+      <ul className="lv-announce-list">
+        {items.map(entry => {
+          const copy = describeAnnouncement(entry, locale, now)
+          return (
+            <li key={entry.item.id} className={`lv-announce-item is-${entry.level}`}>
+              {copy.headline && <span className="lv-announce-headline">{copy.headline}</span>}
+              <span className="lv-announce-body">{copy.body}</span>
+              {entry.item.link && copy.linkLabel && (
+                <a className="lv-announce-link" href={entry.item.link.url} target="_blank" rel="noopener noreferrer">{copy.linkLabel}</a>
+              )}
+            </li>
+          )
+        })}
+      </ul>
+    )}
+  </section>
+}
+
+export function SettingsSheet({ w, space, focus, player, announcements, laivoxActive: laivoxProp }) {
   const root = useRef(null)
   useEffect(() => {
     if (!focus) return
@@ -617,7 +644,7 @@ export function SettingsSheet({ w, space, focus, player }) {
     heading?.parentElement.querySelector('input,select,button')?.focus({ preventScroll: true })
   }, [focus])
   const values = w.settings.values
-  const laivoxActive = w.options.engine === 'laivox' || Boolean(w.keyInfo?.configured)
+  const laivoxActive = laivoxProp ?? (w.options.engine === 'laivox' || Boolean(w.keyInfo?.configured))
   return <div ref={root} className="lv-panel-content">
     <Production options={w.options} choose={w.chooseOptions} models={w.models} reloadModels={w.reloadModels} busy={w.busy}/>
     <LaivoxCardGate active={laivoxActive} focus={focus} keyInfo={w.keyInfo} packHref={w.packLink} packRequest={w.packRequest} packIdentity={w.packIdentity} reloadKey={w.reloadKey} decide={w.decide} values={values} save={w.saveSetting}/>
@@ -626,6 +653,7 @@ export function SettingsSheet({ w, space, focus, player }) {
     <Conversation values={values} save={w.saveSetting}/>
     <Appearance values={values} save={w.saveSetting}/>
     <Storage values={values} save={w.saveSetting} space={space} compact={w.compact} decide={w.decide} changed={w.refreshShelf}/>
+    <AnnouncementsCard items={announcements?.visible ?? []} now={announcements?.now ?? Date.now()} enabled={laivoxActive}/>
     <AboutUpdate keyInfo={w.keyInfo}/>
   </div>
 }

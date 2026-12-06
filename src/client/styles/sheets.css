@@ -67,3 +67,7 @@
 .lv-queue-row[data-state=completed] .lv-job-progress small, .lv-queue-row[data-state=cancelled] .lv-job-progress small { color:var(--lv-ink-mute); }
 .lv-laivox-qq-qr { display:inline-block; background:#fff; padding:8px; border-radius:8px; line-height:0; }
 .lv-laivox-qq-qr img { display:block; width:200px; max-width:min(200px, 100%); height:auto; }
+.lv-announce-list { list-style:none; margin:0; padding:0; display:grid; gap:10px; }
+.lv-announce-item { display:grid; gap:4px; padding:8px 10px; border:1px solid var(--lv-line); border-left:3px solid var(--lv-accent); border-radius:var(--lv-r-s); background:var(--lv-surface-2); font-size:13px; line-height:1.5; }
+.lv-announce-item.is-warning { border-left-color:var(--lv-warn); }
+.lv-announce-item.is-critical { border-left-color:var(--lv-danger); }
