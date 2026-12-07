@@ -1,6 +1,6 @@
 # Novel voices (LaiVox)
 
-Turn TXT, EPUB, and PDF novels into audiobooks inside DeepSeek Harness, or have AI replies read aloud with one click. Built-in online voices work out of the box with no account required.
+Turn TXT, EPUB, and PDF novels into single-voice readings or multi-voice audio dramas inside DeepSeek Harness: AI scripts characters and per-line emotions automatically, paired with affordable expressive LaiVox cloud voices or built-in Microsoft Edge online voices out of the box (no account required), plus one-click read-aloud for AI replies.
 
 On first launch, two playable sample books are placed on your bookshelf—a single-voice Edge sample and a multi-voice LaiVox sample—so you can preview both styles right away and delete them anytime.
 

@@ -1,7 +1,7 @@
 {
   "meta": {
     "title": "小說配音（LaiVox）",
-    "description": "把 TXT、EPUB、PDF 小說製作成單人朗讀或多角色有聲書，也能一鍵朗讀對話裡的 AI 回答。預設開箱可用，支援本機書架管理與 MP3/WAV 匯出。",
+    "description": "把小說做成多角色有聲劇：AI 自動編劇拆角色、定語氣，可選低價且富有情緒的 LaiVox 雲端擬人配音（也內建 Edge 開箱即用）。支援 TXT/EPUB/PDF 匯入、邊生成邊聽、MP3/WAV 匯出，以及對話一鍵朗讀與 AI 排隊製作。",
     "detail": "docs/DETAIL.zh-hant.md"
   }
 }

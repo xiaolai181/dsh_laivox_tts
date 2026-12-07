@@ -1,7 +1,7 @@
 {
   "meta": {
     "title": "Novel voices (LaiVox)",
-    "description": "Turn TXT, EPUB, and PDF novels into single-voice or multi-voice audiobooks inside DSH, or read AI replies aloud. Ready to use out of the box, with a local bookshelf and MP3/WAV export.",
+    "description": "Turn TXT/EPUB/PDF novels into multi-voice audio dramas: AI scripts speakers and emotions automatically, paired with affordable expressive LaiVox cloud voices (or built-in Edge TTS out of the box). Includes play-while-generating, MP3/WAV export, chat read-aloud, and AI queueing tools.",
     "detail": "docs/DETAIL.en.md"
   }
 }

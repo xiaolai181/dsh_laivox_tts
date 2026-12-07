@@ -2,7 +2,7 @@
 
 [简体中文](README.md) · **English**
 
-An audiobook plugin for [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness) (DSH). Turn TXT, EPUB, and PDF novels into single-voice or multi-voice audiobooks, or have AI replies read aloud with one click. Built-in Microsoft Edge online voices work out of the box with no account required, and the workbench supports Simplified Chinese, Traditional Chinese, and English.
+A multi-voice audiobook plugin for [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness) (DSH). Turn TXT, EPUB, and PDF novels into single-voice readings or multi-voice audio dramas—AI automatically scripts speakers and per-line emotions, paired with affordable expressive LaiVox cloud voices or built-in Microsoft Edge online voices out of the box (no account required). Also supports one-click read-aloud for AI replies, AI-assisted import and queueing, and Simplified Chinese, Traditional Chinese, and English UI.
 
 ![The LaiVox workbench: bookshelf, chapter text and player](assets/screenshots/listen.png)
 
@@ -38,7 +38,7 @@ This installs the prebuilt package from npm—nothing is compiled locally and no
 
 ### Install from GitHub Release or offline package
 
-If npm is unavailable or you prefer pinning a release tarball, install via URL or download `dsh-laivox-tts.tgz` from [Releases](https://github.com/xiaolai181/dsh_laivox_tts/releases) (replace `latest/download` with `download/v0.8.1` to pin a version):
+If npm is unavailable or you prefer pinning a release tarball, install via URL or download `dsh-laivox-tts.tgz` from [Releases](https://github.com/xiaolai181/dsh_laivox_tts/releases) (replace `latest/download` with `download/v0.8.2` to pin a version):
 
 ```sh
 dsh plugin --profile desktop add "https://github.com/xiaolai181/dsh_laivox_tts/releases/latest/download/dsh-laivox-tts.tgz"

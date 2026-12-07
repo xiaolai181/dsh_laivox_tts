@@ -2,7 +2,7 @@
 
 **简体中文** · [English](README.en.md)
 
-[DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness)（DSH）的有声书插件：把 TXT、EPUB、PDF 小说做成单人朗读或多角色有声书，也能一键把 AI 的回答读给你听。默认内置微软 Edge 在线语音，无需注册账号，支持简体中文、繁体中文与英文。
+[DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness)（DSH）的多角色有声剧插件：把 TXT、EPUB、PDF 小说做成单人朗读或多角色有声剧——由 AI 自动编剧拆分角色并标注逐句情绪，可选低价且富有情绪的 LaiVox 云端拟人配音，也默认内置微软 Edge 在线语音（免账号开箱即用）。同时支持一键朗读对话里的 AI 回答、让 AI 协助导入与排队制作，界面支持简体中文、繁体中文与英文。
 
 ![LaiVox 工作台：书架、正文与播放器](assets/screenshots/listen.png)
 
@@ -40,7 +40,7 @@ dsh plugin --profile desktop add dsh-laivox-tts
 
 ### GitHub Release 链接或离线安装包安装
 
-如需锁定版本或无法直连 npm，可使用 Release 下载链接（将 `latest/download` 替换为 `download/v0.8.1` 可锁定版本），或从 [Releases](https://github.com/xiaolai181/dsh_laivox_tts/releases) 下载 `dsh-laivox-tts.tgz` 到本地后安装：
+如需锁定版本或无法直连 npm，可使用 Release 下载链接（将 `latest/download` 替换为 `download/v0.8.2` 可锁定版本），或从 [Releases](https://github.com/xiaolai181/dsh_laivox_tts/releases) 下载 `dsh-laivox-tts.tgz` 到本地后安装：
 
 ```sh
 dsh plugin --profile desktop add "https://github.com/xiaolai181/dsh_laivox_tts/releases/latest/download/dsh-laivox-tts.tgz"
