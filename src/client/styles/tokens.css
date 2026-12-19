@@ -1,0 +1,140 @@
+.lv-ui:not([data-skin]), .lv-ui[data-skin=paper] {
+  --lv-bg:#f1ede4; --lv-surface:#f9f7f2; --lv-surface-2:#e9e4d8; --lv-elevated:#ffffff;
+  --lv-line:rgba(45,36,22,.10); --lv-line-strong:rgba(45,36,22,.20);
+  --lv-ink:#1e1b16; --lv-ink-mute:#655e52; --lv-ink-dim:#857c6d; --lv-unread:#968d7e;
+  --lv-accent:#b8441c; --lv-on-accent:#ffffff; --lv-accent-soft:rgba(184,68,28,.11); --lv-accent-border:rgba(184,68,28,.34);
+  --lv-ai-tone:#3c53a8; --lv-ai-soft:rgba(60,83,168,.11); --lv-ai-border:rgba(60,83,168,.32);
+  --lv-ok:#246b47; --lv-ok-soft:rgba(36,107,71,.11); --lv-ok-border:rgba(36,107,71,.30);
+  --lv-male:#2c5680; --lv-male-soft:rgba(44,86,128,.10); --lv-male-border:rgba(44,86,128,.28);
+  --lv-female:#92395a; --lv-female-soft:rgba(146,57,90,.10); --lv-female-border:rgba(146,57,90,.28);
+  --lv-warn:#9a6416; --lv-warn-soft:rgba(154,100,22,.12);
+  --lv-danger:#a63d32; --lv-danger-soft:rgba(166,61,50,.11);
+  --lv-play-bg:#1e1b16; --lv-play-fg:#f9f7f2;
+  --lv-film-done:#cfc8ba; --lv-film-cur:#1e1b16; --lv-film-gen:#b8441c; --lv-film-q:#e7e2d7;
+  --lv-shadow:0 1px 2px rgba(45,36,22,.06), 0 10px 28px -16px rgba(45,36,22,.22);
+  --lv-shadow-card:0 2px 6px rgba(45,36,22,.06), 0 14px 32px -18px rgba(45,36,22,.22);
+  --lv-grain:.035;
+  --lv-role-0:#3d6c8e; --lv-role-1:#b2523e; --lv-role-2:#4b7c54; --lv-role-3:#6c5296; --lv-role-4:#a86b2d;
+  --lv-role-5:#2c7a7b; --lv-role-6:#945478; --lv-role-7:#6e7b3c; --lv-role-8:#4d6091; --lv-role-narrator:#8b8273;
+  --lv-title:600 28px/1.25 var(--lv-serif); --lv-cur:600 22px/1.68 var(--lv-serif); --lv-prose:17px/1.85 var(--lv-serif);
+  --lv-r-s:6px; --lv-r-m:8px; --lv-r-l:12px;
+  color-scheme: light;
+}
+.lv-ui[data-skin=paper][data-theme=dark] {
+  --lv-bg:#171613; --lv-surface:#201f1b; --lv-surface-2:#2b2924; --lv-elevated:#33302a;
+  --lv-line:rgba(255,245,230,.08); --lv-line-strong:rgba(255,245,230,.16);
+  --lv-ink:#ece6da; --lv-ink-mute:#aba395; --lv-ink-dim:#857e72; --lv-unread:#7d766b;
+  --lv-accent:#e0764f; --lv-on-accent:#1a1310; --lv-accent-soft:rgba(224,118,79,.16); --lv-accent-border:rgba(224,118,79,.40);
+  --lv-ai-tone:#8da6ff; --lv-ai-soft:rgba(141,166,255,.16); --lv-ai-border:rgba(141,166,255,.38);
+  --lv-ok:#5bbd86; --lv-ok-soft:rgba(91,189,134,.15); --lv-ok-border:rgba(91,189,134,.36);
+  --lv-male:#8ab8e8; --lv-male-soft:rgba(138,184,232,.15); --lv-male-border:rgba(138,184,232,.36);
+  --lv-female:#eb96b4; --lv-female-soft:rgba(235,150,180,.15); --lv-female-border:rgba(235,150,180,.36);
+  --lv-warn:#d9a75c; --lv-warn-soft:rgba(217,167,92,.16);
+  --lv-danger:#e47d6f; --lv-danger-soft:rgba(228,125,111,.15);
+  --lv-play-bg:#ece6da; --lv-play-fg:#171613;
+  --lv-film-done:#4a4640; --lv-film-cur:#ece6da; --lv-film-gen:#e0764f; --lv-film-q:#2b2924;
+  --lv-shadow:0 1px 0 rgba(255,245,230,.04) inset, 0 18px 40px -20px rgba(0,0,0,.7);
+  --lv-shadow-card:0 1px 0 rgba(255,245,230,.06) inset, 0 18px 36px -18px rgba(0,0,0,.72);
+  --lv-grain:.05;
+  --lv-role-0:#78add1; --lv-role-1:#db8977; --lv-role-2:#80b88a; --lv-role-3:#a48dd1; --lv-role-4:#d69c65;
+  --lv-role-5:#6ababa; --lv-role-6:#cf8eb2; --lv-role-7:#b4bf7a; --lv-role-8:#889fd6; --lv-role-narrator:#8d867a;
+  color-scheme: dark;
+}
+.lv-ui[data-skin=graphite] {
+  --lv-bg:#f3f4f7; --lv-surface:#ffffff; --lv-surface-2:#eaecf1; --lv-elevated:#ffffff;
+  --lv-line:rgba(15,20,35,.08); --lv-line-strong:rgba(15,20,35,.15);
+  --lv-ink:#14151a; --lv-ink-mute:#575a64; --lv-ink-dim:#7b7e89; --lv-unread:#8a8b92;
+  --lv-accent:#2f62d9; --lv-on-accent:#ffffff; --lv-accent-soft:rgba(47,98,217,.10); --lv-accent-border:rgba(47,98,217,.34);
+  --lv-ai-tone:#6346b8; --lv-ai-soft:rgba(99,70,184,.10); --lv-ai-border:rgba(99,70,184,.30);
+  --lv-ok:#1a734c; --lv-ok-soft:rgba(26,115,76,.10); --lv-ok-border:rgba(26,115,76,.30);
+  --lv-male:#25559e; --lv-male-soft:rgba(37,85,158,.10); --lv-male-border:rgba(37,85,158,.28);
+  --lv-female:#9e3363; --lv-female-soft:rgba(158,51,99,.10); --lv-female-border:rgba(158,51,99,.28);
+  --lv-warn:#a16207; --lv-warn-soft:rgba(161,98,7,.11);
+  --lv-danger:#c0392b; --lv-danger-soft:rgba(192,57,43,.10);
+  --lv-play-bg:#14151a; --lv-play-fg:#ffffff;
+  --lv-film-done:#d4d5d9; --lv-film-cur:#14151a; --lv-film-gen:#2f62d9; --lv-film-q:#eaecf1;
+  --lv-shadow:0 1px 2px rgba(15,20,35,.06), 0 10px 28px -16px rgba(15,20,35,.2);
+  --lv-shadow-card:0 2px 6px rgba(15,20,35,.05), 0 14px 32px -18px rgba(15,20,35,.18);
+  --lv-grain:0;
+  --lv-role-0:#3366bb; --lv-role-1:#bd4c42; --lv-role-2:#387d52; --lv-role-3:#754db8; --lv-role-4:#a86c25;
+  --lv-role-5:#237c86; --lv-role-6:#a3497c; --lv-role-7:#667a2e; --lv-role-8:#4c639c; --lv-role-narrator:#7f828d;
+  --lv-title:650 26px/1.25 var(--lv-sans); --lv-cur:600 21px/1.62 var(--lv-sans); --lv-prose:16.5px/1.8 var(--lv-sans);
+  --lv-r-s:8px; --lv-r-m:10px; --lv-r-l:14px;
+  color-scheme: light;
+}
+.lv-ui[data-skin=graphite][data-theme=dark] {
+  --lv-bg:#0e0f12; --lv-surface:#15171c; --lv-surface-2:#1d2027; --lv-elevated:#242730;
+  --lv-line:rgba(255,255,255,.07); --lv-line-strong:rgba(255,255,255,.15);
+  --lv-ink:#eceef2; --lv-ink-mute:#9da0ab; --lv-ink-dim:#737784; --lv-unread:#686970;
+  --lv-accent:#7aa2ff; --lv-on-accent:#091024; --lv-accent-soft:rgba(122,162,255,.15); --lv-accent-border:rgba(122,162,255,.38);
+  --lv-ai-tone:#b39bff; --lv-ai-soft:rgba(179,155,255,.15); --lv-ai-border:rgba(179,155,255,.36);
+  --lv-ok:#5bc896; --lv-ok-soft:rgba(91,200,150,.14); --lv-ok-border:rgba(91,200,150,.34);
+  --lv-male:#82b4f5; --lv-male-soft:rgba(130,180,245,.15); --lv-male-border:rgba(130,180,245,.36);
+  --lv-female:#f294bd; --lv-female-soft:rgba(242,148,189,.15); --lv-female-border:rgba(242,148,189,.36);
+  --lv-warn:#e2b354; --lv-warn-soft:rgba(226,179,84,.14);
+  --lv-danger:#f08a80; --lv-danger-soft:rgba(240,138,128,.14);
+  --lv-play-bg:#eceef2; --lv-play-fg:#0e0f12;
+  --lv-film-done:#3a3b41; --lv-film-cur:#eceef2; --lv-film-gen:#7aa2ff; --lv-film-q:#1d2027;
+  --lv-shadow:0 1px 0 rgba(255,255,255,.04) inset, 0 18px 40px -20px rgba(0,0,0,.8);
+  --lv-shadow-card:0 1px 0 rgba(255,255,255,.05) inset, 0 20px 42px -18px rgba(0,0,0,.82);
+  --lv-role-0:#80a8ee; --lv-role-1:#e48d84; --lv-role-2:#76c893; --lv-role-3:#ae92e6; --lv-role-4:#dcae6f;
+  --lv-role-5:#6cc8cf; --lv-role-6:#df92bd; --lv-role-7:#b8c67c; --lv-role-8:#94a8d9; --lv-role-narrator:#848894;
+  color-scheme: dark;
+}
+.lv-ui {
+  --lv-sans:"Segoe UI Variable Text","Segoe UI",system-ui,"PingFang SC","Microsoft YaHei UI","Noto Sans CJK SC",sans-serif;
+  --lv-serif:"Noto Serif CJK SC","Source Han Serif SC","Songti SC",SimSun,serif;
+  --lv-mono:"Cascadia Code","JetBrains Mono",ui-monospace,Consolas,monospace;
+  color: var(--lv-ink); background: var(--lv-bg); font: 14px/1.5 var(--lv-sans);
+  --lv-sp-1:4px; --lv-sp-2:8px; --lv-sp-3:12px; --lv-sp-4:16px; --lv-sp-5:20px; --lv-sp-6:24px; --lv-sp-7:32px; --lv-sp-8:40px;
+  --lv-fs-cap:11px; --lv-fs-meta:12px; --lv-fs-ui:13px; --lv-fs-body:14px; --lv-fs-h3:15px; --lv-fs-h2:17px;
+  --lv-h-sm:28px; --lv-h-md:32px;
+  --lv-dur-1:120ms; --lv-dur-2:180ms; --lv-ease:cubic-bezier(.2,.7,.2,1);
+}
+
+@media (prefers-color-scheme: dark) {
+.lv-ui[data-skin=paper][data-theme=system], .lv-ui:not([data-skin])[data-theme=system] {
+  --lv-bg:#171613; --lv-surface:#201f1b; --lv-surface-2:#2b2924; --lv-elevated:#33302a;
+  --lv-line:rgba(255,245,230,.08); --lv-line-strong:rgba(255,245,230,.16);
+  --lv-ink:#ece6da; --lv-ink-mute:#aba395; --lv-ink-dim:#857e72; --lv-unread:#7d766b;
+  --lv-accent:#e0764f; --lv-on-accent:#1a1310; --lv-accent-soft:rgba(224,118,79,.16); --lv-accent-border:rgba(224,118,79,.40);
+  --lv-ai-tone:#8da6ff; --lv-ai-soft:rgba(141,166,255,.16); --lv-ai-border:rgba(141,166,255,.38);
+  --lv-ok:#5bbd86; --lv-ok-soft:rgba(91,189,134,.15); --lv-ok-border:rgba(91,189,134,.36);
+  --lv-male:#8ab8e8; --lv-male-soft:rgba(138,184,232,.15); --lv-male-border:rgba(138,184,232,.36);
+  --lv-female:#eb96b4; --lv-female-soft:rgba(235,150,180,.15); --lv-female-border:rgba(235,150,180,.36);
+  --lv-warn:#d9a75c; --lv-warn-soft:rgba(217,167,92,.16);
+  --lv-danger:#e47d6f; --lv-danger-soft:rgba(228,125,111,.15);
+  --lv-play-bg:#ece6da; --lv-play-fg:#171613;
+  --lv-film-done:#4a4640; --lv-film-cur:#ece6da; --lv-film-gen:#e0764f; --lv-film-q:#2b2924;
+  --lv-shadow:0 1px 0 rgba(255,245,230,.04) inset, 0 18px 40px -20px rgba(0,0,0,.7);
+  --lv-shadow-card:0 1px 0 rgba(255,245,230,.06) inset, 0 18px 36px -18px rgba(0,0,0,.72);
+  --lv-grain:.05;
+  --lv-role-0:#78add1; --lv-role-1:#db8977; --lv-role-2:#80b88a; --lv-role-3:#a48dd1; --lv-role-4:#d69c65;
+  --lv-role-5:#6ababa; --lv-role-6:#cf8eb2; --lv-role-7:#b4bf7a; --lv-role-8:#889fd6; --lv-role-narrator:#8d867a;
+  color-scheme: dark;
+}
+}
+
+@media (prefers-color-scheme: dark) {
+.lv-ui[data-skin=graphite][data-theme=system] {
+  --lv-bg:#0e0f12; --lv-surface:#15171c; --lv-surface-2:#1d2027; --lv-elevated:#242730;
+  --lv-line:rgba(255,255,255,.07); --lv-line-strong:rgba(255,255,255,.15);
+  --lv-ink:#eceef2; --lv-ink-mute:#9da0ab; --lv-ink-dim:#737784; --lv-unread:#686970;
+  --lv-accent:#7aa2ff; --lv-on-accent:#091024; --lv-accent-soft:rgba(122,162,255,.15); --lv-accent-border:rgba(122,162,255,.38);
+  --lv-ai-tone:#b39bff; --lv-ai-soft:rgba(179,155,255,.15); --lv-ai-border:rgba(179,155,255,.36);
+  --lv-ok:#5bc896; --lv-ok-soft:rgba(91,200,150,.14); --lv-ok-border:rgba(91,200,150,.34);
+  --lv-male:#82b4f5; --lv-male-soft:rgba(130,180,245,.15); --lv-male-border:rgba(130,180,245,.36);
+  --lv-female:#f294bd; --lv-female-soft:rgba(242,148,189,.15); --lv-female-border:rgba(242,148,189,.36);
+  --lv-warn:#e2b354; --lv-warn-soft:rgba(226,179,84,.14);
+  --lv-danger:#f08a80; --lv-danger-soft:rgba(240,138,128,.14);
+  --lv-play-bg:#eceef2; --lv-play-fg:#0e0f12;
+  --lv-film-done:#3a3b41; --lv-film-cur:#eceef2; --lv-film-gen:#7aa2ff; --lv-film-q:#1d2027;
+  --lv-shadow:0 1px 0 rgba(255,255,255,.04) inset, 0 18px 40px -20px rgba(0,0,0,.8);
+  --lv-shadow-card:0 1px 0 rgba(255,255,255,.05) inset, 0 20px 42px -18px rgba(0,0,0,.82);
+  --lv-role-0:#80a8ee; --lv-role-1:#e48d84; --lv-role-2:#76c893; --lv-role-3:#ae92e6; --lv-role-4:#dcae6f;
+  --lv-role-5:#6cc8cf; --lv-role-6:#df92bd; --lv-role-7:#b8c67c; --lv-role-8:#94a8d9; --lv-role-narrator:#848894;
+  color-scheme: dark;
+}
+}
+
+.lv-ui { --lv-backdrop: rgba(0,0,0,.22); }

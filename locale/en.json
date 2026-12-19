@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "Novel voices (LaiVox)",
+    "description": "Multi-voice audio drama studio for DSH: import TXT/EPUB/PDF/MD/DOCX with AI casting, cloud scripting & line-by-line refinement. Mix engines per book—built-in Edge TTS, LaiVox expressive voices, and 7+ third-party/local TTS (Xiaomi MiMo, Breeze Blue, DashScope, SiliconFlow, MiniMax, ElevenLabs, Fish Audio), plus stems export, chat read-aloud & AI queueing tools.",
+    "detail": "docs/DETAIL.en.md"
+  }
+}
