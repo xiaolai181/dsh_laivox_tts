@@ -156,10 +156,13 @@ export function PlanSheet({ dialog, answer, narratorSetting, account, engines = 
   }
 
   const scope = plan.batch ? t("{v1} 章 · {v2} 字", { v1: plan.chapters.length, v2: Number(plan.characters || 0).toLocaleString() }) : null
+  const effectiveSingleEngine = !plan.batch && plan.cast === 0 && mixSummary?.byEngine?.length === 1
+    ? mixSummary.byEngine[0].engine
+    : options.engine
   const synthText = mixSummary?.isMixed
     ? t('{total} 段（按角色混用：{mix}，将分别按各平台规则计费）', { total: segments, mix: formatMixSummary(mixSummary.byEngine) })
       + (reusable ? t('。已有音频的段会直接复用') : '')
-    : (plan.batch ? scope : t("{v1} 段", { v1: segments })) + ' · ' + planSynthesisDetail(options.engine, options.mode, orderedEngines.find(e => e.id === options.engine))
+    : (plan.batch ? scope : t("{v1} 段", { v1: segments })) + ' · ' + planSynthesisDetail(effectiveSingleEngine, options.mode, orderedEngines.find(e => e.id === effectiveSingleEngine))
       + (reusable ? t('。已有音频的段会直接复用') : '')
 
   const steps = []

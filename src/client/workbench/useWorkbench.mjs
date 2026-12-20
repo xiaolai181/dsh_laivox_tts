@@ -838,7 +838,13 @@ export function useWorkbench(player, navigation, memory) {
       const result = raw?.receipt ?? raw
       if (result) { memory.operations.delete(key); return { result, snapshot: remembered.snapshot, recovered: true } }
     } else {
-      remembered = { body: { ...input.body, operationId: crypto.randomUUID() }, snapshot: input.snapshot }
+      remembered = {
+        body: {
+          ...input.body,
+          operationId: input.body.operationId || input.body.costConfirmation?.snapshot?.operationId || crypto.randomUUID(),
+        },
+        snapshot: input.snapshot,
+      }
       memory.operations.set(key, remembered)
     }
     try {
