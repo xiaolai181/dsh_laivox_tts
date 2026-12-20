@@ -136,24 +136,56 @@ function Production({ options, choose, engines, models, reloadModels, busy, open
     <CardHead id="lv-models" icon="AudioLines" accent title={t("制作与发声")} badge={resolveEngineLabel(options.engine, list, { short: false })} badgeTone="ok"
       actions={openVoices ? <button type="button" className="lv-subtle" onClick={openVoices}>{t("打开音色库")}</button> : null}/>
     <span className="lv-field-label">{t("新书默认配音来源")}</span>
-    <div className="lv-segmented" role="group" aria-label={t("新书默认配音来源")}>{list.map(item => {
-      const value = item.id
-      const isCustom = isCustomEngineId(value)
-      const isLocal = Boolean(item.isLocal)
-      const title = item.billingNote || (value === 'laivox'
-        ? t('推荐使用 · 增值付费，需 API Key（支持会员额度或朗读时长包）')
-        : isLocal
-          ? t('自建本地配音 · 使用本机部署的语音服务合成')
-          : isCustom
-            ? t('第三方配音平台（自带 Key）')
-            : t('内置在线语音 · 无需账号'))
-      const selected = (newBookEngine || options.engine) === value
-      return <button type="button" key={value} disabled={busy} aria-pressed={selected}
-        title={title}
-        onClick={() => { if (!selected) void choose({ engine: value }) }}>
-        {resolveEngineLabel(value, list, { short: false })}{value === 'laivox' && <span className="lv-badge-rec">{t('推荐')}</span>}
-      </button>
-    })}</div>
+    {list.length >= 4 ? (
+      <div className="lv-engine-grid" role="group" aria-label={t("新书默认配音来源")}>{list.map(item => {
+        const value = item.id
+        const isCustom = isCustomEngineId(value)
+        const isLocal = Boolean(item.isLocal)
+        const title = item.billingNote || (value === 'laivox'
+          ? t('推荐使用 · 增值付费，需 API Key（支持会员额度或朗读时长包）')
+          : isLocal
+            ? t('自建本地配音 · 使用本机部署的语音服务合成')
+            : isCustom
+              ? t('第三方配音平台（自带 Key）')
+              : t('内置在线语音 · 无需账号'))
+        const kindLabel = value === 'laivox'
+          ? t('增值')
+          : isLocal
+            ? t('本地')
+            : isCustom
+              ? t('第三方')
+              : t('内置')
+        const selected = (newBookEngine || options.engine) === value
+        return <button type="button" key={value} className="lv-engine-card" disabled={busy} aria-pressed={selected}
+          title={title}
+          onClick={() => { if (!selected) void choose({ engine: value }) }}>
+          <span className="lv-engine-card-head">
+            <span className="lv-engine-card-name">{resolveEngineLabel(value, list, { short: false })}</span>
+            {value === 'laivox' && <span className="lv-badge-rec">{t('推荐')}</span>}
+          </span>
+          <small className="lv-engine-card-kind">{kindLabel}</small>
+        </button>
+      })}</div>
+    ) : (
+      <div className="lv-segmented" role="group" aria-label={t("新书默认配音来源")}>{list.map(item => {
+        const value = item.id
+        const isCustom = isCustomEngineId(value)
+        const isLocal = Boolean(item.isLocal)
+        const title = item.billingNote || (value === 'laivox'
+          ? t('推荐使用 · 增值付费，需 API Key（支持会员额度或朗读时长包）')
+          : isLocal
+            ? t('自建本地配音 · 使用本机部署的语音服务合成')
+            : isCustom
+              ? t('第三方配音平台（自带 Key）')
+              : t('内置在线语音 · 无需账号'))
+        const selected = (newBookEngine || options.engine) === value
+        return <button type="button" key={value} disabled={busy} aria-pressed={selected}
+          title={title}
+          onClick={() => { if (!selected) void choose({ engine: value }) }}>
+          {resolveEngineLabel(value, list, { short: false })}{value === 'laivox' && <span className="lv-badge-rec">{t('推荐')}</span>}
+        </button>
+      })}</div>
+    )}
     <small>{engineSettingNote(options.engine, options.mode, activeManifest)}</small>
     <small className="lv-muted">{t('单个角色可在编导台或选音色弹窗中随时指定其他来源（不受此默认切换影响）。')}</small>
     <span className="lv-field-label">{t("默认制作模式")}</span>
@@ -273,7 +305,7 @@ export function StaleAudio({ decide, changed }) {
   </>
 }
 
-function NarratorDefault({ account, values, save }) {
+function NarratorDefault({ account, values, save, hideLabel = false }) {
   const stored = values?.laivoxNarratorDefault
   const { voices, problem, reload } = useVoiceDirectory('laivox')
   const [saveError, setSaveError] = useState('')
@@ -319,14 +351,23 @@ function NarratorDefault({ account, values, save }) {
   const own = usable.filter(voice => voice.owner === 'mine')
   return <div className="lv-laivox-narrator">
     <div className="lv-laivox-voice-control">
-      <label>{t('默认朗读／旁白音色')}
-        <select value={selected?.voiceId ?? ''} disabled={saving || !voices} onChange={event => void choose(event.target.value)}>
+      {hideLabel ? (
+        <select aria-label={t('默认朗读／旁白音色')} value={selected?.voiceId ?? ''} disabled={saving || !voices} onChange={event => void choose(event.target.value)}>
           {!selected && <option value="" disabled>{voices ? t('默认音色不可用') : t('正在读取音色…')}</option>}
           {recommended.length > 0 && <optgroup label={t('推荐旁白音色')}>{options(recommended)}</optgroup>}
           {others.length > 0 && <optgroup label={t('系统音色')}>{options(others)}</optgroup>}
           {own.length > 0 && <optgroup label={t('我的音色')}>{options(own)}</optgroup>}
         </select>
-      </label>
+      ) : (
+        <label>{t('默认朗读／旁白音色')}
+          <select value={selected?.voiceId ?? ''} disabled={saving || !voices} onChange={event => void choose(event.target.value)}>
+            {!selected && <option value="" disabled>{voices ? t('默认音色不可用') : t('正在读取音色…')}</option>}
+            {recommended.length > 0 && <optgroup label={t('推荐旁白音色')}>{options(recommended)}</optgroup>}
+            {others.length > 0 && <optgroup label={t('系统音色')}>{options(others)}</optgroup>}
+            {own.length > 0 && <optgroup label={t('我的音色')}>{options(own)}</optgroup>}
+          </select>
+        </label>
+      )}
       <button type="button" className="lv-metric-action" disabled={saving || !selected} onClick={() => void listen(selected?.voiceId)}
         aria-pressed={preview.playing}>
         {preview.playing ? <ActivityMark state="running" stage="synthesizing"/> : <Icon name="Play" size={14}/>}
@@ -348,8 +389,29 @@ const EXTERNAL_KEY_SOURCES = new Set(['env', 'project-env', 'user-env'])
 // user opens the collapsed LaiVox intro. It talks to LaiVox only while mounted.
 const INVALID_KEY_CODES = new Set(['LAIVOX_KEY_REQUIRED', 'LAIVOX_KEY_INVALID', 'LAIVOX_ACCOUNT_CHANGED', 'LAIVOX_KEY_SUSPENDED', 'ACCOUNT_DISABLED'])
 
-function LaivoxCard({ keyInfo, packHref, packRequest, packIdentity, reloadKey, onStatusLoaded, decide, values, save, embedded = false }) {
+function LaivoxSupportCard({ qqContact }) {
+  const [qqCopyFailed, setQqCopyFailed] = useState(false)
+  if (!qqContact) return null
+  return <section className="lv-card lv-laivox-qq-card">
+    <CardHead id="lv-laivox-qq" icon="MessageSquare" title={t('QQ 交流与售后群')}/>
+    <small>{t('加群后可以咨询使用和付款问题。')}</small>
+    <div className="lv-laivox-qq-qr"><img src={qqContact.qrDataUrl} alt={t('QQ 群二维码')}/></div>
+    {qqContact.number && <div className="lv-inline">
+      <button type="button" className="lv-subtle" onClick={() => {
+        const number = qqContact.number
+        if (!navigator.clipboard?.writeText) { setQqCopyFailed(true); return }
+        navigator.clipboard.writeText(number).then(() => setQqCopyFailed(false), () => setQqCopyFailed(true))
+      }}>{t('复制群号')}</button>
+      {qqCopyFailed && <small>{t('复制失败，群号：')}{qqContact.number}</small>}
+    </div>}
+    <a href={qqContact.url} target="_blank" rel="noopener noreferrer">{t('打开 QQ 加群链接 ↗')}</a>
+  </section>
+}
+
+function LaivoxCard({ keyInfo, packHref, packRequest, packIdentity, reloadKey, onStatusLoaded, onStatusStateChange, autoFocusKey = false, decide }) {
   const [secret, setSecret] = useState('')
+  const [showSecret, setShowSecret] = useState(false)
+  const [editingKey, setEditingKey] = useState(false)
   const [saving, setSaving] = useState(false)
   const [clearing, setClearing] = useState(false)
   const [message, setMessage] = useState('')
@@ -357,10 +419,14 @@ function LaivoxCard({ keyInfo, packHref, packRequest, packIdentity, reloadKey, o
   const [reading, setReading] = useState(null)
   const [loading, setLoading] = useState(false)
   const [opening, setOpening] = useState(false)
-  const [qqCopyFailed, setQqCopyFailed] = useState(false)
   const [reloadEpoch, setReloadEpoch] = useState(0)
+  const keyInputId = useId()
+  const inputRef = useRef(null)
+  const autoFocusedRef = useRef(false)
   const statusRequest = useRef(null)
   const loadRef = useRef(null)
+  const onStatusStateChangeRef = useRef(onStatusStateChange)
+  onStatusStateChangeRef.current = onStatusStateChange
   useEffect(() => {
     const onRefresh = () => { void loadRef.current?.(true) }
     window.addEventListener('lv-laivox-refresh', onRefresh)
@@ -425,12 +491,15 @@ function LaivoxCard({ keyInfo, packHref, packRequest, packIdentity, reloadKey, o
   }, [cardKey])
   async function saveKey(event) {
     event.preventDefault()
+    if (!secret.trim()) return
     setSaving(true); setMessage(''); setFailed(false)
     try {
       const next = await post('key/save', { apiKey: secret })
       statusRequest.current?.abort()
       setReading(null)
       setSecret('')
+      setShowSecret(false)
+      setEditingKey(false)
       await reloadKey(next)
       setReloadEpoch(n => n + 1)
       setMessage(deferText(() => t('Key 已保存')))
@@ -453,6 +522,10 @@ function LaivoxCard({ keyInfo, packHref, packRequest, packIdentity, reloadKey, o
       const next = await post('key/clear', {})
       statusRequest.current?.abort()
       setReading(null)
+      setSecret('')
+      setShowSecret(false)
+      setEditingKey(false)
+      onStatusStateChangeRef.current?.({ status: null, keyInvalid: false, updatingKey: false })
       await reloadKey(next)
       setReloadEpoch(n => n + 1)
       if (next?.configured === true) {
@@ -478,6 +551,21 @@ function LaivoxCard({ keyInfo, packHref, packRequest, packIdentity, reloadKey, o
     } catch (error) { setFailed(true); setMessage(deferText(() => explain(error))) }
     finally { setOpening(false) }
   }
+  function openKeyEditor() {
+    setSecret('')
+    setShowSecret(false)
+    setMessage('')
+    setFailed(false)
+    setEditingKey(true)
+    requestAnimationFrame(() => inputRef.current?.focus({ preventScroll: true }))
+  }
+  function cancelKeyEditor() {
+    setSecret('')
+    setShowSecret(false)
+    setMessage('')
+    setFailed(false)
+    setEditingKey(false)
+  }
   const denied = status && status.synthesisAllowed === false
   // Sale paused when the gateway switched the pack feature off: no purchase link.
   const packOnSale = status?.features?.pack !== false
@@ -498,7 +586,6 @@ function LaivoxCard({ keyInfo, packHref, packRequest, packIdentity, reloadKey, o
   const canOpen = Boolean(!current?.error && usage?.usedUp && usage?.canAuthorize)
   const accountId = status?.account ?? keyInfo?.account
   const masked = status?.account && keyInfo?.account && status.account !== keyInfo.account ? null : keyInfo?.masked
-  const account = accountId ? t("已连接账号 {v1}", { v1: accountId }) : t('已连接 LaiVox 账号')
   const expiry = status?.expiresAt ? t('Key 到期 {v1}', { v1: shortDate(status.expiresAt) }) : ''
   const poolExpiry = !denied && usage?.model === 'pool' && usage.state === 'active' && !usage.unlimited ? shortDate(usage.pool?.endsAt) : ''
   const sampled = current?.at ? new Date(current.at).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) : ''
@@ -513,16 +600,70 @@ function LaivoxCard({ keyInfo, packHref, packRequest, packIdentity, reloadKey, o
         ? paceMeterView(status.pack?.pace, { usedUp: false, held: status.pack?.held === true })
         : null)
   const keyInvalid = Boolean(current?.errorCode && INVALID_KEY_CODES.has(current.errorCode))
-  const showQQ = configured && status && !keyInvalid && status.qqContact && (getLanguage() === 'zh-CN' || getLanguage() === 'zh-Hant')
+  const account = accountId ? (keyInvalid ? t("当前账号 {v1}", { v1: accountId }) : t("已连接账号 {v1}", { v1: accountId })) : (keyInvalid ? '' : t('已连接 LaiVox 账号'))
   const statusUnavailable = Boolean(current?.error && !keyInvalid && !status)
-  const headingTitle = !configured ? t('连接 LaiVox（推荐 · 增值付费）') : keyInvalid ? t('LaiVox Key 已失效') : t('LaiVox 已连接')
+  const keyFormVisible = !configured || keyInvalid || editingKey
+  const headingTitle = !configured
+    ? <>{t('LaiVox')} <span className="lv-badge-rec">{t('推荐 · 增值付费')}</span></>
+    : keyInvalid
+      ? t('LaiVox Key 已失效')
+      : t('LaiVox')
   const statusBadge = !configured ? t('未连接') : keyInvalid ? t('Key 已失效') : statusUnavailable ? t('已保存') : t('已连接')
   const statusTone = !configured ? '' : keyInvalid ? 'warn' : 'ok'
 
-  return <form className={embedded ? 'lv-laivox-settings lv-laivox-embedded' : 'lv-card lv-laivox-settings'} onSubmit={saveKey}>
-    {!embedded && <CardHead id="lv-laivox" icon="Sparkles" accent={configured && !keyInvalid} title={headingTitle} badge={statusBadge} badgeTone={statusTone}/>}
-    {configured && <div className="lv-laivox-account" role="status">
-      <small>{keyInvalid ? t('Key 已失效') : statusUnavailable ? t('已保存') : t('已连接')}{masked ? '（' + masked + '）' : ''}</small>
+  useEffect(() => {
+    onStatusStateChangeRef.current?.({
+      status: configured ? (status ?? null) : null,
+      keyInvalid: configured ? keyInvalid : false,
+      updatingKey,
+    })
+  }, [configured, status, keyInvalid, updatingKey])
+
+  useEffect(() => {
+    if (!autoFocusKey) {
+      autoFocusedRef.current = false
+      return
+    }
+    if (!keyFormVisible || autoFocusedRef.current) return
+    const active = document.activeElement
+    const otherFieldFocused = active && active !== inputRef.current && (
+      active.tagName === 'INPUT' || active.tagName === 'TEXTAREA' || active.tagName === 'SELECT'
+    )
+    if (otherFieldFocused) return
+    autoFocusedRef.current = true
+    inputRef.current?.focus({ preventScroll: true })
+  }, [autoFocusKey, keyFormVisible])
+
+  const keyInputBlock = <div className="lv-laivox-key-field">
+    {configured && accountId && <small className="lv-laivox-account-id" data-account={accountId}>{account}</small>}
+    <label htmlFor={keyInputId}>LaiVox API Key</label>
+    <div className="lv-key-input-row">
+      <input
+        id={keyInputId}
+        ref={inputRef}
+        data-settings-focus="laivox-key"
+        type={showSecret ? 'text' : 'password'}
+        autoComplete="off"
+        value={secret}
+        disabled={updatingKey || opening}
+        placeholder={configured ? t('粘贴新的 LaiVox API Key 替换') : 'lvtts_…'}
+        onChange={event => setSecret(event.target.value)}
+      />
+      <button
+        type="button"
+        className="lv-subtle"
+        aria-label={showSecret ? t('隐藏 API Key') : t('显示 API Key')}
+        onClick={() => setShowSecret(v => !v)}
+      >
+        <Icon name={showSecret ? 'EyeOff' : 'Eye'} size={15}/>
+      </button>
+    </div>
+  </div>
+
+  return <form className="lv-card lv-laivox-settings" onSubmit={saveKey}>
+    <CardHead id="lv-laivox" icon="Sparkles" accent={configured && !keyInvalid} title={headingTitle} badge={statusBadge} badgeTone={statusTone}/>
+    {configured && (masked || expiry) && <div className="lv-laivox-account" role="status" data-account={accountId || undefined} title={accountId || undefined}>
+      {masked && <small>{masked}</small>}
       {expiry && <small>{expiry}</small>}
     </div>}
     {!configured && <small>{t("LaiVox 为增值付费引擎：在官网注册后即可先签发 API Key 粘贴到此处，再按需购买朗读时长包、AI 精编包或会员（新注册账号含试用朗读额度）。")}</small>}
@@ -591,65 +732,43 @@ function LaivoxCard({ keyInfo, packHref, packRequest, packIdentity, reloadKey, o
         </div>}
       </section>
     })()}
-    {configured && accountId && !updatingKey && <NarratorDefault key={accountId + ':' + (keyInfo?.masked ?? '')} account={accountId} values={values} save={save}/>}
-    {configured ? <>
-    <details>
-      <summary>{t('管理 Key')}</summary>
-      {accountId && <small className="lv-laivox-account-id">{account}</small>}
-      <label>LaiVox API Key<input type="password" autoComplete="off" value={secret} disabled={updatingKey || opening}
-        placeholder={t('已保存，可粘贴新 Key 替换')} onChange={event => setSecret(event.target.value)}/></label>
-      <div className="lv-inline">
-        <button disabled={!secret.trim() || updatingKey || opening}>{saving ? t('正在验证…') : t('保存 Key')}</button>
-        <button type="button" className="lv-subtle" disabled={updatingKey || opening} onClick={clearKey}>{clearing ? t('正在清除…') : t('清除 Key')}</button>
+    {configured ? (
+      keyFormVisible ? <div className="lv-laivox-key-editor">
+        {keyInputBlock}
+        <div className="lv-inline">
+          <button type="submit" className={keyInvalid ? 'lv-primary' : ''} disabled={!secret.trim() || updatingKey || opening}>{saving ? t('正在验证…') : t('保存 Key')}</button>
+          {!keyInvalid && <button type="button" className="lv-subtle" disabled={updatingKey || opening} onClick={cancelKeyEditor}>{t('取消')}</button>}
+          <button type="button" className="lv-subtle" disabled={updatingKey || opening} onClick={clearKey}>{clearing ? t('正在清除…') : t('清除 Key')}</button>
+          {keyInfo?.keyPage && <a href={keyInfo.keyPage} target="_blank" rel="noopener noreferrer">{t('获取 Key ↗')}</a>}
+        </div>
+      </div> : <div className="lv-laivox-key-bar" data-account={accountId || undefined}>
+        <span className="lv-laivox-key-mask">{masked || t('已保存 API Key')}</span>
+        <div className="lv-inline">
+          <button type="button" className="lv-subtle" data-settings-focus="laivox-change-key" disabled={updatingKey || opening} onClick={openKeyEditor}>{t('更换 Key')}</button>
+          <button type="button" className="lv-subtle" disabled={updatingKey || opening} onClick={clearKey}>{clearing ? t('正在清除…') : t('清除 Key')}</button>
+          {keyInfo?.keyPage && <a href={keyInfo.keyPage} target="_blank" rel="noopener noreferrer">{t('获取 / 管理 Key ↗')}</a>}
+        </div>
       </div>
-    </details>
-    {showQQ && <details className="lv-laivox-qq">
-      <summary>{t('QQ 交流与售后群')}</summary>
-      <small>{t('加群后可以咨询使用和付款问题。')}</small>
-      <div className="lv-laivox-qq-qr"><img src={status.qqContact.qrDataUrl} alt={t('QQ 群二维码')}/></div>
-      {status.qqContact.number && <div className="lv-inline">
-        <button type="button" className="lv-subtle" onClick={() => {
-          const number = status.qqContact.number
-          if (!navigator.clipboard?.writeText) { setQqCopyFailed(true); return }
-          navigator.clipboard.writeText(number).then(() => setQqCopyFailed(false), () => setQqCopyFailed(true))
-        }}>{t('复制群号')}</button>
-        {qqCopyFailed && <small>{t('复制失败，群号：')}{status.qqContact.number}</small>}
-      </div>}
-      <a href={status.qqContact.url} target="_blank" rel="noopener noreferrer">{t('打开 QQ 加群链接 ↗')}</a>
-    </details>}
-    </> : <>
-      <label>LaiVox API Key<input type="password" autoComplete="off" value={secret} disabled={saving || clearing}
-        placeholder="lvtts_…" onChange={event => setSecret(event.target.value)}/></label>
+    ) : <>
+      {keyInputBlock}
       <div className="lv-inline">
-        <button className="lv-primary" disabled={!secret.trim() || saving || clearing}>{saving ? t('正在验证…') : t('验证并保存')}</button>
+        <button type="submit" className="lv-primary" disabled={!secret.trim() || saving || clearing}>{saving ? t('正在验证…') : t('验证并保存')}</button>
       </div>
-      {keyInfo?.startPage && <a href={keyInfo.startPage} target="_blank" rel="noopener noreferrer">{t('注册并获取 Key（新用户）↗')}</a>}
-      {keyInfo?.keyPage && <a href={keyInfo.keyPage} target="_blank" rel="noopener noreferrer">{t('已有账号，获取 Key ↗')}</a>}
-      {packLink}
-      {keyInfo?.aiPackPage && aiPackOnSale && <a href={keyInfo.aiPackPage} target="_blank" rel="noopener noreferrer">{t('选购 AI 精编包 ↗')}</a>}
+      <div className="lv-inline">
+        {keyInfo?.startPage && <a href={keyInfo.startPage} target="_blank" rel="noopener noreferrer">{t('注册并获取 Key（新用户）↗')}</a>}
+        {keyInfo?.keyPage && <a href={keyInfo.keyPage} target="_blank" rel="noopener noreferrer">{t('已有账号，获取 Key ↗')}</a>}
+        {packLink}
+        {keyInfo?.aiPackPage && aiPackOnSale && <a href={keyInfo.aiPackPage} target="_blank" rel="noopener noreferrer">{t('选购 AI 精编包 ↗')}</a>}
+      </div>
     </>}
     {message && <small role={failed ? 'alert' : 'status'}>{displayText(message)}</small>}
   </form>
 }
 
-// Keeps zero requests to LaiVox when Edge is selected and no key is configured,
-// while still giving users a visible entry to learn about and connect LaiVox.
-function LaivoxCardGate({ active, focus, keyInfo, packHref, packRequest, packIdentity, reloadKey, onStatusLoaded, decide, values, save }) {
-  const [expanded, setExpanded] = useState(focus === 'laivox')
-  // Keep the live card after a Key is cleared so the result stays visible even
-  // when the current engine is still Edge and the fold would otherwise hide it.
-  const [held, setHeld] = useState(active)
-  useEffect(() => { if (focus === 'laivox') setExpanded(true) }, [focus])
-  useEffect(() => { if (active) setHeld(true) }, [active])
-  if (active || held) return <LaivoxCard keyInfo={keyInfo} packHref={packHref} packRequest={packRequest} packIdentity={packIdentity} reloadKey={reloadKey} onStatusLoaded={onStatusLoaded} decide={decide} values={values} save={save}/>
-  return <section className="lv-card lv-laivox-fold">
-    <CardHead id="lv-laivox" icon="Sparkles" title={<>{t('LaiVox 引擎')} <span className="lv-badge-rec">{t('推荐 · 增值付费')}</span></>}/>
-    <small>{t('拟人情感演绎，支持多角色逐句语气与自有音色。属增值付费功能，使用会员朗读额度或单独购买的朗读时长包。')}</small>
-    <details open={expanded} onToggle={event => setExpanded(event.currentTarget.open)}>
-      <summary>{t('配置 API Key 或查看时长包说明')}</summary>
-      {expanded && <LaivoxCard embedded keyInfo={keyInfo} packHref={packHref} packRequest={packRequest} packIdentity={packIdentity} reloadKey={reloadKey} onStatusLoaded={onStatusLoaded} decide={decide} values={values} save={save}/>}
-    </details>
-  </section>
+// Directly renders the LaiVox card without a second collapsed wrapper so API
+// Key setup is one click away. Zero network requests are sent while unconfigured.
+function LaivoxCardGate({ focus, keyInfo, packHref, packRequest, packIdentity, reloadKey, onStatusLoaded, onStatusStateChange, decide }) {
+  return <LaivoxCard keyInfo={keyInfo} packHref={packHref} packRequest={packRequest} packIdentity={packIdentity} reloadKey={reloadKey} onStatusLoaded={onStatusLoaded} onStatusStateChange={onStatusStateChange} autoFocusKey={focus === 'laivox'} decide={decide}/>
 }
 
 function AboutUpdate({ keyInfo }) {
@@ -833,9 +952,13 @@ export function SettingsSheet({ w, space, focus, player, announcements, laivoxAc
   const root = useRef(null)
   const initialTab = resolveSettingsTab(focus)
   const [activeTab, setActiveTab] = useState(initialTab)
-  const [storageMounted, setStorageMounted] = useState(initialTab === 'storage')
+  const [productionMounted, setProductionMounted] = useState(initialTab === 'production')
+  const [systemMounted, setSystemMounted] = useState(initialTab === 'system')
   const [dspExpanded, setDspExpanded] = useState(focus === 'audio-dsp')
   const [editorSession, setEditorSession] = useState(null)
+  const [laivoxStatus, setLaivoxStatus] = useState(null)
+  const [laivoxKeyInvalid, setLaivoxKeyInvalid] = useState(false)
+  const [laivoxUpdatingKey, setLaivoxUpdatingKey] = useState(false)
   const editorDirtyRef = useRef(false)
   const requestCloseEditorRef = useRef(null)
   const wasEditorOpenRef = useRef(false)
@@ -843,19 +966,29 @@ export function SettingsSheet({ w, space, focus, player, announcements, laivoxAc
   const list = Array.isArray(values?.customEngines) ? values.customEngines : []
   const laivoxActive = laivoxProp ?? (w.options.engine === 'laivox' || Boolean(w.keyInfo?.configured))
   const hasAnnouncements = Boolean(laivoxActive && (announcements?.visible?.length ?? 0) > 0)
+  const configured = w.keyInfo?.configured === true
+  const narratorAccountId = laivoxStatus?.account ?? w.keyInfo?.account
+  const showQQ = configured && laivoxStatus && !laivoxKeyInvalid && laivoxStatus.qqContact && (getLanguage() === 'zh-CN' || getLanguage() === 'zh-Hant')
+
+  useEffect(() => {
+    setLaivoxStatus(null)
+    setLaivoxKeyInvalid(false)
+  }, [w.keyInfo?.configured, w.keyInfo?.keyFingerprint, w.keyInfo?.masked])
 
   useEffect(() => {
     if (!focus) return
     const targetTab = resolveSettingsTab(focus)
     setActiveTab(targetTab)
-    if (targetTab === 'storage') setStorageMounted(true)
+    if (targetTab === 'production') setProductionMounted(true)
+    if (targetTab === 'system') setSystemMounted(true)
     if (focus === 'audio-dsp') setDspExpanded(true)
     editorDirtyRef.current = false
     setEditorSession(null)
   }, [focus])
 
   useEffect(() => {
-    if (activeTab === 'storage') setStorageMounted(true)
+    if (activeTab === 'production') setProductionMounted(true)
+    if (activeTab === 'system') setSystemMounted(true)
   }, [activeTab])
 
   useEffect(() => {
@@ -864,12 +997,30 @@ export function SettingsSheet({ w, space, focus, player, announcements, laivoxAc
     if (!heading) return
     heading.scrollIntoView({ block: 'start' })
     const section = heading.closest('section,form') ?? heading.parentElement
+    if (focus === 'laivox') {
+      const keyTarget = section?.querySelector('[data-settings-focus="laivox-key"]')
+        ?? section?.querySelector('[data-settings-focus="laivox-change-key"]')
+      keyTarget?.focus({ preventScroll: true })
+      return
+    }
     section?.querySelector('input,select,button')?.focus({ preventScroll: true })
-  }, [focus, activeTab, storageMounted, dspExpanded, editorSession])
+  }, [focus, activeTab, productionMounted, systemMounted, dspExpanded, editorSession])
 
   useEffect(() => () => {
     previewChannel()?.cancelPrefix('custom-test:')
   }, [])
+
+  function handleLaivoxStatusLoaded(value) {
+    setLaivoxStatus(value)
+    w.updateLaivoxCapabilities?.(value)
+  }
+
+  function handleLaivoxStatusStateChange(next) {
+    if (!next) return
+    setLaivoxStatus(next.status ?? null)
+    setLaivoxKeyInvalid(Boolean(next.keyInvalid))
+    setLaivoxUpdatingKey(Boolean(next.updatingKey))
+  }
 
   function openCustomEditor(item) {
     previewChannel()?.cancelPrefix('custom-test:')
@@ -900,13 +1051,20 @@ export function SettingsSheet({ w, space, focus, player, announcements, laivoxAc
     }
     const targetTab = resolveSettingsTab(target)
     setActiveTab(targetTab)
-    if (targetTab === 'storage') setStorageMounted(true)
+    if (targetTab === 'production') setProductionMounted(true)
+    if (targetTab === 'system') setSystemMounted(true)
     if (target === 'audio-dsp') setDspExpanded(true)
     requestAnimationFrame(() => {
       const heading = root.current?.querySelector('#lv-' + target)
       if (!heading) return
       heading.scrollIntoView({ block: 'start' })
       const section = heading.closest('section,form') ?? heading
+      if (target === 'laivox') {
+        const keyTarget = section?.querySelector('[data-settings-focus="laivox-key"]')
+          ?? section?.querySelector('[data-settings-focus="laivox-change-key"]')
+        keyTarget?.focus({ preventScroll: true })
+        return
+      }
       section?.querySelector('input,select,button,summary')?.focus({ preventScroll: true })
     })
   }
@@ -951,10 +1109,10 @@ export function SettingsSheet({ w, space, focus, player, announcements, laivoxAc
   }
 
   const tabs = [
-    { id: 'voice', label: t('语音与制作') },
+    { id: 'platforms', label: t('平台与 Key') },
+    { id: 'production', label: t('制作与声音') },
     { id: 'general', label: t('常规') },
-    { id: 'storage', label: t('存储') },
-    { id: 'about', label: t('帮助'), dot: hasAnnouncements },
+    { id: 'system', label: t('存储与帮助'), dot: hasAnnouncements },
   ]
 
   return <div ref={root} className="lv-settings-shell">
@@ -969,8 +1127,9 @@ export function SettingsSheet({ w, space, focus, player, announcements, laivoxAc
             aria-selected={selected}
             className={'lv-settings-tab' + (selected ? ' is-active' : '')}
             onClick={() => {
-              if (tab.id !== 'voice') previewChannel()?.cancelPrefix('custom-test:')
-              if (tab.id === 'storage') setStorageMounted(true)
+              if (tab.id !== 'platforms') previewChannel()?.cancelPrefix('custom-test:')
+              if (tab.id === 'production') setProductionMounted(true)
+              if (tab.id === 'system') setSystemMounted(true)
               setActiveTab(tab.id)
             }}
           >
@@ -982,11 +1141,25 @@ export function SettingsSheet({ w, space, focus, player, announcements, laivoxAc
     </div>
 
     <div className="lv-settings-scroll">
-      <div role="tabpanel" hidden={activeTab !== 'voice'} className="lv-settings-tabpanel">
-        <Production options={w.options} choose={w.chooseOptions} engines={w.engines} models={w.models} reloadModels={w.reloadModels} busy={w.busy} openVoices={openVoices} newBookEngine={w.settings?.values?.engine}/>
-        <LaivoxCardGate active={laivoxActive} focus={focus} keyInfo={w.keyInfo} packHref={w.packLink} packRequest={w.packRequest} packIdentity={w.packIdentity} reloadKey={w.reloadKey} onStatusLoaded={w.updateLaivoxCapabilities} decide={w.decide} values={values} save={w.saveSetting}/>
-        <h3 className="lv-settings-group-title">{t('其他语音平台与音频微调')}</h3>
+      <div role="tabpanel" hidden={activeTab !== 'platforms'} className="lv-settings-tabpanel">
+        <LaivoxCardGate focus={focus} keyInfo={w.keyInfo} packHref={w.packLink} packRequest={w.packRequest} packIdentity={w.packIdentity} reloadKey={w.reloadKey} onStatusLoaded={handleLaivoxStatusLoaded} onStatusStateChange={handleLaivoxStatusStateChange} decide={w.decide}/>
         <CustomEnginesCard values={values} adoptSettings={w.adoptSettings} reloadEngines={w.reloadEngines} notify={w.flashNotice} decide={w.decide} onOpenEditor={openCustomEditor}/>
+      </div>
+
+      <div role="tabpanel" hidden={activeTab !== 'production'} className="lv-settings-tabpanel">
+        <Production options={w.options} choose={w.chooseOptions} engines={w.engines} models={w.models} reloadModels={w.reloadModels} busy={w.busy} openVoices={openVoices} newBookEngine={w.settings?.values?.engine}/>
+        {productionMounted && configured && !laivoxUpdatingKey && (
+          laivoxKeyInvalid ? <section className="lv-card lv-laivox-narrator-card">
+            <CardHead id="lv-laivox-narrator" icon="Mic" title={t('默认朗读／旁白音色')} badge={t('Key 已失效')} badgeTone="warn"/>
+            <small>{t('LaiVox Key 已失效，请先在「平台与 Key」更新 Key 后再设置默认旁白音色。')}</small>
+            <div className="lv-inline">
+              <button type="button" className="lv-subtle" onClick={() => handleGuideJump('laivox')}>{t('前往平台与 Key')}</button>
+            </div>
+          </section> : narratorAccountId ? <section className="lv-card lv-laivox-narrator-card">
+            <CardHead id="lv-laivox-narrator" icon="Mic" title={t('默认朗读／旁白音色')} badge="LaiVox"/>
+            <NarratorDefault hideLabel key={narratorAccountId + ':' + (w.keyInfo?.masked ?? '')} account={narratorAccountId} values={values} save={w.saveSetting}/>
+          </section> : null
+        )}
         <AudioDspCard values={values} save={w.saveSetting} expanded={dspExpanded} onToggle={() => setDspExpanded(v => !v)}/>
       </div>
 
@@ -997,13 +1170,11 @@ export function SettingsSheet({ w, space, focus, player, announcements, laivoxAc
         <Conversation values={values} save={w.saveSetting}/>
       </div>
 
-      <div role="tabpanel" hidden={activeTab !== 'storage'} className="lv-settings-tabpanel">
-        {storageMounted && <Storage values={values} save={w.saveSetting} space={space} compact={w.compact} decide={w.decide} changed={w.refreshShelf}/>}
-      </div>
-
-      <div role="tabpanel" hidden={activeTab !== 'about'} className="lv-settings-tabpanel">
+      <div role="tabpanel" hidden={activeTab !== 'system'} className="lv-settings-tabpanel">
         <AnnouncementsCard items={announcements?.visible ?? []} now={announcements?.now ?? Date.now()} enabled={laivoxActive}/>
+        {systemMounted && <Storage values={values} save={w.saveSetting} space={space} compact={w.compact} decide={w.decide} changed={w.refreshShelf}/>}
         <QuickGuideCard onJump={handleGuideJump}/>
+        {showQQ && <LaivoxSupportCard qqContact={laivoxStatus.qqContact}/>}
         <AboutUpdate keyInfo={w.keyInfo}/>
       </div>
     </div>

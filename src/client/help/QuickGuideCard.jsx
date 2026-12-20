@@ -88,7 +88,7 @@ export function QuickGuideCard({ onJump }) {
         <summary>{t('6. 常见问题与空间清理')}</summary>
         <div className="lv-guide-body">
           <p>{t('首次播放通常需要 1 到 2 秒缓冲；Edge 语音不响应手写语气属于引擎能力限制，需换用 LaiVox 或支持语气指令的第三方平台。')}</p>
-          <p>{t('对话产生的音频默认 7 天未听自动清理；可在「存储」调节音频上限、缩短保留期或一键清理旧版淘汰音频。')}</p>
+          <p>{t('对话产生的音频默认 7 天未听自动清理；可在「存储与帮助」调节音频上限、缩短保留期或一键清理旧版淘汰音频。')}</p>
           {onJump && <button type="button" className="lv-subtle" onClick={() => onJump('storage')}>{t('查看存储与清理')}</button>}
         </div>
       </details>

@@ -1,6 +1,6 @@
 {
   "name": "dsh-laivox-tts",
-  "version": "0.9.3",
+  "version": "0.9.4",
   "private": false,
   "description": "多角色有声剧配音工作台：导入 TXT/EPUB/PDF/MD/DOCX，支持 AI 编剧、云端精编与编导台逐句精修；单书多引擎混配，内置 Edge 开箱即用，支持 LaiVox 拟人配音与小米 MiMo、Breeze Blue、百炼、硅基流动、MiniMax、ElevenLabs、Fish Audio 等 7+ 第三方及本地 TTS，含分轨导出、对话朗读与 AI 排队建书。",
   "keywords": [

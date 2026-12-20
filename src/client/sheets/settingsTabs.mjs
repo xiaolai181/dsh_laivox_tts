@@ -1,25 +1,25 @@
 import { DEFAULT_LOUDNESS_TARGET } from '../../domain/production.mjs'
 
-export const SETTINGS_TABS = ['voice', 'general', 'storage', 'about']
+export const SETTINGS_TABS = ['platforms', 'production', 'general', 'system']
 
 const TAB_BY_FOCUS = {
-  models: 'voice',
-  laivox: 'voice',
-  'custom-engines': 'voice',
-  'audio-dsp': 'voice',
+  laivox: 'platforms',
+  'custom-engines': 'platforms',
+  models: 'production',
+  'audio-dsp': 'production',
   appearance: 'general',
   listening: 'general',
   speech: 'general',
   conversation: 'general',
-  storage: 'storage',
-  announcements: 'about',
-  guide: 'about',
-  about: 'about',
+  storage: 'system',
+  announcements: 'system',
+  guide: 'system',
+  about: 'system',
 }
 
 export function resolveSettingsTab(focus) {
-  if (typeof focus !== 'string' || !focus) return 'voice'
-  return TAB_BY_FOCUS[focus] ?? 'voice'
+  if (typeof focus !== 'string' || !focus) return 'platforms'
+  return TAB_BY_FOCUS[focus] ?? 'platforms'
 }
 
 export function summarizeAudioDsp(rawDsp) {
