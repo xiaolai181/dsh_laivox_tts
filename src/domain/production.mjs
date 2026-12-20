@@ -1,4 +1,4 @@
-import { SEGMENT_VERSION, segmentVersion, segmentChapter, sourceLines } from './segment.mjs'
+import { SEGMENT_VERSION, isAnnotationSegmentVersion, segmentVersion, segmentChapter, sourceLines } from './segment.mjs'
 import { normalizeInstruct } from './voice-direction.mjs'
 import { SCRIPT_VERSION, uncoveredSpeakable } from './script-lines.mjs'
 import { stripSpeakerPrefix } from './spoken-text.mjs'
@@ -218,7 +218,7 @@ export function validateProductionPatch(current, value, roles, complete = true, 
   if (!Array.isArray(removed) || removed.some(id => !Number.isInteger(id) || id < 0 || id >= count) ||
       !annotations || typeof annotations !== 'object' || Array.isArray(annotations)) throw new Error('INVALID_INPUT')
   const version = value.version ?? segmentVersion(current.editorial)
-  if (![1, SEGMENT_VERSION].includes(version) || version !== segmentVersion(current.editorial)) throw new Error('INVALID_INPUT')
+  if (!isAnnotationSegmentVersion(version) || version !== segmentVersion(current.editorial)) throw new Error('INVALID_INPUT')
   const segments = segmentChapter(current.text, removed, version)
   const known = new Set([narrator.id, ...roles.map(role => role.id)])
   const checked = {}

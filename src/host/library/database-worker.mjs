@@ -1515,7 +1515,7 @@ const estimateChapter = db.prepare(`SELECT c.id,c.book,c.text,c.characters,c.rev
   FROM chapters c JOIN books b ON b.id=c.book WHERE c.id=?`)
 const estimateRoles = db.prepare('SELECT id FROM roles WHERE book=?')
 
-function estimateGroup({ ids, input, cleanWindow, castWindow, extract, extractChars }) {
+function estimateGroup({ ids, input, cleanWindow, castWindow, version, extract, extractChars }) {
   if (!Array.isArray(ids) || !ids.length || ids.length > 16) throw fault('INVALID_INPUT')
   const books = new Map()
   const currentSettings = settings().values
@@ -1531,7 +1531,7 @@ function estimateGroup({ ids, input, cleanWindow, castWindow, extract, extractCh
     const provisional = spec.clean && spec.cast
     const removed = spec.clean ? [] : (spec.reuse || spec.purpose === 'cast' ? editorial?.removed ?? [] : [])
     const counts = spec.clean || spec.cast
-      ? countAiBatches({ text: row.text, removed, clean: spec.clean, cast: spec.cast, cleanWindow, castWindow, version: SEGMENT_VERSION, extract: extract === true && Boolean(spec.cast), extractChars: Number.isFinite(extractChars) ? extractChars : extractWindowChars({}) })
+      ? countAiBatches({ text: row.text, removed, clean: spec.clean, cast: spec.cast, cleanWindow, castWindow, version: Number.isSafeInteger(version) ? version : SEGMENT_VERSION, extract: extract === true && Boolean(spec.cast), extractChars: Number.isFinite(extractChars) ? extractChars : extractWindowChars({}) })
       : { clean: 0, cast: 0, requests: 0 }
     return {
       id: row.id, rev: row.rev, rolesRev: row.rolesRev, editorialResultJob: editorial?.resultJob ?? null,

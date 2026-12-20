@@ -1,7 +1,8 @@
 import { engineCostIdentity } from './cost-plan.mjs'
 import { createHash } from 'node:crypto'
 import { BUILTIN_MANIFESTS, normalizeManifest } from '../domain/engine-caps.mjs'
-import { isSeparator, sourceLines, segmentChapter, segmentVersion, SEGMENT_VERSION } from '../domain/segment.mjs'
+import { isSeparator, sourceLines, segmentChapter, segmentVersion, SEGMENT_VERSION, SEGMENT_VERSION_CAST } from '../domain/segment.mjs'
+import { stripSpeakerPrefix } from '../domain/spoken-text.mjs'
 import { normalizeInstruct } from '../domain/voice-direction.mjs'
 import { applyPronunciation } from '../domain/pronunciation.mjs'
 import { CAST_SEGMENTS, CAST_WINDOW, CLEAN_WINDOW, ROSTER_OUTPUT_CEILING, extractOutputLimit, extractWindowChars } from '../domain/ai.mjs'
@@ -105,16 +106,135 @@ export async function resolvePluginModel(llm, selection, signal) {
   return { ...model, reasoningEffort: requested ?? (available('off') ? 'off' : undefined) }
 }
 
-function decodeReply(text) {
-  const trimmed = text.trim().replace(/^<think>[\s\S]*?<\/think>\s*/iu, '')
+export const REPLY_RECOVERY = Symbol('replyRecovery')
+
+function tagRecovery(value, mode) {
+  if (value && typeof value === 'object') {
+    Object.defineProperty(value, REPLY_RECOVERY, { value: mode, enumerable: false, configurable: true })
+  }
+  return value
+}
+
+function repairJsonSyntax(raw) {
+  // Escape bare newlines and likely unescaped ASCII quotes inside JSON string values.
+  let out = ''
+  let inString = false
+  let escaped = false
+  for (let i = 0; i < raw.length; i++) {
+    const ch = raw[i]
+    if (!inString) {
+      if (ch === '"') inString = true
+      out += ch
+      continue
+    }
+    if (escaped) {
+      out += ch
+      escaped = false
+      continue
+    }
+    if (ch === '\\') {
+      out += ch
+      escaped = true
+      continue
+    }
+    if (ch === '\r') { out += '\\r'; continue }
+    if (ch === '\n') { out += '\\n'; continue }
+    if (ch === '\t') { out += '\\t'; continue }
+    if (ch === '"') {
+      let j = i + 1
+      while (j < raw.length && /\s/u.test(raw[j])) j++
+      const next = raw[j]
+      if (next === undefined || next === ',' || next === '}' || next === ']' || next === ':') {
+        inString = false
+        out += ch
+      } else {
+        out += '\\"'
+      }
+      continue
+    }
+    out += ch
+  }
+  return out.replace(/,\s*([}\]])/gu, '$1')
+}
+
+function extractClosedArrayObjects(source, key) {
+  const match = new RegExp(`"${key}"\\s*:\\s*\\[`, 'u').exec(source)
+  if (!match) return []
+  const items = []
+  let i = match.index + match[0].length
+  while (i < source.length) {
+    while (i < source.length && /[\s,]/u.test(source[i])) i++
+    if (i >= source.length || source[i] === ']') break
+    if (source[i] !== '{') break
+    const start = i
+    let depth = 0
+    let inString = false
+    let escaped = false
+    let end = -1
+    for (; i < source.length; i++) {
+      const ch = source[i]
+      if (inString) {
+        if (escaped) escaped = false
+        else if (ch === '\\') escaped = true
+        else if (ch === '"') inString = false
+        continue
+      }
+      if (ch === '"') inString = true
+      else if (ch === '{') depth++
+      else if (ch === '}') {
+        depth--
+        if (depth === 0) { end = i; i++; break }
+      }
+    }
+    if (end < 0) break
+    const slice = source.slice(start, end + 1)
+    try {
+      items.push(JSON.parse(slice))
+    } catch {
+      try { items.push(JSON.parse(repairJsonSyntax(slice))) }
+      catch { /* Skip a single corrupted element and keep earlier valid objects. */ }
+    }
+  }
+  return items
+}
+
+function salvageTruncatedJson(body) {
+  if (!/"items"\s*:\s*\[/u.test(body)) return null
+  const roles = extractClosedArrayObjects(body, 'roles')
+  const items = extractClosedArrayObjects(body, 'items')
+  if (!items.length) return null
+  return tagRecovery({ roles, items }, 'truncated_salvaged')
+}
+
+export function decodeReplyResilient(text) {
+  const trimmed = String(text ?? '').trim().replace(/^<think>[\s\S]*?<\/think>\s*/iu, '')
   try { return JSON.parse(trimmed) }
   catch { /* Some adapters leave Markdown fences or a short preface around the JSON. */ }
   const wrapped = trimmed.match(/\x60{3}(?:json)?\s*([\s\S]*?)\x60{3}/iu)
   const body = wrapped?.[1] ?? trimmed
   const first = body.indexOf('{')
   const last = body.lastIndexOf('}')
-  try { return JSON.parse(first >= 0 && last > first ? body.slice(first, last + 1) : body) }
-  catch { throw new Error('MODEL_OUTPUT_INVALID') }
+  const candidate = first >= 0 && last > first ? body.slice(first, last + 1) : body
+  try { return JSON.parse(candidate) }
+  catch { /* Attempt lightweight syntax repair before falling back to salvage. */ }
+  try { return tagRecovery(JSON.parse(repairJsonSyntax(candidate)), 'json_fixed') }
+  catch { /* Try salvaging completed role/item objects from truncated output. */ }
+  const salvaged = salvageTruncatedJson(first >= 0 ? body.slice(first) : body)
+  if (salvaged) return salvaged
+  throw new Error('MODEL_OUTPUT_INVALID')
+}
+
+function decodeReply(text) {
+  return decodeReplyResilient(text)
+}
+
+function temperatureUnsupportedError(error) {
+  if (!error) return false
+  const status = error.status ?? error.failure?.status
+  const detail = [error.message, error.detail, error.failure?.message, error.cause?.message]
+    .filter(value => typeof value === 'string')
+    .join(' ')
+  return (status === 400 || status === 422 || /invalid.*param|unsupported/iu.test(detail)) && /temperature/iu.test(detail)
 }
 
 // A request may stream for a while on large batches, so the limit is on
@@ -122,18 +242,42 @@ function decodeReply(text) {
 // ceiling still bounds a stream that trickles forever.
 export { MODEL_IDLE_MS, MODEL_TOTAL_MS }
 
-async function ask(llm, selection, system, payload, signal, outputLimit = 4096, { idleMs = MODEL_IDLE_MS, totalMs = MODEL_TOTAL_MS, onUsage, gate } = {}) {
+async function ask(llm, selection, system, payload, signal, outputLimit = 4096, { idleMs = MODEL_IDLE_MS, totalMs = MODEL_TOTAL_MS, onUsage, gate, temperature = 0 } = {}) {
   signal.throwIfAborted()
   const { provider, model, reasoningEffort, maxTokens } = selection
   const messages = [{ role: 'user', content: [{ type: 'text', text: JSON.stringify(payload) }] }]
-  const text = await readModelStream({
+  let rejectedTemp = false
+  const invoke = useTemp => readModelStream({
     provider, signal, idleMs, totalMs, onUsage, gate,
-    open: requestSignal => llm.stream({
-      provider, model, reasoningEffort, system, messages, signal: requestSignal,
-      maxTokens: Math.min(outputLimit, maxTokens || outputLimit),
-    }),
+    open: async function* (requestSignal) {
+      try {
+        for await (const event of llm.stream({
+          provider, model, reasoningEffort, system, messages, signal: requestSignal,
+          maxTokens: Math.min(outputLimit, maxTokens || outputLimit),
+          ...(useTemp && temperature !== undefined && temperature !== null ? { temperature } : {}),
+        })) {
+          if (useTemp && event?.type === 'finish' && event.reason?.kind === 'error' && temperatureUnsupportedError(event.reason.failure)) {
+            rejectedTemp = true
+          }
+          yield event
+        }
+      } catch (err) {
+        if (useTemp && temperatureUnsupportedError(err)) rejectedTemp = true
+        throw err
+      }
+    },
   })
-  return decodeReply(text)
+  let text
+  try {
+    text = await invoke(true)
+  } catch (error) {
+    if (rejectedTemp && temperature !== undefined && temperature !== null) {
+      text = await invoke(false)
+    } else {
+      throw error
+    }
+  }
+  return decodeReplyResilient(text)
 }
 
 function noteAttempt(progress, attempt) {
@@ -319,6 +463,34 @@ export function plainSegments(chapter, spec, version) {
  * Allows callers to inject an alternative `ScriptwriterProvider` into
  * `createEditorialService(llm, library, { scriptwriter })` without altering prompts or storage.
  */
+function bisectWindowText(text) {
+  const body = String(text ?? '')
+  const chars = [...body]
+  const total = chars.length
+  if (total <= 1) return [body]
+  const mid = Math.floor(total / 2)
+  let best = -1
+  let bestDist = Infinity
+  for (let i = 1; i < total; i++) {
+    const ch = chars[i - 1]
+    if (ch === '\n' || /[。！？!?]/u.test(ch)) {
+      const dist = Math.abs(i - mid)
+      if (dist < bestDist) { bestDist = dist; best = i }
+    }
+  }
+  if (best < 0) {
+    for (let i = 1; i < total; i++) {
+      if (/[，、；,;\s]/u.test(chars[i - 1])) {
+        const dist = Math.abs(i - mid)
+        if (dist < bestDist) { bestDist = dist; best = i }
+      }
+    }
+  }
+  if (best < 0) best = mid
+  const cut = chars.slice(0, best).join('').length
+  return [body.slice(0, cut), body.slice(cut)].filter(Boolean)
+}
+
 export function createBuiltinLightScriptwriter({ extractChars = null } = {}) {
   return {
     id: 'builtin',
@@ -394,9 +566,8 @@ export function createBuiltinLightScriptwriter({ extractChars = null } = {}) {
         if (item.state === 'done') continue
         if (beforeNext) await beforeNext()
         signal.throwIfAborted()
-        const nested = progress.windows.some(row => row !== item && row.state === 'done' && row.start <= item.start && row.end >= item.end)
         const sliceRoles = await library.roles(chapter.book)
-        const local = nested ? narrationSlice(item.text, item.start, sliceRoles) : null
+        const local = narrationSlice(item.text, item.start, sliceRoles)
         if (local == null && !Array.isArray(item.roster)) {
           try {
             item.roster = await extractRoster(item.text, item.start, [NARRATOR, ...sliceRoles], (prompt, payload) => request(prompt, payload, index, { phase: 'roster', limit: Math.min(ROSTER_OUTPUT_CEILING, extractOutputLimit(resolvedSelection)) }))
@@ -420,18 +591,27 @@ export function createBuiltinLightScriptwriter({ extractChars = null } = {}) {
         const knownIds = new Set(known.map(role => role.id))
         const output = local != null ? { lines: local, roles: [], truncated: false } : await extractWindow(item.text, item.start, known, context, (prompt, payload) => request(prompt, payload, index), withSeed(paletteFrom(progress.cast, known), progress.seed, knownIds), [NARRATOR, ...allRoles], roster)
         if (output.truncated) {
-          if ((item.splits ?? 0) >= 1) {
+          if ((item.splits ?? 0) >= 2) {
             item.state = 'gap'
           } else {
-            const halves = splitOversized(item.text, Math.max(1, Math.ceil([...item.text].length / 2)))
-            let offset = 0
-            const children = halves.map(piece => {
-              const start = item.start + offset
-              offset += piece.length
-              return { start, end: start + piece.length, text: piece, state: 'pending', splits: (item.splits ?? 0) + 1 }
-            })
-            progress.windows.splice(index, 1, ...children)
-            index -= 1
+            const halves = bisectWindowText(item.text)
+            if (halves.length < 2) {
+              item.state = 'gap'
+            } else {
+              let offset = 0
+              const inheritedRoster = Array.isArray(item.roster) ? item.roster.map(entry => ({ ...entry })) : undefined
+              const children = halves.map(piece => {
+                const start = item.start + offset
+                offset += piece.length
+                return {
+                  start, end: start + piece.length, text: piece, state: 'pending',
+                  splits: (item.splits ?? 0) + 1,
+                  ...(inheritedRoster ? { roster: inheritedRoster } : {}),
+                }
+              })
+              progress.windows.splice(index, 1, ...children)
+              index -= 1
+            }
           }
           await save()
           continue
@@ -490,6 +670,44 @@ export function createBuiltinLightScriptwriter({ extractChars = null } = {}) {
         },
       }
     },
+  }
+}
+
+const outerQuotePairs = { '「': '」', '『': '』', '“': '”', '"': '"' }
+
+export function segmentToScriptLine(segment, note, roleName = '') {
+  const source = String(segment?.text ?? '')
+  const roleId = note?.roleId ?? 'narrator'
+  let content = source
+  if (roleId !== NARRATOR.id) {
+    const stripped = stripSpeakerPrefix(content, roleName)
+    if (stripped.stripped && stripped.text.trim()) content = stripped.text
+    const chars = [...content.trim()]
+    const closer = chars.length >= 2 ? outerQuotePairs[chars[0]] : null
+    if (closer && chars.at(-1) === closer) {
+      const inner = chars.slice(1, -1).join('').trim()
+      if (inner) content = inner
+    }
+  } else {
+    const trimmed = content.replace(/^[「」『』“”"\s]+/u, '').replace(/[「」『』“”"\s]+$/u, '').trim()
+    if (trimmed) content = trimmed
+  }
+  if (!content.trim()) content = source
+  const emotion = EMOTIONS.includes(note?.emotion) ? note.emotion : 'neutral'
+  const intensity = emotion === 'neutral' ? 0 : ([0, 1, 2].includes(note?.intensity) ? note.intensity : 1)
+  const instruct = normalizeInstruct(note?.instruct)
+  return {
+    id: segment.id,
+    line: segment.line,
+    start: segment.start,
+    end: segment.end,
+    roleId,
+    emotion,
+    intensity,
+    ...(instruct ? { instruct } : {}),
+    source,
+    content,
+    ...(note?.autoFilledGap ? { autoFilledGap: true } : {}),
   }
 }
 
@@ -594,8 +812,101 @@ export function createEditorialService(llm, library, {
       let scriptLines = null
       let keptOmitted = []
       let cloudChapterMentions = undefined
-      if (spec.cast && EXTRACT_SCRIPT && progress.script === 'extract-v1') {
-        const activeScriptwriter = scriptwriter ?? cloudProvider
+      const activeScriptwriter = scriptwriter ?? cloudProvider
+      const isSegmentIdV4 = spec.cast && !activeScriptwriter && !isCloud && progress.script === 'segment-id-v4'
+      if (isSegmentIdV4) {
+        progress.script = 'segment-id-v4'
+        progress.speakText = 'extract-v1'
+        progress.segmentVersion = SEGMENT_VERSION_CAST
+        const castSegments = segmentChapter(chapter.text, removed, SEGMENT_VERSION_CAST)
+        if (!castSegments.length) throw new Error('CHAPTER_EMPTY')
+        progress.castWindow ??= progress.cast?.length ? LEGACY_CAST_WINDOW
+          : { chars: castWindow.chars, segments: castSegmentsFor(spec.selection, castWindow.segments) }
+        const groups = windows(castSegments, progress.castWindow.chars, progress.castWindow.segments)
+        progress.cast ??= []
+        progress.castTotal = groups.length
+        progress.castDone = progress.cast.length
+        progress.stage = 'scripting'
+        progress.stageStartedAt = Date.now()
+        await save()
+        signal.throwIfAborted()
+        await library.addRoles(chapter.book, [NARRATOR])
+        await rememberSeed(library, chapter, progress, save)
+        if (onCastBatch && progress.cast.length) {
+          await onCastBatch(partsFromLines(progress.cast.flat().sort((a, b) => a.start - b.start || a.id - b.id), chapter.text))
+        }
+        for (let index = progress.cast.length; index < groups.length; index++) {
+          if (beforeNext) await beforeNext()
+          signal.throwIfAborted()
+          const group = groups[index]
+          const allRoles = await library.roles(chapter.book)
+          const pinned = new Set()
+          for (const batch of progress.cast) for (const item of batch ?? []) if (item?.roleId && item.roleId !== NARRATOR.id) pinned.add(item.roleId)
+          const known = [NARRATOR, ...hintRoles(allRoles, chapter.text, pinned)]
+          const names = new Map(allRoles.map(role => [role.id, role.name]))
+          names.set(NARRATOR.id, NARRATOR.name)
+          const previousNotes = progress.cast[index - 1] ?? []
+          const context = previousNotes.slice(-2).map(note => ({
+            text: note.source ?? '', roleName: names.get(note?.roleId) ?? '',
+          }))
+          const spoken = group.filter(part => !isSeparator(part.text))
+          signal.throwIfAborted()
+          const request = async (prompt, payload) => {
+            assertModelProviderReady(spec.selection?.provider, gate)
+            progress.aiRequests = (progress.aiRequests ?? 0) + 1
+            progress.aiChars = (progress.aiChars ?? 0)
+              + (payload?.segments ?? []).reduce((total, segment) => total + (segment.text?.length ?? 0), 0)
+            progress.aiDispatch = { phase: 'cast', index, provider: spec.selection?.provider ?? null }
+            await save()
+            signal.throwIfAborted()
+            const started = Date.now()
+            let seen
+            const options = { ...requestOptions, onUsage: usage => { seen = normalizeModelUsage(usage) } }
+            try {
+              const value = await ask(llm, spec.selection, prompt, payload, signal, castOutputLimit(spec.selection), options)
+              noteAttempt(progress, { phase: 'cast', batch: index, model: modelLabel(spec.selection), count: progress.aiRequests, ms: Date.now() - started, reason: 'stop', usage: seen })
+              return value
+            } catch (error) {
+              noteAttempt(progress, { phase: 'cast', batch: index, model: modelLabel(spec.selection), count: progress.aiRequests, ms: Date.now() - started, reason: error?.message, interrupted: signal.aborted, usage: seen })
+              throw error
+            }
+          }
+          const knownIds = new Set(known.map(role => role.id))
+          const palette = withSeed(paletteFrom(progress.cast, known), progress.seed, knownIds)
+          const output = spoken.length
+            ? await recoverCastBatch(spoken, known, context, request, palette, [NARRATOR, ...allRoles], { maxRepairs: 2, fillMissing: true })
+            : { items: [], roles: [], filledGaps: 0 }
+          const priorNarration = progress.cast.flat().filter(item => item?.roleId === NARRATOR.id && item.instruct).map(item => item.instruct)
+          output.items = alignNarrationInstruct(output.items, priorNarration)
+          signal.throwIfAborted()
+          if (output.roles.length) await library.addRoles(chapter.book, output.roles)
+          const updatedNames = new Map(names)
+          for (const role of output.roles) updatedNames.set(role.id, role.name)
+          const noteById = new Map(output.items.map(item => [item.id, item]))
+          const batchLines = spoken.map(segment => {
+            const note = noteById.get(segment.id)
+            return segmentToScriptLine(segment, note, updatedNames.get(note?.roleId) ?? '')
+          })
+          progress.cast.push(batchLines)
+          progress.castDone = progress.cast.length
+          progress.localFilledGaps = (progress.localFilledGaps ?? 0) + (output.filledGaps ?? 0)
+          progress.extractLines = progress.cast.flat().map(line => ({
+            start: line.start, end: line.end, roleId: line.roleId, emotion: line.emotion,
+            ...(line.instruct ? { instruct: line.instruct } : {}),
+          }))
+          delete progress.aiDispatch
+          await save()
+          if (onCastBatch) await onCastBatch(partsFromLines(progress.cast.flat().sort((a, b) => a.start - b.start || a.id - b.id), chapter.text))
+        }
+        if (beforeNext) await beforeNext()
+        scriptLines = progress.cast.flat().sort((a, b) => a.start - b.start || a.id - b.id)
+        progress.gaps = []
+        progress.localFilledGaps = scriptLines.filter(line => line.autoFilledGap).length
+        annotations = Object.fromEntries(scriptLines.map(line => [line.id, {
+          id: line.id, roleId: line.roleId, emotion: line.emotion, intensity: line.intensity,
+          ...(line.instruct ? { instruct: line.instruct } : {}),
+        }]))
+      } else if (spec.cast && EXTRACT_SCRIPT && progress.script === 'extract-v1') {
         if (!activeScriptwriter) {
           const result = await builtinScriptwriter.script({
             chapter,

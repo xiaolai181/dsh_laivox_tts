@@ -184,7 +184,18 @@ export function ProductionLive({ chapter, operation, player, listenFrom, collaps
   picker.current = pick
   const alertAction = operation.state === 'paused' && operation.error ? pauseActionSpec(operation.laivoxPause, packPage) : null
   const canSwitchLocal = (operation.error === 'DSH_AI_DISABLED' || operation.error === 'LAIVOX_AI_REFUND_PENDING') && typeof onSwitchEditorialLocal === 'function'
-  const errorDetailText = [operation.error ? '[' + operation.error + ']' : '', typeof operation.errorDetail === 'string' ? operation.errorDetail.trim() : ''].filter(Boolean).join('\n')
+  const uncertainLine = operation.uncertain && typeof operation.uncertain === 'object'
+    ? [
+        operation.uncertain.engine ? `engine=${operation.uncertain.engine}` : '',
+        operation.uncertain.partId !== undefined ? `part=${operation.uncertain.partId}` : '',
+        operation.uncertain.code ? `code=${operation.uncertain.code}` : '',
+      ].filter(Boolean).join(' ')
+    : ''
+  const errorDetailText = [
+    operation.error ? '[' + operation.error + ']' : '',
+    uncertainLine,
+    typeof operation.errorDetail === 'string' ? operation.errorDetail.trim() : '',
+  ].filter(Boolean).join('\n')
   const stageStartedAt = operation.stageStartedAt ?? live.stageStartedAt ?? null
   return <section className="lv-live" aria-label={t("制作现场")} data-paused={operation.state === 'paused' || undefined} data-queued={operation.state === 'queued' || undefined} data-phase={phaseKey}>
     <header className="lv-live-head">

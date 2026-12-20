@@ -58,7 +58,60 @@ export function extractSourceWindows(text, removed = [], limit = extractWindowCh
     }
   }
   flush()
+  // Balance a tiny trailing window by merging and splitting the last two windows
+  // near their midpoint when neither carries deletion masks and the balanced size
+  // stays within the soft ceiling.
+  if (windows.length >= 2) {
+    const prev = windows[windows.length - 2]
+    const last = windows[windows.length - 1]
+    const tailThreshold = Math.min(400, Math.floor(limit * 0.2))
+    const softCap = Math.min(3150, Math.floor(limit * 1.12))
+    const lastSize = [...last.text].length
+    const prevSize = [...prev.text].length
+    const between = body.slice(prev.end, last.start)
+    if (lastSize < tailThreshold && prev.end <= last.start && !between.trim()) {
+      const combined = body.slice(prev.start, last.end)
+      const totalSize = [...combined].length
+      const half = Math.ceil(totalSize / 2)
+      if (half <= softCap && prevSize + lastSize <= softCap * 2) {
+        const cut = findBisectCut(combined, half)
+        if (cut > 0 && cut < combined.length) {
+          const left = { start: prev.start, end: prev.start + cut, text: combined.slice(0, cut) }
+          const right = { start: prev.start + cut, end: last.end, text: combined.slice(cut) }
+          if ([...left.text].length <= softCap && [...right.text].length <= softCap) {
+            windows.splice(windows.length - 2, 2, left, right)
+          }
+        }
+      }
+    }
+  }
   return windows
+}
+
+function findBisectCut(text, targetChars) {
+  const chars = [...text]
+  const total = chars.length
+  if (total <= 1) return text.length
+  const mid = Math.min(total - 1, Math.max(1, targetChars || Math.floor(total / 2)))
+  let best = -1
+  let bestDist = Infinity
+  for (let i = 1; i < total; i++) {
+    const prev = chars[i - 1]
+    if (prev === '\n' || /[。！？!?]/u.test(prev)) {
+      const dist = Math.abs(i - mid)
+      if (dist < bestDist) { bestDist = dist; best = i }
+    }
+  }
+  if (best < 0) {
+    for (let i = 1; i < total; i++) {
+      if (/[，、；,;\s]/u.test(chars[i - 1])) {
+        const dist = Math.abs(i - mid)
+        if (dist < bestDist) { bestDist = dist; best = i }
+      }
+    }
+  }
+  if (best < 0) best = mid
+  return chars.slice(0, best).join('').length
 }
 
 // About 25-35 output tokens per compact item; smaller budgets get fewer segments.

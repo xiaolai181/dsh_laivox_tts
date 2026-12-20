@@ -40,6 +40,7 @@ export const messages = {
   LAIVOX_AI_UNAVAILABLE: 'LaiVox 云端精编服务暂不可用，请稍后重试或改用本地基础分角。',
   CONFIRMATION_REQUIRED: '本次操作可能产生朗读或模型用量，请先确认后再开始。',
   UNCERTAIN_RESULT: '上次请求结果尚未确认，请在任务列表核对、跳过或确认重做，避免重复产生费用。',
+  SIBLING_FAILED: '其他通道发生错误，本次任务已中止。',
   TERMS_REQUIRED: '请先阅读并同意当前协议后再继续。',
   LAIVOX_STATUS_UNKNOWN: '暂时无法确认朗读额度，请重试。',
   SPEAKER_REVIEW_UNAVAILABLE: '当前账号暂不支持云端说话人复核，开通会员或 AI 精编包后可用。',

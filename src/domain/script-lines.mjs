@@ -4,9 +4,9 @@ import { stripSpeakerPrefix } from './spoken-text.mjs'
 export const EXTRACT_SCRIPT = true
 export const SCRIPT_VERSION = 3
 
-const openers = { '「': '」', '『': '』', '“': '”' }
-const bareName = /^[^\s，。！？；：、]{1,6}$/u
-const bareSpeakerTag = /^[^\s，。！？；：、]{1,6}[：:]$/u
+const openers = { '「': '」', '『': '』', '“': '”', '"': '"' }
+const bareName = /^[^\s，。！？；：、]{1,12}$/u
+const bareSpeakerTag = /^[^\s，。！？；：、]{1,12}[：:]$/u
 const spokenAttribution = /[说問问答道喊叫答叹嘆]/u
 
 // A chat label such as "林夏：" is not spoken. "他说：" still is: it names how the line was said.
@@ -19,12 +19,21 @@ function foldIndex(text) {
   const chars = []
   const map = []
   let utf16 = 0
-  for (const ch of String(text ?? '')) {
+  const source = String(text ?? '')
+  for (const ch of source) {
     const width = ch.length
     for (const piece of ch.normalize('NFKC')) {
       if (/\s/u.test(piece)) continue
-      chars.push(piece)
-      for (let u = 0; u < piece.length; u += 1) map.push({ start: utf16, end: utf16 + width })
+      const normalized = piece === '…' ? '.' : (piece === '—' || piece === '―' || piece === '–' ? '-' : (piece === '“' || piece === '”' ? '"' : piece))
+      // Collapse consecutive ellipsis dots and em/en dashes so "……" matches "..."
+      // and "——" matches "--" while extending the last span's UTF-16 end.
+      const prev = chars.at(-1)
+      if ((normalized === '.' && prev === '.') || (normalized === '-' && prev === '-')) {
+        map[map.length - 1].end = utf16 + width
+        continue
+      }
+      chars.push(normalized)
+      for (let u = 0; u < normalized.length; u += 1) map.push({ start: utf16, end: utf16 + width })
     }
     utf16 += width
   }
@@ -97,9 +106,20 @@ function spokenOf(source, roleName) {
   return text
 }
 
-// Locate one claimed sentence inside a contiguous source window.
-// `cursor` is an original offset; repeated short lines are taken in order.
-export function alignLine(windowText, windowStart, claimedAnchor, claimedContent, roleName, occupied = [], cursor = 0) {
+function hasQuoteBoundary(body, start, end) {
+  const before = start > 0 ? body[start - 1] : ''
+  const after = end < body.length ? body[end] : ''
+  return Boolean(openers[before] && after === openers[before])
+}
+
+function isFullUtteranceBoundary(body, start, end) {
+  if (hasQuoteBoundary(body, start, end)) return true
+  if (start === 0) return true
+  const prev = body[start - 1]
+  return prev === '\n' || /[。！？!?：:；;]/u.test(prev)
+}
+
+function alignLineWithNorm(windowText, windowStart, claimedAnchor, claimedContent, roleName, occupied = [], cursor = 0) {
   const body = String(windowText ?? '')
   const wanted = fold(claimedContent)
   if (!wanted) return null
@@ -110,24 +130,61 @@ export function alignLine(windowText, windowStart, claimedAnchor, claimedContent
   while (from <= folded.length - wanted.length) {
     const at = folded.indexOf(wanted, from)
     if (at < 0) break
-    const start = map[at].start
-    const end = map[at + wanted.length - 1].end
-    const expanded = absorbPrefix(body, start, end, roleName)
-    const source = body.slice(expanded.start, expanded.end)
+    const rawStart = map[at].start
+    const rawEnd = map[at + wanted.length - 1].end
+    const expanded = absorbPrefix(body, rawStart, rawEnd, roleName)
+    let start = expanded.start
+    let end = expanded.end
+    // Absorb tight outer quotes when the model stripped them from a quoted short line.
+    if (start === rawStart && end === rawEnd && hasQuoteBoundary(body, rawStart, rawEnd)) {
+      start -= 1
+      end += 1
+    }
+    const source = body.slice(start, end)
     const content = spokenOf(source, roleName)
-    const absStart = windowStart + expanded.start
-    const absEnd = windowStart + expanded.end
-    const same = fold(claimedContent) === fold(content) || fold(claimedContent) === fold(source)
+    const absStart = windowStart + start
+    const absEnd = windowStart + end
+    const same = wanted === fold(content) || wanted === fold(source)
     if (same && absEnd > absStart && !overlaps(absStart, absEnd, occupied)) {
-      hits.push({ start: absStart, end: absEnd, source, content })
+      hits.push({
+        start: absStart,
+        end: absEnd,
+        source,
+        content,
+        quoted: hasQuoteBoundary(body, rawStart, rawEnd),
+        bounded: isFullUtteranceBoundary(body, start, end),
+      })
     }
     from = at + 1
   }
-  const pending = hits.filter(hit => hit.start >= cursor)
-  if (!pending.length) return null
-  const anchored = anchor ? pending.filter(hit => fold(hit.source).startsWith(anchor)) : []
-  const chosen = anchored.length === 1 ? anchored[0] : pending[0]
-  return { start: chosen.start, end: chosen.end, source: chosen.source, content: chosen.content, cursor: chosen.end }
+  const pick = list => {
+    const quotedPool = list.filter(hit => hit.quoted)
+    const scope = quotedPool.length ? quotedPool : list
+    const anchored = anchor ? scope.filter(hit => fold(hit.source).startsWith(anchor) || fold(hit.content).startsWith(anchor)) : []
+    const pool = anchored.length ? anchored : scope
+    const boundedPool = pool.filter(hit => hit.bounded)
+    if (boundedPool.length) return boundedPool[0]
+    return pool[0]
+  }
+  const forward = hits.filter(hit => hit.start >= cursor)
+  if (forward.length) {
+    const chosen = pick(forward)
+    return { start: chosen.start, end: chosen.end, source: chosen.source, content: chosen.content, cursor: chosen.end }
+  }
+  // Bounded local backfill for inverted attribution ("台词。"他说。): search
+  // uncovered hits before cursor without rewinding cursor.
+  const backfill = hits.filter(hit => hit.start < cursor && cursor - hit.start <= 240)
+  if (backfill.length) {
+    const chosen = pick(backfill)
+    return { start: chosen.start, end: chosen.end, source: chosen.source, content: chosen.content, cursor }
+  }
+  return null
+}
+
+// Locate one claimed sentence inside a contiguous source window.
+// `cursor` is an original offset; repeated short lines are taken in order.
+export function alignLine(windowText, windowStart, claimedAnchor, claimedContent, roleName, occupied = [], cursor = 0) {
+  return alignLineWithNorm(windowText, windowStart, claimedAnchor, claimedContent, roleName, occupied, cursor)
 }
 
 function cutUnits(text, marks) {

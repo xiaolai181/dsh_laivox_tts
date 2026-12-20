@@ -250,7 +250,7 @@ const LIVE_LIMIT = 2000
 
 export function liveProjection(job, parts) {
   const progress = job.progress ?? {}
-  const extract = progress.script === 'extract-v1'
+  const extract = progress.script === 'extract-v1' || progress.script === 'segment-id-v4'
   const flat = (progress.cast ?? []).flat().filter(Boolean)
   const items = extract && Array.isArray(progress.extractLines) && progress.extractLines.length ? progress.extractLines : flat
   const big = items.length > LIVE_LIMIT || (parts?.length ?? 0) > LIVE_LIMIT

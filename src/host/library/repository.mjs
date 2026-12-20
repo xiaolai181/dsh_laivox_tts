@@ -307,6 +307,7 @@ export async function openLibrary(root, { audioLimit: initialAudioLimit = AUDIO_
     prepareBatch: (ids, input) => command('prepareBatch', { ids, input }, 'read'),
     estimateGroup: (ids, input, windows) => command('estimateGroup', {
       ids, input, cleanWindow: windows.cleanWindow, castWindow: windows.castWindow,
+      ...(Number.isSafeInteger(windows.version) ? { version: windows.version } : {}),
       extract: windows.extract === true, extractChars: windows.extractChars,
     }, 'read'),
     async saveProduction(args) {

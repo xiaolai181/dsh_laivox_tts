@@ -21,7 +21,7 @@ const batches = (characters, window) => (characters > 0 ? Math.ceil(characters /
 // defaultMaxTokens); 8192 is the fallback when the host does not disclose it.
 // 0.45 characters per output token leaves room for the per-line JSON fields.
 export const EXTRACT_OUTPUT_CEILING = 32768
-export const EXTRACT_WINDOW_MAX = 12000
+export const EXTRACT_WINDOW_MAX = 2800
 export const ROSTER_OUTPUT_CEILING = 4096
 
 export function extractOutputLimit(selection) {
@@ -29,7 +29,7 @@ export function extractOutputLimit(selection) {
 }
 
 export function extractWindowChars(selection) {
-  return Math.min(EXTRACT_WINDOW_MAX, Math.max(1500, Math.floor(extractOutputLimit(selection) * 0.45)))
+  return Math.min(EXTRACT_WINDOW_MAX, Math.max(1500, Math.floor(extractOutputLimit(selection) * 0.40)))
 }
 
 export function estimateAiCalls({ cleanCharacters = 0, castCharacters = 0, extract = false, windowChars } = {}) {

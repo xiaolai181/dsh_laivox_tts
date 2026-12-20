@@ -1,4 +1,4 @@
-import { isSeparator, iterateChapterSegments, SEGMENT_VERSION, segmentVersion } from './segment.mjs'
+import { isAnnotationSegmentVersion, isSeparator, iterateChapterSegments, segmentVersion } from './segment.mjs'
 import { emotions } from './production.mjs'
 import { SCRIPT_VERSION, uncoveredSpeakable } from './script-lines.mjs'
 import { parseEngineId } from './engine-caps.mjs'
@@ -27,7 +27,7 @@ export function hasReusableScript(chapter, roles) {
     return saved.cast === true && Array.isArray(saved.lines) && saved.lines.length > 0 && Array.isArray(saved.removed)
       && uncoveredSpeakable(chapter.text, saved.lines, saved.removed, saved.omittedRanges).length === 0
   }
-  if (!saved?.cast || ![1, SEGMENT_VERSION].includes(segmentVersion(saved)) || !Array.isArray(saved.removed)) return false
+  if (!saved?.cast || !isAnnotationSegmentVersion(segmentVersion(saved)) || !Array.isArray(saved.removed)) return false
   const ids = new Set(['narrator', ...roles.map(role => role.id)])
   let spoken = false
   for (const { id, text } of iterateChapterSegments(chapter.text, saved.removed, segmentVersion(saved))) {

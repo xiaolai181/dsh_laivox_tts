@@ -42,7 +42,10 @@ export async function synthesizeInChunks({ text, maxChars, synthChunk, signal, c
     if (checkpoint?.commit) await checkpoint.commit()
     return concatPcm24k(pcmBuffers)
   } catch (error) {
-    if (checkpoint?.markUncertain && error?.uncertain === true) {
+    const siblingAborted = error?.siblingAbort === true
+      || error?.message === 'SIBLING_FAILED'
+      || (signal?.aborted && signal.reason?.siblingAbort === true)
+    if (checkpoint?.markUncertain && error?.uncertain === true && !siblingAborted) {
       await checkpoint.markUncertain(error)
     }
     throw error

@@ -12,6 +12,7 @@ import { LAIVOX_DEFAULT_NARRATOR, LAIVOX_PREFERENCE, narratorDefaultFor } from '
 import { setTimeout as delay } from 'node:timers/promises'
 import { edgeVoices } from './edge.mjs'
 import { scriptVariant } from './text.mjs'
+import { SEGMENT_VERSION_CAST } from '../domain/segment.mjs'
 import { chooseVoices, reopenGappedWindows, resolvePluginModel } from './editorial.mjs'
 import { allowedPartIds, allowedRanges, mergeRanges, partCovered, planComplete, speechParts } from './plan.mjs'
 import { coversChapter, keepAccepted, planPrefix } from './cast-pipeline.mjs'
@@ -429,14 +430,22 @@ export function createJobQueue({ library, editorial, llm, gatewayFor, errorCode,
     }
     const choice = spec.laivoxNarratorDefault
     const narratorDefault = gateway && (!choice?.account || choice.account === gateway.account) ? choice ?? null : null
-    const legacyCast = Array.isArray(progress.cast) && progress.cast.length > 0 && progress.script !== 'extract-v1'
-    if (EXTRACT_SCRIPT && (spec.mode === 'multi' || (spec.purpose === 'cast' && spec.mode === 'reading')) && !legacyCast && !progress.parts?.length && (spec.cast || chapter.editorial?.version === 3)) {
-      progress.script = 'extract-v1'
-      progress.speakText = 'extract-v1'
-      progress.segmentVersion = 3
-      await save()
+    const isCloudEditorial = normalizeEditorialProvider(spec.editorialProvider) === EDITORIAL_PROVIDER_CLOUD
+    const legacyCast = Array.isArray(progress.cast) && progress.cast.length > 0 && !['extract-v1', 'segment-id-v4'].includes(progress.script)
+    if (!legacyCast && !progress.parts?.length && !progress.script && (spec.mode === 'multi' || (spec.purpose === 'cast' && spec.mode === 'reading'))) {
+      if (EXTRACT_SCRIPT && !isCloudEditorial && spec.cast) {
+        progress.script = 'segment-id-v4'
+        progress.speakText = 'extract-v1'
+        progress.segmentVersion = SEGMENT_VERSION_CAST
+        await save()
+      } else if (EXTRACT_SCRIPT && (spec.cast || chapter.editorial?.version === 3)) {
+        progress.script = 'extract-v1'
+        progress.speakText = 'extract-v1'
+        progress.segmentVersion = 3
+        await save()
+      }
     }
-    if (progress.script === 'extract-v1' && progress.gaps?.length) progress.partsOpen = true
+    if ((progress.script === 'extract-v1' || progress.script === 'segment-id-v4') && progress.gaps?.length) progress.partsOpen = true
     if (CAST_SYNTHESIS_OVERLAP && normalizeEditorialProvider(spec.editorialProvider) !== EDITORIAL_PROVIDER_CLOUD
       && spec.purpose === 'generate' && spec.cast && spec.engine === 'laivox' && gateway && !mixedEarly
       && !spec.only && !spec.ranges?.length && !spec.partIds?.length && !progress.ranges?.length && !progress.partIds?.length && !progress.fill && !planComplete(progress)) {
@@ -476,7 +485,7 @@ export function createJobQueue({ library, editorial, llm, gatewayFor, errorCode,
       // Single-narrator reading ignores the cast, including any voice direction
       // left by an earlier multi-role script. speechParts keeps that order.
       const bookRoles = await library.roles(chapter.book)
-      if (!progress.parts?.length && progress.script !== 'extract-v1') progress.speakText = 'role-prefix-v1'
+      if (!progress.parts?.length && progress.script !== 'extract-v1' && progress.script !== 'segment-id-v4') progress.speakText = 'role-prefix-v1'
       const shaped = speechParts(prepared, spec, { speakText: progress.speakText, roles: bookRoles })
       progress.skipped = shaped.skipped
       if (!shaped.parts.length) throw new Error('CHAPTER_EMPTY')
@@ -599,7 +608,7 @@ export function createJobQueue({ library, editorial, llm, gatewayFor, errorCode,
     }
     progress.parts ??= []
     reopenGappedWindows(progress)
-    if (!progress.parts.length && progress.script !== 'extract-v1') progress.speakText = 'role-prefix-v1'
+    if (!progress.parts.length && progress.script !== 'extract-v1' && progress.script !== 'segment-id-v4') progress.speakText = 'role-prefix-v1'
     progress.partsOpen = true
     const ready = new Set((await library.audioKeys(chapter.id)).map(item => item.key))
     const inherited = INHERIT_ACCEPTED ? await library.acceptedParts(chapter.id, job.id) : []
@@ -907,10 +916,16 @@ export function createJobQueue({ library, editorial, llm, gatewayFor, errorCode,
       if (!bounded) return true
       return partCovered(part, spec, progress)
     }
+    const isSiblingAbort = err => err?.siblingAbort === true
+      || err?.message === 'SIBLING_FAILED'
+      || (local.signal.aborted && local.signal.reason?.siblingAbort === true && !signal.aborted)
     const failWith = error => {
-      // The first real error wins; sibling lanes stop on the local abort and
-      // their abort errors are ignored.
-      if (!failure) { failure = error; local.abort(error) }
+      // The first real error wins; sibling lanes stop on an explicit sentinel
+      // abort so they are never misattributed as UNCERTAIN_RESULT.
+      if (!failure) {
+        failure = error
+        local.abort(Object.assign(new Error('SIBLING_FAILED'), { siblingAbort: true, cause: error }))
+      }
     }
 
     // Processes one claimed part inside an engine channel. Returns 'ok', 'requeued', or 'isolated'.
@@ -993,9 +1008,10 @@ export function createJobQueue({ library, editorial, llm, gatewayFor, errorCode,
               await save()
             },
             async markUncertain(error) {
+              if (isSiblingAbort(error)) return
               const pieceIndex = Number.isSafeInteger(part.pieceIndex) ? part.pieceIndex : 0
               part.uncertain = { pieceIndex, engine, code: error?.message ?? 'UNCERTAIN_RESULT' }
-              progress.uncertain = { partId: part.id ?? index, pieceIndex, engine, code: error?.message ?? 'UNCERTAIN_RESULT' }
+              progress.uncertain ??= { partId: part.id ?? index, pieceIndex, engine, code: error?.message ?? 'UNCERTAIN_RESULT' }
               await save()
             },
             async commit() {
@@ -1009,6 +1025,9 @@ export function createJobQueue({ library, editorial, llm, gatewayFor, errorCode,
           checkpoint.save = checkpoint.saveChunk
           pcm = await synthesize(engine, part, gateway?.client, saveFor(part), engSignal, { registry, settings, checkpoint })
         } catch (caught) {
+          // A sibling lane stopped by failWith must unwind cleanly without
+          // polluting part.uncertain or overwriting the primary fault.
+          if (isSiblingAbort(caught)) return 'isolated'
           // If this engine channel was tripped by a sibling lane while in-flight (not a parent abort), unwind cleanly.
           if (targetEngine && engSignal.aborted && !scoped.aborted) {
             part.error ??= channelBreaker.getEngineError(engine)?.code ?? 'SERVICE_UNAVAILABLE'
@@ -1268,8 +1287,8 @@ export function createJobQueue({ library, editorial, llm, gatewayFor, errorCode,
           await Promise.allSettled(channelEngines.map(eng => runChannel(eng)))
         }
       }
-      scoped.throwIfAborted()
       if (failure) throw failure
+      scoped.throwIfAborted()
     } finally {
       channelBreaker.dispose()
       synthesisByJob.set(job.id, 'closed')
@@ -1809,7 +1828,8 @@ export function createJobQueue({ library, editorial, llm, gatewayFor, errorCode,
       const estimated = await library.estimateGroup(group.map(row => row.id), input, {
         cleanWindow: needsCloud && !needsLocalModel ? 6000 : CLEAN_WINDOW,
         castWindow: { chars: CAST_WINDOW, segments: castSegmentsFor(resolved) },
-        extract: EXTRACT_SCRIPT,
+        extract: needsCloud && !needsLocalModel ? EXTRACT_SCRIPT : false,
+        version: needsCloud && !needsLocalModel ? undefined : SEGMENT_VERSION_CAST,
         extractChars: needsCloud && !needsLocalModel ? 4000 : extractWindowChars(resolved),
       })
       for (const item of estimated) counted.set(item.id, item)

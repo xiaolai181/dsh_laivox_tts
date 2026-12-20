@@ -1,4 +1,5 @@
 {
+  "其他通道发生错误，本次任务已中止。": "Another synthesis channel failed; this task was stopped.",
   "{model}。本版本还可送审 {chars} 个样本文字，最多 {requests} 次 DSH 模型请求。": "{model}. This version can send {chars} more sample characters in up to {requests} DSH model requests.",
   "按当前模型设置": "Use current model settings",
   "正在结束复核并刷新预览…": "Waiting for review to settle and updating the preview…",

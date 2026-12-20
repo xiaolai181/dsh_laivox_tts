@@ -1,6 +1,6 @@
 import { hasSpeakable, isSeparator } from './segment.mjs'
 
-const bareName = /^[^\s，。！？；：、]{1,6}$/u
+const bareName = /^[^\s，。！？；：、]{1,12}$/u
 
 // Drop a leading bare name and colon. The offset is a UTF-16 index into the original text.
 export function stripSpeakerPrefix(text, roleName) {
