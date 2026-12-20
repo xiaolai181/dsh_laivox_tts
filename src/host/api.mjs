@@ -134,6 +134,7 @@ export function jobSummary(job) {
     ...(Number.isFinite(progress.stageStartedAt) ? { stageStartedAt: progress.stageStartedAt } : {}),
     ...(progress.cloudMetaDone ? { cloudMetaDone: true } : {}),
     ...(Number.isInteger(progress.cloudFilledGaps) && progress.cloudFilledGaps > 0 ? { cloudFilledGaps: progress.cloudFilledGaps } : {}),
+    ...(Number.isInteger(progress.localFilledGaps) && progress.localFilledGaps > 0 ? { localFilledGaps: progress.localFilledGaps } : {}),
     ...(Number.isInteger(progress.aiRequests) ? { ai: { requests: progress.aiRequests, chars: progress.aiChars ?? 0,
       ...(tokens ? { tokens } : {}) } } : {}) }
 }
@@ -270,6 +271,7 @@ export function liveProjection(job, parts) {
     ...(Number.isFinite(progress.stageStartedAt) ? { stageStartedAt: progress.stageStartedAt } : {}),
     ...(progress.cloudMetaDone ? { cloudMetaDone: true } : {}),
     ...(Number.isInteger(progress.cloudFilledGaps) && progress.cloudFilledGaps > 0 ? { cloudFilledGaps: progress.cloudFilledGaps } : {}),
+    ...(Number.isInteger(progress.localFilledGaps) && progress.localFilledGaps > 0 ? { localFilledGaps: progress.localFilledGaps } : {}),
     ...(typeof progress.cloudPhase === 'string' && progress.cloudPhase ? { cloudPhase: progress.cloudPhase } : {}),
     ...(Number.isInteger(progress.scriptedLines) && progress.scriptedLines > 0 ? { scriptedLines: progress.scriptedLines } : {}),
     ...(progress.cleanDiffGuardTriggered ? { cleanDiffGuardTriggered: true } : {}),

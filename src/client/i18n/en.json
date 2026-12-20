@@ -2685,6 +2685,7 @@
   "正在合成语音 · {v1} / {v2} 段（{v3}%）": "Synthesizing audio · {v1} / {v2} segments ({v3}%)",
   "正在准备语音合成…": "Preparing audio synthesis…",
   "已自动将 {count} 处短过渡语按旁白保留，可在编导台随时调整": "Kept {count} short transition line(s) as narration automatically. Adjust anytime in the Studio.",
+  "本地分角有 {count} 处未能确定说话人，已按旁白保留，可在编导台改派": "Local casting could not identify the speaker in {count} place(s) and kept them as narration. Reassign anytime in the Studio.",
   "云端角色建档中": "Building cloud cast",
   "云端精编 {v1} / {v2} 批": "Cloud editorial {v1} / {v2}",
   "清洗中": "Cleaning",

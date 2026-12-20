@@ -12,7 +12,7 @@ import { addModelUsage, normalizeModelUsage } from './model-usage.mjs'
 import { EDITORIAL_PROVIDER_CLOUD, normalizeEditorialProvider } from '../domain/workflow.mjs'
 import { createCloudEditorialProvider } from './editorial-providers/laivox-cloud.mjs'
 
-import { NARRATOR, extractRoster, extractWindow, narrationSlice, recoverCastBatch, EMOTIONS } from './cast.mjs'
+import { NARRATOR, extractRoster, extractWindow, narrationSlice, recoverCastBatch, settleChapterGaps, EMOTIONS } from './cast.mjs'
 import { EXTRACT_SCRIPT, partsFromLines, splitOversized, uncoveredSpeakable } from '../domain/script-lines.mjs'
 import { assertModelProviderReady, createStreamGate, MODEL_IDLE_MS, MODEL_TOTAL_MS, readModelStream } from './model-stream.mjs'
 
@@ -450,7 +450,23 @@ export function createBuiltinLightScriptwriter({ extractChars = null } = {}) {
         if (onBatch) await onBatch(progress.cast.flat())
       }
       if (beforeNext) await beforeNext()
-      const scriptLines = progress.cast.flat().sort((a, b) => a.start - b.start || a.id - b.id)
+      let scriptLines = progress.cast.flat().sort((a, b) => a.start - b.start || a.id - b.id)
+      // Whatever is still uncovered after the one repair is kept as narration, so a
+      // local chapter never stops on a gap; it is counted and shown to the user.
+      const settled = settleChapterGaps(chapter.text, scriptLines, removed, await library.roles(chapter.book))
+      if (settled.length) {
+        progress.cast.push(settled.map(line => ({ ...line, id: progress.nextLineId++, line: lineOf(line.start) })))
+        for (const row of progress.windows) if (row.state === 'gap') row.state = 'done'
+        progress.castDone = progress.windows.filter(row => row.state === 'done').length
+        progress.extractLines = progress.cast.flat().map(line => ({
+          start: line.start, end: line.end, roleId: line.roleId, emotion: line.emotion,
+          ...(line.instruct ? { instruct: line.instruct } : {}),
+        }))
+        await save()
+        if (onBatch) await onBatch(progress.cast.flat())
+        scriptLines = progress.cast.flat().sort((a, b) => a.start - b.start || a.id - b.id)
+      }
+      progress.localFilledGaps = progress.cast.flat().filter(line => line.autoFilledGap).length
       progress.gaps = [
         ...uncoveredSpeakable(chapter.text, scriptLines, removed),
         ...progress.windows.filter(item => item.state === 'gap').map(item => ({ start: item.start, end: item.end, preview: [...item.text].slice(0, 20).join('') })),

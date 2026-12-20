@@ -462,6 +462,30 @@ export function narrationSlice(text, start, roles = []) {
   return filled.dialogue.length ? null : filled.lines
 }
 
+// The last step of local casting. Every speakable hole left after the one repair
+// becomes a line, so the chapter always reaches synthesis. A known "名字：台词"
+// keeps its speaker; anything else, quoted speech included, is read as narration.
+export function settleChapterGaps(text, lines, removed = [], roles = []) {
+  const body = String(text ?? '')
+  const filled = []
+  for (const gap of uncoveredSpeakable(body, lines, removed)) {
+    const source = body.slice(gap.start, gap.end)
+    const labeled = labeledByRole(source, roles)
+    const content = labeled
+      ? labeled.speech
+      : source.replace(/^[「」『』“”\s]+/u, '').replace(/[「」『』“”\s]+$/u, '')
+    if (!content) continue
+    const instruct = labeled ? null : normalizeInstruct(narrationInstruct())
+    filled.push({
+      roleId: labeled ? labeled.role.id : NARRATOR.id,
+      content, source, start: gap.start, end: gap.end,
+      emotion: 'neutral', intensity: 0, ...(instruct ? { instruct } : {}),
+      autoFilledGap: true,
+    })
+  }
+  return filled
+}
+
 export async function extractWindow(windowText, windowStart, bookRoles, context, request, _palette = null, lookupRoles = bookRoles, roster = []) {
   const base = { roles: promptRoles(bookRoles), context: Array.isArray(context) ? context.slice(-2) : [], roster: rosterFields(bookRoles, roster) }
   const payload = extra => ({ ...base, notice: CHAT_NOTICE, ...extra })

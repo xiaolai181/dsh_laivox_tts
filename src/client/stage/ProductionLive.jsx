@@ -92,6 +92,9 @@ export function ProductionLive({ chapter, operation, player, listenFrom, collaps
   const cloudFilledGaps = Number.isInteger(operation.cloudFilledGaps) && operation.cloudFilledGaps > 0
     ? operation.cloudFilledGaps
     : (Number.isInteger(live.cloudFilledGaps) && live.cloudFilledGaps > 0 ? live.cloudFilledGaps : 0)
+  const localFilledGaps = Number.isInteger(operation.localFilledGaps) && operation.localFilledGaps > 0
+    ? operation.localFilledGaps
+    : (Number.isInteger(live.localFilledGaps) && live.localFilledGaps > 0 ? live.localFilledGaps : 0)
   const scriptedLines = Number.isInteger(operation.scriptedLines) && operation.scriptedLines > 0
     ? operation.scriptedLines
     : (Number.isInteger(live.scriptedLines) && live.scriptedLines > 0 ? live.scriptedLines : 0)
@@ -218,6 +221,7 @@ export function ProductionLive({ chapter, operation, player, listenFrom, collaps
     {open && <AiUsage ai={operation.ai} editorialProvider={editorialProvider}/>}
     {open && cleanDiffGuardTriggered && <small className="lv-live-help" role="status">{t('已跳过疑似误删正文，保留原文')}</small>}
     {open && cloudFilledGaps > 0 && <small className="lv-live-help" role="status">{t('已自动将 {count} 处短过渡语按旁白保留，可在编导台随时调整', { count: cloudFilledGaps })}</small>}
+    {open && !isCloudEditorial && localFilledGaps > 0 && <small className="lv-live-help" role="status">{t('本地分角有 {count} 处未能确定说话人，已按旁白保留，可在编导台改派', { count: localFilledGaps })}</small>}
     {open && mosaic && <>
       {mosaic.blocks.length > 0 && <Mosaic blocks={mosaic.blocks} names={roleName} pick={pickStable} language={getLanguage()}/>}
       {mosaic.roles.length > 0 && <div className="lv-live-roster" aria-label={t("出场角色")}>{mosaic.roles.map(id =>
