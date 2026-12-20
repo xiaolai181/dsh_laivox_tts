@@ -5,5 +5,5 @@ export { AI_PACK_PAGE, CLIENT_VERSION, GatewayError, KEY_PAGE, PACK_PAGE, PRIVAC
 export { classifyLaivox, laivoxErrorCode, laivoxPauseInfo, LAIVOX_TRANSIENT_CODES } from './errors.mjs'
 export { createLaivoxSession } from './session.mjs'
 export { synthesizeLaivoxPart } from './synthesis.mjs'
-export { laivoxAuthorize, laivoxHandoff, laivoxPackCatalog, laivoxReportTermsConsent, laivoxStatusView, laivoxUsage } from './usage.mjs'
+export { laivoxAuthorize, laivoxHandoff, laivoxPackCatalog, laivoxPairPoll, laivoxPairStart, laivoxReportTermsConsent, laivoxStatusView, laivoxSwitchLedger, laivoxUsage } from './usage.mjs'
 export { assertLaivoxVoices, forgetCatalogs, laivoxBundledPreview, laivoxCatalog, laivoxPreview } from './voices.mjs'

@@ -2,8 +2,21 @@ import React, { useEffect, useRef } from 'react'
 import { Icon } from '../components/Icon.jsx'
 import { BookSwitcher } from './BookSwitcher.jsx'
 import { translate as t } from '../i18n/locale.mjs'
-export function TopBar({ chapter, draftBookTitle, books, openBook, scene, setScene, tasks, openQueue, openSettings, openRail }) {
+export function TopBar({ chapter, draftBookTitle, books, openBook, scene, setScene, tasks, activeTasks, pausedTasks, openQueue, openSettings, openRail }) {
   const tabs = useRef(null)
+  const activeCount = Number.isFinite(activeTasks) ? activeTasks : (tasks ?? 0)
+  const pausedCount = Number.isFinite(pausedTasks) ? pausedTasks : 0
+  const totalCount = activeCount + pausedCount
+  const taskLabel = totalCount === 0
+    ? t('任务')
+    : activeCount === 0 && pausedCount > 0
+      ? t('{count} 暂停', { count: pausedCount })
+      : t('{count} 进行中', { count: activeCount })
+  const taskTitle = totalCount === 0
+    ? t('任务')
+    : activeCount > 0 && pausedCount > 0
+      ? t('{active} 进行中 · {paused} 暂停', { active: activeCount, paused: pausedCount })
+      : taskLabel
   useEffect(() => {
     const selected = tabs.current?.querySelector('[aria-selected=true]')
     selected?.scrollIntoView?.({ inline: 'nearest', block: 'nearest' })
@@ -25,9 +38,9 @@ export function TopBar({ chapter, draftBookTitle, books, openBook, scene, setSce
       }}>
       {[['library','书架'],['listen','收听'],['studio','编导台'],['quick','快速配音'],['voices','音色库']].map(([value,label]) => <button role="tab" key={value} aria-selected={scene===value} onClick={() => setScene(value)}>{t(label)}</button>)}
     </nav>
-    <button className="lv-task-pill" onClick={openQueue} aria-label={t('任务')} title={tasks > 0 ? t('{count} 个任务', { count: tasks }) : t('任务')}>
-      {tasks > 0 && <i/>}<span className="lv-task-label">{tasks > 0 ? t('{count} 个任务', { count: tasks }) : t('任务')}</span>
-      <span className="lv-task-compact" aria-hidden="true">{tasks > 0 ? Math.min(tasks, 99) + (tasks > 99 ? '+' : '') : <Icon name="ListTodo"/>}</span>
+    <button className="lv-task-pill" onClick={openQueue} aria-label={t('任务')} title={taskTitle}>
+      {totalCount > 0 && <i/>}<span className="lv-task-label">{taskLabel}</span>
+      <span className="lv-task-compact" aria-hidden="true">{totalCount > 0 ? Math.min(totalCount, 99) + (totalCount > 99 ? '+' : '') : <Icon name="ListTodo"/>}</span>
     </button>
     <button className="lv-icon-button" aria-label={t('设置')} onClick={openSettings}><Icon name="Settings"/></button>
   </header>

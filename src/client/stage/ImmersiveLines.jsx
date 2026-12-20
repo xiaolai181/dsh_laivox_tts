@@ -1,5 +1,5 @@
 import { translate as t } from '../i18n/locale.mjs'
-import { deliveryLabel } from '../i18n/display.mjs'
+import { deliveryLabel, isDirectedNeutral } from '../i18n/display.mjs'
 import React, { useEffect, useRef, useSyncExternalStore } from 'react'
 import { Icon } from '../components/Icon.jsx'
 import { roleColor } from './roleColor.mjs'
@@ -84,7 +84,7 @@ export function ImmersiveLines({ chapter, player, engines = [], listenFrom, noti
             ? <span className="lv-speaking-badge"><i className="lv-role-dot"/><strong>{role}</strong></span>
             : <><i className="lv-role-dot"/><strong>{role}</strong></>}
           {playingHere && <span className="lv-mini-wave" aria-hidden="true"><i/><i/><i/><i/></span>}
-          <span>· {line.intensity === 2 ? t('强烈 · ') : ''}{t(emotions[line.emotion] ?? '平静')}</span>
+          {!isDirectedNeutral(line) && <span>· {line.intensity === 2 ? t('强烈 · ') : ''}{t(emotions[line.emotion] ?? '平静')}</span>}
           {line.instruct && <span>· {deliveryLabel(line.instruct)}</span>}
           {lineEngineLabel && <small className="lv-speaking-engine">{lineEngineLabel}</small>}
         </span>

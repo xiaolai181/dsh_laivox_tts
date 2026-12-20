@@ -7,6 +7,7 @@ import { setTimeout as delay } from 'node:timers/promises'
 import { laneTarget, noteBusy, noteConcurrency, onLanesChange, pollHint } from './pacing.mjs'
 
 const base = 'https://dsh.xiao-lai.cn/xs/dsh-tts/v1'
+const PAIR_ORIGIN_SUFFIX = '.xiao-lai.cn'
 // Where users get or replace their API key (shown in settings).
 export const KEY_PAGE = 'https://www.xiao-lai.cn/xs/login/keys/'
 // New accounts register and buy on one path. Existing accounts still open the key page.
@@ -105,6 +106,46 @@ function pollBackoffMs(error, streak) {
     return clamp(error.wait * 1000, POLL_BACKOFF_BASE_MS, POLL_BACKOFF_MAX_MS)
   }
   return Math.min(POLL_BACKOFF_MAX_MS, POLL_BACKOFF_BASE_MS * 2 ** Math.min(Math.max(0, streak - 1), 5))
+}
+
+async function publicGatewayRequest(path, signal, body) {
+  const response = await fetch(base + path, {
+    method: body ? 'POST' : 'GET',
+    redirect: 'error',
+    headers: { 'Content-Type': 'application/json', 'X-LaiVox-Client': CLIENT_HEADER },
+    signal: withTimeout(signal, 20_000),
+    body: body ? JSON.stringify(body) : undefined,
+  })
+  const declared = Number(response.headers.get('content-length'))
+  if (Number.isFinite(declared) && declared > 256 * 1024) throw new Error('LAIVOX_REQUEST_FAILED')
+  const raw = await response.text()
+  if (raw.length > 256 * 1024) throw new Error('LAIVOX_REQUEST_FAILED')
+  let data = {}
+  try { data = raw ? JSON.parse(raw) : {} } catch { data = {} }
+  if (!response.ok) {
+    const code = typeof data.error === 'string' && /^[A-Z0-9_]+$/.test(data.error) ? data.error : 'LAIVOX_REQUEST_FAILED'
+    throw new GatewayError(code, response.status, retryAfterSeconds(response, data), pickDetails(data))
+  }
+  return data
+}
+
+export function isAllowedPairAuthorizeUrl(rawUrl) {
+  try {
+    const parsed = new URL(rawUrl)
+    if (parsed.protocol !== 'https:' || parsed.username || parsed.password || parsed.port) return false
+    const host = parsed.hostname.toLowerCase()
+    return host === PAIR_ORIGIN_SUFFIX.slice(1) || host.endsWith(PAIR_ORIGIN_SUFFIX)
+  } catch {
+    return false
+  }
+}
+
+export async function requestPairStart(signal) {
+  return publicGatewayRequest('/pair/start', signal, {})
+}
+
+export async function requestPairPoll({ pairId, pollSecret }, signal) {
+  return publicGatewayRequest('/pair/poll', signal, { pair_id: pairId, poll_secret: pollSecret })
 }
 
 // hints is shared by every client built from the same session, so a later job
@@ -357,6 +398,7 @@ export function createGateway(key, { onAuthFailure, hints = {} } = {}) {
       throw failed
     },
     async usage(signal) { return (await request('/usage', signal)).data },
+    async switchLedger(ledger, signal) { return request('/ledger', signal, { ledger }) },
     async authorize({ target, windowId, operationId }, signal) {
       try {
         return (await request('/usage/authorize', signal, {

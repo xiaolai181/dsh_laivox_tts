@@ -65,6 +65,9 @@
 .lv-generation-status { margin-top:18px; display:flex; align-items:center; gap:12px; flex-wrap:wrap; color:var(--lv-ink-mute); font-size:12px; }
 .lv-empty-stage { max-width:580px; margin:65px auto; border:1px solid var(--lv-line); border-radius:var(--lv-r-l); padding:32px; display:grid; gap:22px; background:var(--lv-bg); box-shadow:var(--lv-shadow); }
 .lv-empty-stage h2 { font:var(--lv-title); font-size:24px; }
+.lv-empty-controls { display:grid; gap:10px; }
+.lv-empty-control-row { display:flex; flex-wrap:wrap; align-items:center; gap:8px 12px; }
+.lv-empty-control-row > .lv-field-label { min-width:56px; margin:0; }
 .lv-plan-summary { display:grid; grid-template-columns:70px 1fr; gap:14px; margin:0; }
 .lv-plan-summary dt {color:var(--lv-ink-mute);} .lv-plan-summary dd {margin:0;}
 .lv-stage .lv-reader { padding:24px 0; border:0; border-radius:0; background:transparent; box-shadow:none; }

@@ -1,4 +1,4 @@
-import { roleDisplayName, roleMatchesQuery } from '../i18n/display.mjs'
+import { isDirectedNeutral, roleDisplayName, roleMatchesQuery } from '../i18n/display.mjs'
 import { roleNameKey } from '../../domain/production.mjs'
 import { deferText, displayText, translate as t } from '../i18n/locale.mjs'
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
@@ -42,7 +42,7 @@ function spokenLine(part, next, roleIds, mode) {
   const prefix = cleanText.slice(0, mark.offset)
   return <>{prefix ? <span aria-label={t('这个名字不会被朗读')}>{prefix}</span> : null}{mark.text}</>
 }
-export function ScriptList({ chapter, roles, draft, setDraft, restoreDraft, stale, textDirty, notify, busy, player, newRole, options, generate, jobAction, includeRange = null, wakePoll = null, actions, openSettings, openRoles, openVoices = null, openDay, packPage, onPreparePack, focus, onFocusApplied, pendingCount = 0, confirmSave, saveVoice, narratorSetting, keyInfo, reviewMarks, onToggleMark, onUndo, onRedo, canUndo = false, canRedo = false, onRefreshChapter, wideLayout = false, selectedPartId = null, onSelectPart = null, openLexicon = null, lexiconRules = null, favoriteVoices = [] }) {
+export function ScriptList({ chapter, roles, draft, setDraft, restoreDraft, stale, textDirty, notify, busy, player, newRole, options, generate, jobAction, includeRange = null, wakePoll = null, actions, openSettings, openRoles, openVoices = null, openDay, packPage, onPreparePack, focus, onFocusApplied, pendingCount = 0, confirmSave, saveVoice, narratorSetting, keyInfo, packIdentity: propPackIdentity = '', reviewMarks, onToggleMark, onUndo, onRedo, canUndo = false, canRedo = false, onRefreshChapter, wideLayout = false, selectedPartId = null, onSelectPart = null, openLexicon = null, lexiconRules = null, favoriteVoices = [] }) {
   const listRef = useRef(null)
   const [roleFilter, setRoleFilter] = useState('')
   const [search, setSearch] = useState('')
@@ -53,6 +53,7 @@ export function ScriptList({ chapter, roles, draft, setDraft, restoreDraft, stal
   const [takeBusyId, setTakeBusyId] = useState('')
   const [selection, setSelection] = useState(new Set())
   const [selecting, setSelecting] = useState(false)
+  const [showAllRoleFilters, setShowAllRoleFilters] = useState(false)
   const [page, setPage] = useState(0)
   const [query, setQuery] = useState('')
   const [editing, setEditing] = useState(null)
@@ -62,9 +63,9 @@ export function ScriptList({ chapter, roles, draft, setDraft, restoreDraft, stal
   const [planTry, setPlanTry] = useState(0)
   const [aiRefine, setAiRefine] = useState(null)
   const [speakerReview, setSpeakerReview] = useState(null)
-  const requestReviewHandoff = useCallback(() => post('laivox/handoff'), [])
-  const needReviewAiPackLink = Boolean(speakerReview?.errorCode === 'DSH_AI_QUOTA_REQUIRED' && keyInfo?.configured && keyInfo?.packPage)
-  const reviewPackIdentity = keyInfo?.configured ? [keyInfo.account ?? '', keyInfo.masked ?? '', ''].join('|') : ''
+  const requestReviewHandoff = useCallback(() => post('laivox/handoff', {}), [])
+  const needReviewAiPackLink = Boolean(speakerReview?.errorCode === 'DSH_AI_QUOTA_REQUIRED' && keyInfo?.configured && keyInfo?.packPage && keyInfo?.capabilities?.features?.aiPack !== false)
+  const reviewPackIdentity = propPackIdentity || (keyInfo?.configured ? [keyInfo.account ?? '', keyInfo.masked ?? '', ''].join('|') : '')
   const reviewPackHref = usePackLink(keyInfo?.packPage, needReviewAiPackLink, requestReviewHandoff, reviewPackIdentity)
   const reviewAiPackHref = reviewPackHref && reviewPackHref.includes('#h=')
     ? withPackTab(reviewPackHref, 'ai')
@@ -82,7 +83,9 @@ export function ScriptList({ chapter, roles, draft, setDraft, restoreDraft, stal
       const lines = current.map(line => {
         if (!(part.sourceIds ?? [part.id]).includes(line.id)) return line
         const next = { ...line, ...patch, id: line.id }
-        if ((patch.content != null && patch.content !== line.content) || (patch.instruct != null && patch.instruct !== line.instruct) || (patch.roleId && patch.roleId !== line.roleId) || (patch.emotion != null && patch.emotion !== line.emotion) || (patch.intensity != null && patch.intensity !== line.intensity)) next.edited = true
+        if ('instruct' in patch && !patch.instruct) delete next.instruct
+        const instructChanged = 'instruct' in patch && (patch.instruct || '') !== (line.instruct || '')
+        if ((patch.content != null && patch.content !== line.content) || instructChanged || (patch.roleId && patch.roleId !== line.roleId) || (patch.emotion != null && patch.emotion !== line.emotion) || (patch.intensity != null && patch.intensity !== line.intensity)) next.edited = true
         return next
       })
       setDraft({ ...state, version: 3, removed: state.removed ?? chapter.editorial?.removed ?? [], lines })
@@ -876,7 +879,7 @@ export function ScriptList({ chapter, roles, draft, setDraft, restoreDraft, stal
       const hasPause = hasPauseMarkup(part.text)
       return <article key={part.id} tabIndex={selecting ? undefined : (index === focusIndex ? 0 : -1)} style={{'--lv-role-color':roleColor(part.roleId)}} data-dialogue={part.roleId !== 'narrator'} data-review-marked={marked || undefined} data-selected={wideLayout && isSelected || undefined} data-playing={isPlayingRow || undefined} onClick={() => onSelectPart?.(part.id)} onFocus={() => { setRowFocus(index); onSelectPart?.(part.id) }}>
         {selecting && <input className="lv-script-check" type="checkbox" aria-label={t("选择第 {v1} 段", { v1: number })} checked={selection.has(part.id)} onChange={e=>setSelection(current=>{const next=new Set(current);if(e.target.checked) next.add(part.id);else next.delete(part.id);return next})}/>}
-        <div className="lv-script-who"><span>{number} · {speaker}</span><small>{part.intensity===2?t('强烈 · '):''}{t(labels[emotion] ?? labels.neutral)}</small><small>{lineVoice(roleId)}{canPickVoice(roleId) && <>{" "}<button type="button" className="lv-link" disabled={busy} onClick={e => { e.stopPropagation(); setPicking(roleId) }}>{t('换音色')}</button></>}</small>{(hasInlinePron || hasPause) && <div className="lv-script-tags">{hasInlinePron && <span className="lv-tag-badge">{t('多音标注')}</span>}{hasPause && <span className="lv-tag-badge">{t('停顿')}</span>}</div>}{!wideLayout && onToggleMark && <button type="button" className="lv-link lv-mark-btn" aria-pressed={marked} onClick={() => void onToggleMark(part.id)}><Icon name="Flag"/>{" " + (marked ? t('已标记') : t('标记修改'))}</button>}</div>
+        <div className="lv-script-who"><span>{number} · {speaker}</span><small>{isDirectedNeutral(part) ? t('随演播指令') : <>{part.intensity===2?t('强烈 · '):''}{t(labels[emotion] ?? labels.neutral)}</>}</small><small>{lineVoice(roleId)}{canPickVoice(roleId) && <>{" "}<button type="button" className="lv-link" disabled={busy} onClick={e => { e.stopPropagation(); setPicking(roleId) }}>{t('换音色')}</button></>}</small>{(hasInlinePron || hasPause) && <div className="lv-script-tags">{hasInlinePron && <span className="lv-tag-badge">{t('多音标注')}</span>}{hasPause && <span className="lv-tag-badge">{t('停顿')}</span>}</div>}{!wideLayout && onToggleMark && <button type="button" className="lv-link lv-mark-btn" aria-pressed={marked} onClick={() => void onToggleMark(part.id)}><Icon name="Flag"/>{" " + (marked ? t('已标记') : t('标记修改'))}</button>}</div>
         <div className="lv-script-main">
           <p>{spokenLine(part, groups[number], roleIds, mode)}</p>
           {usingLines && part.source && <details className="lv-script-source"><summary>{t("对照原文")}</summary><p>{part.source}</p></details>}
@@ -965,10 +968,19 @@ export function ScriptList({ chapter, roles, draft, setDraft, restoreDraft, stal
   const chapterMixEngines = new Set(split.inChapter.map(role => resolveEffective(role).engine))
   const hasMixedFilters = chapterMixEngines.size > 1
   const hasAnyRetakeable = groups.some(part => partRetakeInfo(part).supported)
-  const filtersBar = <div className="lv-script-filters"><div className="lv-chip-row"><button className="lv-chip" aria-pressed={!roleFilter} onClick={()=>setRoleFilter('')}>{t("全部")}</button>{split.inChapter.map(role=>{
+  const visibleRoleFilters = useMemo(() => {
+    if (showAllRoleFilters || split.inChapter.length <= 6) return split.inChapter
+    const top = split.inChapter.slice(0, 6)
+    if (roleFilter && !top.some(r => r.id === roleFilter)) {
+      const activeRole = split.inChapter.find(r => r.id === roleFilter)
+      if (activeRole) return [...top, activeRole]
+    }
+    return top
+  }, [showAllRoleFilters, split.inChapter, roleFilter])
+  const filtersBar = <div className="lv-script-filters"><div className="lv-chip-row"><button className="lv-chip" aria-pressed={!roleFilter} onClick={()=>setRoleFilter('')}>{t("全部")}</button>{visibleRoleFilters.map(role=>{
     const roleEff = resolveEffective(role)
     return <button className="lv-chip" key={role.id} aria-pressed={roleFilter===role.id} onClick={()=>setRoleFilter(role.id)}><i className="lv-role-dot" style={{'--lv-role-color':roleColor(role.id)}}/>{roleDisplayName(role)} · {groups.filter(part=>part.roleId===role.id).length}{hasMixedFilters && <small className="lv-chip-engine">· {roleEff.engineLabel}</small>}</button>
-  })}</div>
+  })}{split.inChapter.length > 6 && <button type="button" className="lv-chip" aria-expanded={showAllRoleFilters} onClick={() => setShowAllRoleFilters(v => !v)}>{showAllRoleFilters ? t('收起') : t('展开全部角色 ({count})', { count: split.inChapter.length })}</button>}</div>
       <div className="lv-inline">
         <label className="lv-check"><input type="checkbox" checked={dialogueOnly} onChange={e=>setDialogueOnly(e.target.checked)}/>{t("只看对白")}</label>
         <button type="button" className="lv-chip" aria-pressed={markedOnly} onClick={() => setMarkedOnly(!markedOnly)}>{t('只看已标记 ({count})', { count: markedCount })}</button>
@@ -978,7 +990,7 @@ export function ScriptList({ chapter, roles, draft, setDraft, restoreDraft, stal
       </div>
       {selecting && <div className="lv-inline"><span>{t("已选") + " "}{selection.size}{" " + t("段")}</span><button disabled={readOnly} onClick={()=>setSelection(new Set(filtered.map(part=>part.id)))}>{t("全选筛选结果")}</button>
         <select aria-label={t("批量改派说话人")} disabled={readOnly || !selection.size} value="" onChange={e=>batchChange({roleId:e.target.value})}><option value="">{t("改派说话人")}</option>{roles.map(role=><option key={role.id} value={role.id}>{roleDisplayName(role)}</option>)}</select>
-        <select aria-label={t("批量设置情绪")} disabled={readOnly || !selection.size} value="" onChange={e => { const value = e.target.value; if (!INSTRUCT_PRESETS[value]) return; batchChange({ emotion: value, intensity: presetIntensity(value) }) }}><option value="">{t("设置情绪")}</option>{Object.entries(labels).map(([id,label])=><option key={id} value={id}>{t(label)}</option>)}</select>
+        <select aria-label={t("批量设置情绪")} disabled={readOnly || !selection.size} value="" onChange={e => { const value = e.target.value; if (!INSTRUCT_PRESETS[value]) return; batchChange({ emotion: value, intensity: presetIntensity(value, 0), instruct: undefined }) }}><option value="">{t("设置情绪")}</option>{Object.entries(labels).map(([id,label])=><option key={id} value={id}>{t(label)}</option>)}</select>
         <button disabled={readOnly || !selection.size} onClick={()=>batchChange({instruct:undefined})}>{t("清除语气")}</button>
         <button type="button" className="lv-primary" disabled={readOnly || !selection.size} onClick={() => openAiRefine(groups.filter(p => selection.has(p.id)).flatMap(p => p.sourceIds ?? [p.id]))}><Icon name="Sparkles" size={14}/>{" " + t('AI 语气建议 ({count})', { count: selection.size })}</button></div>}
     </div>
@@ -1173,7 +1185,10 @@ export function ScriptList({ chapter, roles, draft, setDraft, restoreDraft, stal
                   <button type="button" className="lv-primary" onClick={() => void executeSpeakerReview(0)}>{t('重新复核')}</button>
                 )}
                 {speakerReview.errorCode === 'DSH_AI_QUOTA_REQUIRED' && reviewAiPackHref && (
-                  <a href={reviewAiPackHref} target="_blank" rel="noopener noreferrer" onClick={() => notePackOpened()}>{t('选购 AI 精编包（¥5 起 · 约 9 万字）')} ↗</a>
+                  <a href={reviewAiPackHref} target="_blank" rel="noopener noreferrer"
+                    onPointerEnter={() => void ensurePackLink(requestReviewHandoff, reviewPackIdentity)}
+                    onFocus={() => void ensurePackLink(requestReviewHandoff, reviewPackIdentity)}
+                    onClick={() => notePackOpened()}>{t('选购 AI 精编包（¥5 起 · 约 9 万字）')} ↗</a>
                 )}
               </div>
             </>}

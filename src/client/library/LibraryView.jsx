@@ -339,7 +339,7 @@ export function ImportPreview({ entry, close, openBook, refresh, published, deci
         count: data.matchedBook.newChaptersCount,
       })}</span>
     </div>}
-    <div className="lv-inline">
+    <div className="lv-inline lv-import-actions">
       {duplicate ? <><span>{t("书架已有此文件")}</span><button disabled={busy} onClick={() => { close(); void openBook(duplicate) }}>{t("打开已有书")}</button><button disabled={busy} onClick={() => publish(true)}>{t("创建副本")}</button></>
         : data.matchedBook
           ? <>

@@ -146,7 +146,7 @@ function* cleanCandidates(text) {
 }
 
 // Regular calls only. Repair requests are possible and are not part of this count.
-export function countAiBatches({ text = '', removed = [], clean = false, cast = false, cleanWindow = CLEAN_WINDOW, castWindow = { chars: CAST_WINDOW, segments: CAST_SEGMENTS }, version = SEGMENT_VERSION, extract = false, extractChars = extractWindowChars({}) } = {}) {
+export function countAiBatches({ text = '', removed = [], clean = false, cast = false, cleanWindow = CLEAN_WINDOW, castWindow = { chars: CAST_WINDOW, segments: CAST_SEGMENTS }, version = SEGMENT_VERSION, extract = false, extractChars = extractWindowChars({}), metadata = false } = {}) {
   let cleanCount = 0
   let castCount = 0
   if (clean) {
@@ -158,7 +158,8 @@ export function countAiBatches({ text = '', removed = [], clean = false, cast = 
       if (group.some(part => !isSeparator(part.text))) castCount++
     }
   }
-  return { clean: cleanCount, cast: castCount, requests: cleanCount + castCount }
+  const metadataCount = Boolean(cast && metadata && castCount > 0) ? 1 : 0
+  return { clean: cleanCount, metadata: metadataCount, cast: castCount, requests: cleanCount + metadataCount + castCount }
 }
 
 export const ESTIMATE_GROUP_CHAPTERS = 16

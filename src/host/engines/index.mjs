@@ -16,7 +16,7 @@ export function createDefaultRegistry({ credentials = null, fetchImpl = globalTh
   return createEngineRegistry({ ...options, customResolver })
 }
 export { ANNOUNCEMENT_FETCH_INTERVAL_MS, createLaivoxSession, synthesizeLaivoxPart, laivoxBundledPreview, laivoxPauseInfo, LAIVOX_TRANSIENT_CODES, GatewayError, AI_PACK_PAGE, KEY_PAGE, PACK_PAGE, PRIVACY_PAGE, START_PAGE, TERMS_PAGE, classifyLaivox,
-  createAnnouncementsService, laivoxAuthorize, laivoxHandoff, laivoxPackCatalog, laivoxReportTermsConsent, laivoxStatusView, laivoxUsage, assertLaivoxVoices, laivoxCatalog, laivoxPreview } from './laivox/index.mjs'
+  createAnnouncementsService, laivoxAuthorize, laivoxHandoff, laivoxPackCatalog, laivoxPairPoll, laivoxPairStart, laivoxReportTermsConsent, laivoxStatusView, laivoxSwitchLedger, laivoxUsage, assertLaivoxVoices, laivoxCatalog, laivoxPreview } from './laivox/index.mjs'
 
 // An engine-specific code for a failure, or undefined to use the generic rule.
 export function engineErrorCode(error) {

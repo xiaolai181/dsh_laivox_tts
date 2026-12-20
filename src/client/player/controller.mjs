@@ -230,7 +230,7 @@ export function createPlayerController({
       generationStopped: jobState === 'paused' || jobState === 'cancelled' || jobState === 'partial',
       autoResuming: jobState === 'paused' && Number.isFinite(chapter.playbackJob?.autoResume?.at),
       growing: false, stale: chapter.playbackStale, blockedPart: null, skippedParts: 0,
-      swapped: { engine: chapter.playbackJob?.engine ?? '', mode: chapter.playbackJob?.mode ?? '', ...(mixedCount > 1 ? { mixedCount } : {}) },
+      swapped: chapter.playbackStale ? '' : { engine: chapter.playbackJob?.engine ?? '', mode: chapter.playbackJob?.mode ?? '', ...(mixedCount > 1 ? { mixedCount } : {}) },
     })
     persist()
     if (finished) {

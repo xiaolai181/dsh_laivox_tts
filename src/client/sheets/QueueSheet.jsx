@@ -5,20 +5,29 @@ import { Icon } from '../components/Icon.jsx'
 import { Popover } from '../components/Popover.jsx'
 import { JobProgress, jobActive } from '../jobs/JobProgress.jsx'
 import { useQueue } from '../jobs/useQueue.mjs'
+import { notePackOpened } from '../workbench/packLink.mjs'
+import { pauseActionSpec } from '../workbench/pauseNotice.mjs'
 
 const GROUPS = [['running', '进行中'], ['queued', '等待'], ['paused', '已暂停']]
 const PURPOSE = { clean: '清洗', cast: '编剧', generate: '生成' }
 
-function JobRow({ job, pending, error, run, open }) {
+function JobRow({ job, pending, error, run, open, packPage, onPreparePack }) {
   const name = t(PURPOSE[job.purpose] ?? '生成')
   const paused = job.state === 'paused'
   const actionLabel = paused ? t('继续{purpose}', { purpose: name }) : t('暂停{purpose}', { purpose: name })
+  const pauseAction = paused ? pauseActionSpec(job.laivoxPause, packPage) : null
   return <article className="lv-queue-row" data-state={job.state}>
     <span className="lv-status-dot" aria-hidden="true"/>
     <div className="lv-queue-main">
       <button type="button" className="lv-link lv-queue-title" title={job.title} onClick={() => open(job.chapter, job.purpose === 'generate' ? job.id : null)}>
         {job.bookTitle && <span>{job.bookTitle} · </span>}{job.title ?? t('章节')}</button>
       <JobProgress job={job} actionPending={pending}/>
+      {pauseAction?.type === 'link' && (
+        <a className="lv-link" href={pauseAction.href} target="_blank" rel="noopener noreferrer"
+          onPointerEnter={() => void onPreparePack?.()} onFocus={() => void onPreparePack?.()} onClick={() => notePackOpened()}>
+          {t(pauseAction.label)}
+        </a>
+      )}
       {error && <small role="alert" className="lv-job-detail" data-error="true">{displayText(error)}</small>}
       {job.uncertain && <div className="lv-inline">
         <button type="button" className="lv-subtle" disabled={Boolean(pending)} onClick={() => run(job.id, 'resolve-uncertain', { decision: 'later' })}>{t('稍后处理')}</button>
@@ -36,7 +45,7 @@ function JobRow({ job, pending, error, run, open }) {
 
 // Compact task list in the side sheet: what is running, waiting and paused,
 // with finished jobs folded away. Bulk actions live in the ⋯ menu.
-export function QueueSheet({ scope, clearScope, actions, run, open, refreshKey, decide, notify, openStorage }) {
+export function QueueSheet({ scope, clearScope, actions, run, open, refreshKey, decide, notify, openStorage, packPage = '', onPreparePack = null }) {
   const q = useQueue({ scope, refreshKey, decide, notify })
   const [rowError, setRowError] = useState(null)
   const scopeKey = scope ? (scope.chapter ?? scope.book ?? '') : ''
@@ -72,10 +81,10 @@ export function QueueSheet({ scope, clearScope, actions, run, open, refreshKey, 
       const rows = jobs.filter(job => job.state === id)
       if (!rows.length) return null
       return <section className="lv-queue-group" key={id}><h3>{t(label)} <small>{rows.length}</small></h3>
-        {rows.map(job => <JobRow key={job.id} job={job} pending={actions.get(job.id)} error={rowError?.id === job.id ? rowError.message : null} run={handleRun} open={open}/>)}</section>
+        {rows.map(job => <JobRow key={job.id} job={job} pending={actions.get(job.id)} error={rowError?.id === job.id ? rowError.message : null} run={handleRun} open={open} packPage={packPage} onPreparePack={onPreparePack}/>)}</section>
     })}
     {finished.length > 0 && <details className="lv-queue-group lv-queue-finished"><summary>{t("最近完成") + " "}<small>{finished.length}</small></summary>
-      {finished.map(job => <JobRow key={job.id} job={job} pending={actions.get(job.id)} error={rowError?.id === job.id ? rowError.message : null} run={handleRun} open={open}/>)}</details>}
+      {finished.map(job => <JobRow key={job.id} job={job} pending={actions.get(job.id)} error={rowError?.id === job.id ? rowError.message : null} run={handleRun} open={open} packPage={packPage} onPreparePack={onPreparePack}/>)}</details>}
     {q.page && <div className="lv-heading lv-page-nav"><button type="button" disabled={!q.page.previous} onClick={q.page.previous}>{t("上一页")}</button>
       <small>{q.page.index} / {q.page.count}</small>
       <button type="button" disabled={!q.page.next} onClick={q.page.next}>{t("下一页")}</button></div>}

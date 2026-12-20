@@ -1,6 +1,6 @@
 import { roleDisplayName } from '../i18n/display.mjs'
 import { displayText, translate as t } from '../i18n/locale.mjs'
-import React, { useMemo, useRef, useState } from 'react'
+import React, { useEffect, useMemo, useRef, useState } from 'react'
 import { explain } from '../api.mjs'
 import { useEngineDirectories, useVoiceDirectory } from '../editorial/VoicePicker.jsx'
 import { modelIdentity } from '../editorial/ModelOptions.jsx'
@@ -76,8 +76,29 @@ export function PlanSheet({ dialog, answer, narratorSetting, account, engines = 
   const isCloudEditorial = editorialProvider === 'laivox-cloud'
   const lockedCount = (plan.rows ?? []).reduce((sum, row) => sum + (Number(row?.spec?.lockedCount) || 0), 0)
   const [showAllRoles, setShowAllRoles] = useState(false)
+  const refreshFiredRef = useRef(false)
+  const refreshTimerRef = useRef(null)
 
   const synthBlock = plan.synthBlock ?? null
+  const isQuotaBlocked = Boolean(synthBlock || plan.cloudBlockCode)
+  useEffect(() => {
+    refreshFiredRef.current = false
+    if (!isQuotaBlocked) return undefined
+    const onRefresh = () => {
+      if (refreshFiredRef.current || dialog.pending) return
+      if (refreshTimerRef.current) clearTimeout(refreshTimerRef.current)
+      refreshTimerRef.current = setTimeout(() => {
+        if (refreshFiredRef.current || dialog.pending) return
+        refreshFiredRef.current = true
+        answer('refresh-plan')
+      }, 400)
+    }
+    window.addEventListener('lv-laivox-refresh', onRefresh)
+    return () => {
+      window.removeEventListener('lv-laivox-refresh', onRefresh)
+      if (refreshTimerRef.current) { clearTimeout(refreshTimerRef.current); refreshTimerRef.current = null }
+    }
+  }, [isQuotaBlocked, dialog.pending])
   const needPlanPackLink = Boolean(
     keyInfo?.configured
     && keyInfo?.packPage
@@ -155,6 +176,8 @@ export function PlanSheet({ dialog, answer, narratorSetting, account, engines = 
     answer(value)
   }
 
+  const chapterChars = !plan.batch && Number(plan.characters) > 0 ? Number(plan.characters) : 0
+  const chapterEstMins = chapterChars > 0 ? Math.max(1, Math.round(chapterChars / 250)) : 0
   const scope = plan.batch ? t("{v1} 章 · {v2} 字", { v1: plan.chapters.length, v2: Number(plan.characters || 0).toLocaleString() }) : null
   const effectiveSingleEngine = !plan.batch && plan.cast === 0 && mixSummary?.byEngine?.length === 1
     ? mixSummary.byEngine[0].engine
@@ -179,6 +202,12 @@ export function PlanSheet({ dialog, answer, narratorSetting, account, engines = 
 
   return <div className="lv-plan-sheet" aria-busy={Boolean(dialog.pending)}>
     {dialog.text && <p className="lv-plan-note">{displayText(dialog.text)}</p>}
+    {chapterChars > 0 && plan.purpose === 'generate' && (
+      <p className="lv-plan-note lv-muted">{t('约 {chars} 字 · 预计生成约 {mins} 分钟音频（仅供参考，非最终计费承诺）', {
+        chars: chapterChars.toLocaleString(),
+        mins: chapterEstMins,
+      })}</p>
+    )}
     {narratorChanged && <p className="lv-plan-note" role="status">{t('默认旁白已改为 {name}。请再确认一次后再开始。', { name: voiceName(narratorNow) })}</p>}
     {showEditorialCards && <div className="lv-editorial-pick" role="group" aria-label={t('选择编剧引擎')}>
       <button type="button" className="lv-editorial-pick-card" aria-pressed={isCloudEditorial} disabled={dialog.pending}
@@ -256,6 +285,9 @@ export function PlanSheet({ dialog, answer, narratorSetting, account, engines = 
                   {t('购买朗读时长包（¥5 起）↗')}
                 </a>
               )}
+              <button type="button" className="lv-subtle" disabled={dialog.pending} onClick={() => answer('refresh-plan')}>
+                {t('我已付款，刷新额度')}
+              </button>
               {synthBlock.affectedMode === 'default'
                 ? <button type="button" className="lv-subtle" disabled={dialog.pending} onClick={() => answer({ switchDefaultEngine: fallbackEngine })}>
                     {t('改用 {engine} 合成', { engine: fallbackLabel })}
@@ -280,10 +312,13 @@ export function PlanSheet({ dialog, answer, narratorSetting, account, engines = 
             {aiView?.showPackLink && <a className="lv-primary" href={aiView.aiPackHref} target="_blank" rel="noopener noreferrer"
               onPointerEnter={preparePlanPack} onFocus={preparePlanPack} onClick={() => notePackOpened()}>{aiView.packLabel} ↗</a>}
             {aiView?.showMembershipLink && <a href={aiView.membershipHref} target="_blank" rel="noopener noreferrer">{aiView.membershipLabel} ↗</a>}
+            <button type="button" className="lv-subtle" disabled={dialog.pending} onClick={() => answer('refresh-plan')}>{t('我已付款，刷新额度')}</button>
             <button type="button" className="lv-subtle" disabled={dialog.pending} onClick={() => answer({ setEditorialProvider: 'builtin' })}>{t('改用本地基础分角')}</button>
           </div>
         </> : <>
-          <p>{t('LaiVox 云端精编 · 预计约 {requests} 次云端处理。', { requests: Math.max(1, plan.estimate.requests || 1) })}</p>
+          <p>{chapterChars > 0
+            ? t('LaiVox 云端精编 · 预计处理约 {chars} 字（约 {requests} 次云端处理）。', { chars: chapterChars.toLocaleString(), requests: Math.max(1, plan.estimate.requests || 1) })
+            : t('LaiVox 云端精编 · 预计约 {requests} 次云端处理。', { requests: Math.max(1, plan.estimate.requests || 1) })}</p>
           {aiView?.text && <p>{aiView.text}</p>}
           {aiView?.low && (aiView.showPackLink || aiView.showUpgradePro) && <div className="lv-inline">
             {aiView.showPackLink && <a href={aiView.aiPackHref} target="_blank" rel="noopener noreferrer"

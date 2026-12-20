@@ -303,7 +303,19 @@ export function Shell({ player, navigation, memory, isPanelActive, useSessions, 
   }
   function chooseScene(value) {
     void (async () => {
-      if (value !== scene.scene && !await guardLeave()) return
+      if (value === scene.scene) {
+        if (scene.sheet) closePanel()
+        return
+      }
+      if (!await guardLeave()) return
+      if (scene.sheet || w.panel) {
+        const hadSettings = scene.sheet === 'settings' || Boolean(w.panel)
+        w.setPanel(null); scene.closeSheet(); setTheme(null); setSkin(null)
+        if (hadSettings) {
+          try { window.dispatchEvent(new Event('lv-settings-closed')) } catch {}
+        }
+      }
+      if (w.dialog?.kind === 'plan') w.answer(null)
       if (value === 'library') exitShelfDetail()
       scene.setScene(value)
     })()
@@ -530,7 +542,7 @@ export function Shell({ player, navigation, memory, isPanelActive, useSessions, 
     <input ref={fileInput} type="file" hidden accept=".txt,.epub,.pdf,.md,.markdown,.docx,.html,.htm" onChange={event=>{
       const file=event.target.files?.[0];event.target.value='';handleImportFile(file)
     }}/>
-    <TopBar chapter={chapter} draftBookTitle={w.appendBook?.title} books={books.value?.books} openBook={id=>nav({book:id})} scene={scene.scene} setScene={chooseScene} tasks={inProgress} openQueue={()=>openQueue()} openSettings={()=>scene.openSheet('settings')} openRail={()=>setShelfOpen(true)}/>
+    <TopBar chapter={chapter} draftBookTitle={w.appendBook?.title} books={books.value?.books} openBook={id=>nav({book:id})} scene={scene.scene} setScene={chooseScene} tasks={inProgress} activeTasks={(w.jobCounts.running ?? 0) + (w.jobCounts.queued ?? 0)} pausedTasks={w.jobCounts.paused ?? 0} openQueue={()=>openQueue()} openSettings={()=>scene.openSheet('settings')} openRail={()=>setShelfOpen(true)}/>
     <div className="lv-shell-body">
       {width>=1024 && (scene.scene==='listen' || scene.scene==='studio') && (chapter || w.booting) && rail}
       <div className="lv-scene-room">
@@ -557,14 +569,15 @@ export function Shell({ player, navigation, memory, isPanelActive, useSessions, 
       </div>
     </div>
     {(scene.scene === 'listen' || scene.scene === 'studio') && !(scene.scene === 'studio' && w.creating) && <SaveBar w={w} save={save}/>}
-    {!(scene.scene === 'listen' && (!chapter || (!chapter.media?.length && !['queued', 'running', 'paused'].includes(chapter.operation?.state))) && !player.getSnapshot().segments.length) && <TransportDock player={player} chapter={chapter} view={view} engines={w.engines} refresh={w.refresh} listenOlder={w.listenOlder} notify={notify} listenFrom={w.listenFrom} clearListen={w.clearListen} jumpBookmark={chapter?.playback?.bookmark?jumpBookmark:null} clearAudio={chapter?.media?.some(part=>part.ready)?()=>w.clearAudio({chapter:chapter.id}):null} openNotes={openNotes} confirmAudioDownload={downloadDisclaimer.requestDownload}/>}
+    {!(scene.scene === 'listen' && (!chapter || (!chapter.media?.length && !['queued', 'running', 'paused'].includes(chapter.operation?.state))) && !player.getSnapshot().segments.length) && <TransportDock player={player} chapter={chapter} view={view} engines={w.engines} refresh={w.refresh} listenOlder={w.listenOlder} notify={notify} listenFrom={w.listenFrom} clearListen={w.clearListen} jumpBookmark={chapter?.playback?.bookmark?jumpBookmark:null} clearAudio={chapter?.media?.some(part=>part.ready)?()=>w.clearAudio({chapter:chapter.id}):null} openNotes={openNotes} confirmAudioDownload={downloadDisclaimer.requestDownload} hideGapNotice={scene.scene === 'listen' && scene.immersive}/>}
     <ToastRegion message={w.notice} onDismiss={w.clearNotice}/>
     {shelfOpen && width<1024 && <Overlay title={t("目录")} variant="shelf" close={()=>setShelfOpen(false)} {...appearance}>{rail}<button onClick={()=>{setShelfOpen(false);chooseScene('library')}}>{t("打开书架")}</button></Overlay>}
     {scene.sheet==='queue' && <Sheet title={t("任务")} close={closePanel}>
       <QueueSheet scope={w.queueScope} clearScope={()=>w.setQueueScope(null)} actions={w.actions} refreshKey={activity} decide={w.decide} notify={notify}
+        packPage={w.packLink || w.keyInfo?.packPage} onPreparePack={w.preparePackLink}
         run={async(id,action,extra)=>{const result=await w.jobAction(id,action,extra);bumpActivity(n=>n+1);return result}} close={closePanel} open={(chapter,job)=>nav({chapter,job})} openStorage={()=>scene.openSheet('settings','storage')}/>
     </Sheet>}
-    {scene.sheet==='settings' && <Sheet title={t("设置")} className="lv-sheet-settings" close={closePanel}>{w.error && <p className="lv-settings-top-error" role="alert">{w.error}</p>}<SettingsSheet focus={scene.focus} w={w} space={books.value?.space} player={player} announcements={announcements} laivoxActive={laivoxActive} openVoices={() => { closePanel(); chooseScene('voices') }} openScene={name => { closePanel(); chooseScene(name) }}/></Sheet>}
+    {scene.sheet==='settings' && <Sheet title={t("设置")} className="lv-sheet-settings" close={closePanel}>{w.error && <p className="lv-settings-top-error" role="alert">{w.error}</p>}<SettingsSheet focus={scene.focus} w={w} space={books.value?.space} player={player} announcements={announcements} laivoxActive={laivoxActive} openVoices={() => chooseScene('voices')} openScene={name => chooseScene(name)}/></Sheet>}
     {scene.sheet==='notes' && notesTarget?.book && <Sheet title={t("听书批注")} close={closePanel}><NotesSheet key={notesTarget.book || 'none'} book={notesTarget.book} bookTitle={notesTarget.bookTitle} draftNote={notesTarget.draft} navigate={target => void nav(target)} close={closePanel} notify={notify} onChanged={() => void w.reloadNotes()}/></Sheet>}
     {scene.sheet==='lexicon' && <Sheet title={t("发音词典")} close={closePanel}><LexiconSheet bookId={chapter?.book ?? null} bookTitle={chapter?.bookTitle ?? ''} notify={notify} decide={w.decide} onChanged={() => { setLexiconRev(v => v + 1); void w.refresh?.(undefined, undefined, true) }}/></Sheet>}
     {scene.sheet==='presets' && <Sheet title={t("配音方案与批量制作")} close={closePanel}><PresetsSheet bookId={(shelfBook?.id && shelfBook.id !== 'chat_readings') ? shelfBook.id : (!chapter?.isSnippet ? (chapter?.book ?? null) : null)} bookTitle={(shelfBook?.id && shelfBook.id !== 'chat_readings') ? (shelfBook?.title ?? '') : (!chapter?.isSnippet ? (chapter?.bookTitle ?? '') : '')} hasDirtyDraft={Boolean(w.dirty)} engines={w.engines} currentEngine={options.engine} currentMode={options.mode} selectedChapterIds={[...w.selection.keys()]} unmappedEngines={unmappedEngines} notify={notify} decide={w.decide} openSettings={focus => scene.openSheet('settings', focus)} onApplied={() => { w.refreshShelf?.(); void w.refresh?.(undefined, undefined, true) }}/></Sheet>}

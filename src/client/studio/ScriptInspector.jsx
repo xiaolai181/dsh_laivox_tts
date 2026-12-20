@@ -5,7 +5,7 @@ import { Icon } from '../components/Icon.jsx'
 import { INSTRUCT_MAX, INSTRUCT_PRESETS, presetIntensity } from '../../domain/voice-direction.mjs'
 import { resolveInlinePronunciation } from '../../domain/pronunciation.mjs'
 import { stripPauseMarkup } from '../../domain/pause-markup.mjs'
-import { roleDisplayName } from '../i18n/display.mjs'
+import { isDirectedNeutral, roleDisplayName } from '../i18n/display.mjs'
 import { pickTakeKey } from './scriptAudio.mjs'
 
 const EMOTION_LABELS = { neutral: '平静', happy: '喜悦', sad: '悲伤', angry: '愤怒', afraid: '害怕', tense: '紧张', gentle: '温柔' }
@@ -224,12 +224,21 @@ export function ScriptInspector({
     <div className="lv-inspector-section">
       <span>{t('情绪预设')}</span>
       <div className="lv-chip-row" role="group" aria-label={t('第 {v1} 段情绪', { v1: number })}>
-        {Object.entries(EMOTION_LABELS).map(([id, label]) => <button key={id} type="button" className="lv-chip"
-          aria-pressed={part.emotion === id} disabled={readOnly}
-          onClick={() => onChange?.(part, { emotion: id, intensity: id === 'neutral' ? 0 : (part.intensity === 2 ? 2 : presetIntensity(id, 0)) })}>
-          {t(label)}
-        </button>)}
+        {Object.entries(EMOTION_LABELS).map(([id, label]) => {
+          const directed = isDirectedNeutral(part)
+          const pressed = id === 'neutral' ? (part.emotion === 'neutral' && !directed) : part.emotion === id
+          return <button key={id} type="button" className="lv-chip"
+            aria-pressed={pressed} disabled={readOnly}
+            onClick={() => onChange?.(part, {
+              emotion: id,
+              intensity: id === 'neutral' ? 0 : (part.intensity === 2 ? 2 : presetIntensity(id, 0)),
+              ...(id === 'neutral' && directed ? { instruct: undefined } : {}),
+            })}>
+            {t(label)}
+          </button>
+        })}
       </div>
+      {isDirectedNeutral(part) && <small className="lv-muted">{t('当前按演播指令演绎')}</small>}
       {showIntensity && <div className="lv-chip-row">
         <button type="button" className="lv-chip" aria-pressed={part.intensity !== 2} disabled={readOnly}
           onClick={() => onChange?.(part, { intensity: 1 })}>{t('一般强度')}</button>

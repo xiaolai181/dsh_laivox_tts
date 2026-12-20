@@ -1545,7 +1545,7 @@ export function createJobQueue({ library, editorial, llm, gatewayFor, errorCode,
     const gw = await gatewayFor(undefined, signal)
     const status = laivoxStatusView(gw)
     if (status.features?.aiEditorial !== true) throw new Error('DSH_AI_DISABLED')
-    if (status.aiPack?.held || status.denyCode === 'REFUND_PENDING') throw new Error('LAIVOX_AI_REFUND_PENDING')
+    if (status.aiPack?.held || (!status.aiAllowed && status.denyCode === 'REFUND_PENDING')) throw new Error('LAIVOX_AI_REFUND_PENDING')
     const allowed = status.aiAllowed || status.aiPackAvailable || Boolean(status.aiPack?.active && !status.aiPack?.held)
     if (!allowed) throw new Error('DSH_AI_QUOTA_REQUIRED')
     let usage = null
@@ -1826,11 +1826,11 @@ export function createJobQueue({ library, editorial, llm, gatewayFor, errorCode,
     for (const group of packEstimateGroups(rows)) {
       signal?.throwIfAborted()
       const estimated = await library.estimateGroup(group.map(row => row.id), input, {
-        cleanWindow: needsCloud && !needsLocalModel ? 6000 : CLEAN_WINDOW,
+        cleanWindow: CLEAN_WINDOW,
         castWindow: { chars: CAST_WINDOW, segments: castSegmentsFor(resolved) },
-        extract: needsCloud && !needsLocalModel ? EXTRACT_SCRIPT : false,
-        version: needsCloud && !needsLocalModel ? undefined : SEGMENT_VERSION_CAST,
-        extractChars: needsCloud && !needsLocalModel ? 4000 : extractWindowChars(resolved),
+        extract: false,
+        version: SEGMENT_VERSION_CAST,
+        extractChars: extractWindowChars(resolved),
       })
       for (const item of estimated) counted.set(item.id, item)
     }

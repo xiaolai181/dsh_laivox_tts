@@ -26,6 +26,7 @@ export const messages = {
   LAIVOX_KEY_REQUIRED: 'LaiVox 为增值付费引擎，请在官网获取 API Key 后在设置中保存。',
   LAIVOX_KEY_INVALID: 'LaiVox Key 已失效。如果刚在官网更换或改绑了 Key，请在设置里粘贴新 Key。',
   LAIVOX_KEY_SUSPENDED: 'Key 因在多处使用已停用，请重新获取。',
+  PAIR_EXPIRED: '配对已过期，请重新点击一键连接',
   LAIVOX_KEY_HELD: '这个 Key 在多个网络同时使用，已暂停；再次发生会被停用。',
   LAIVOX_AUDIO_GONE: '这一段的音频已经不在，将自动重新提交。',
   LAIVOX_LOCAL_LOST: '这一段已经下载，但本地没有保存成功，远端结果也已过期。需要重新制作，可能会再次消耗朗读额度。',

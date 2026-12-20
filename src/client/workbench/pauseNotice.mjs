@@ -1,5 +1,6 @@
 import { deferText, translate as t } from '../i18n/locale.mjs'
 import { pacePauseReason } from './laivox.mjs'
+import { withPackTab } from './packLink.mjs'
 
 export const NEEDS_ACTION_KINDS = new Set(['account', 'membership', 'quota', 'outdated', 'voice'])
 export const MAX_PAUSED_SCAN_PAGES = 10
@@ -16,6 +17,9 @@ export function pauseActionSpec(pause, packPage) {
   if (pause.kind === 'quota' && pause.canAuthorize) return { type: 'openDay', label: '开启下一个使用日' }
   if (pause.kind === 'account') return { type: 'settings', label: '打开设置' }
   if (pause.kind === 'voice') return { type: 'roles', label: '打开角色' }
+  if ((pause.kind === 'quota' || pause.kind === 'membership') && pause.ledger === 'ai_pack' && packPage) {
+    return { type: 'link', href: withPackTab(packPage, 'ai'), label: '选购 AI 精编包 ↗' }
+  }
   if ((pause.kind === 'quota' || pause.kind === 'membership') && pause.ledger === 'pack' && packPage) {
     return { type: 'link', href: packPage, label: pause.poolReason === 'pace_limit' ? '升级时长包 ↗' : '购买朗读时长包 ↗' }
   }

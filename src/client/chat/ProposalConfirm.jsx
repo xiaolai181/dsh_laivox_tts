@@ -5,6 +5,7 @@ import { Icon } from '../components/Icon.jsx'
 import { modelIdentity, ModelOptions } from '../editorial/ModelOptions.jsx'
 import { confirmButtonDisabled, makeSummary, proposalSummary } from './proposalConfirm.mjs'
 import { resolveEngineLabel } from '../../domain/role-voice-resolve.mjs'
+import { notePackOpened } from '../workbench/packLink.mjs'
 
 // A proposal under the reply, in the dock or on its tool card: a text to read
 // (laivox_propose, /laivox) or a production batch for a book (laivox_make).
@@ -298,6 +299,19 @@ function MakeConfirm({ proposal, session, actions, onSettled }) {
   const keyMissingByPlan = blockCode === 'LAIVOX_KEY_REQUIRED'
   const keyMissing = useKeyMissing(summary.engine === 'LaiVox') || keyMissingByPlan
   const planBlocked = Boolean(blockCode && !keyMissingByPlan)
+  const isRefundBlocked = Boolean(synthBlock?.refundHeld || blockCode === 'LAIVOX_AI_REFUND_PENDING' || blockCode === 'REFUND_PENDING')
+  const [packUrls, setPackUrls] = useState({ packPage: '', aiPackPage: '' })
+  useEffect(() => {
+    if (!planBlocked || isRefundBlocked) return undefined
+    let live = true
+    get('key').then(info => {
+      if (!live || !info) return
+      setPackUrls({ packPage: info.packPage || '', aiPackPage: info.aiPackPage || '' })
+    }).catch(() => {})
+    return () => { live = false }
+  }, [planBlocked, isRefundBlocked])
+  const buyHref = cloudBlock === 'DSH_AI_QUOTA_REQUIRED' ? packUrls.aiPackPage : packUrls.packPage
+  const buyLabel = cloudBlock === 'DSH_AI_QUOTA_REQUIRED' ? t('选购 AI 精编包 ↗') : t('购买朗读时长包 ↗')
   return <div className="lv-hproposal">
     <div className="lv-hline">
       <span className="lv-hdot" aria-hidden="true"/>
@@ -310,6 +324,9 @@ function MakeConfirm({ proposal, session, actions, onSettled }) {
           if (planBlocked || !hosted.plan || (summary.usesAi && !hosted.plan.confirmation)) return
           return actions.confirm(session, proposal.id, { confirmation: hosted.plan.confirmation, costConfirmation: costConfirmation(hosted.plan) })
         }) }}>{busy ? t('正在加入…') : keyMissing ? t('先连接 LaiVox') : t('确认制作')}</button>
+        {planBlocked && !isRefundBlocked && buyHref && (
+          <a className="lv-hbtn" href={buyHref} target="_blank" rel="noopener noreferrer" onClick={() => notePackOpened()}>{buyLabel}</a>
+        )}
         {planBlocked && <button className="lv-hbtn" type="button" onClick={() => requestSettings()}>{t('去设置')}</button>}
         <button className="lv-hbtn" disabled={busy} onClick={() => settle(() => actions.dismiss(session, proposal.id))}>{t("忽略")}</button>
         <button className="lv-hbtn" disabled={busy} aria-expanded={open} onClick={() => setOpen(value => !value)}>

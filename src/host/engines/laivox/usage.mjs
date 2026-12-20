@@ -5,7 +5,7 @@
 // response then repeats the same request instead of opening one more day.
 // Pool accounts and pack keys have no days to open: the allowance is granted up
 // front and lasts until it runs out or expires.
-import { PACK_PAGE } from './client.mjs'
+import { isAllowedPairAuthorizeUrl, PACK_PAGE, requestPairPoll, requestPairStart } from './client.mjs'
 
 const featureOn = status => status?.features?.usage === true
 
@@ -200,10 +200,36 @@ export function qqContactView(raw) {
   return { url: urlText, number, qrDataUrl: qr }
 }
 
+function pendingOrderView(raw) {
+  if (!raw || typeof raw !== 'object') return null
+  const id = typeof raw.merchant_order_id === 'string' ? raw.merchant_order_id : ''
+  if (!id) return null
+  return {
+    merchantOrderId: id,
+    productKind: typeof raw.product_kind === 'string' ? raw.product_kind : '',
+    amountCents: Number.isFinite(Number(raw.amount_cents)) ? Number(raw.amount_cents) : 0,
+    createdAt: text(raw.created_at),
+  }
+}
+
+function recentGrantView(raw) {
+  if (!raw || typeof raw !== 'object') return null
+  const id = typeof raw.merchant_order_id === 'string' ? raw.merchant_order_id : ''
+  if (!id) return null
+  return {
+    merchantOrderId: id,
+    productKind: typeof raw.product_kind === 'string' ? raw.product_kind : '',
+    grantTtsCentis: Number.isFinite(Number(raw.grant_tts_centis)) ? Number(raw.grant_tts_centis) : 0,
+    grantAi: Number.isFinite(Number(raw.grant_ai)) ? Number(raw.grant_ai) : 0,
+    paidAt: text(raw.paid_at),
+  }
+}
+
 export function laivoxStatusView({ account, status }) {
   const features = status?.features ?? {}
   return {
     account,
+    emailMasked: typeof status?.email_masked === 'string' ? status.email_masked : '',
     expiresAt: typeof status?.key_expires_at === 'string' ? status.key_expires_at : null,
     synthesisAllowed: status?.synthesis_allowed !== false,
     aiAllowed: status?.ai_allowed === true,
@@ -215,6 +241,8 @@ export function laivoxStatusView({ account, status }) {
       pack: features.pack === true,
       aiEditorial: features.ai === true,
       aiPack: features.ai_pack === true,
+      pair: features.pair === true,
+      ledgerSwitch: features.ledger_switch === true,
     },
     minVersion: typeof status?.client?.min_version === 'string' ? status.client.min_version : '',
     outdated: status?.client?.outdated === true,
@@ -226,7 +254,76 @@ export function laivoxStatusView({ account, status }) {
     pack: packView(status?.pack),
     aiPackAvailable: status?.ai_pack_available === true,
     aiPack: aiPackView(status?.ai_pack),
+    pendingOrder: pendingOrderView(status?.pending_order),
+    recentGrant: recentGrantView(status?.recent_grant),
     qqContact: qqContactView(status?.qq_contact),
+  }
+}
+
+// Host-only pairing secrets: never returned to renderer.
+const PAIR_MAX_ENTRIES = 16
+const pairSecrets = new Map()
+
+function prunePairSecrets(now) {
+  for (const [id, item] of pairSecrets.entries()) {
+    if (!item || item.expiresAt <= now) pairSecrets.delete(id)
+  }
+  while (pairSecrets.size >= PAIR_MAX_ENTRIES) {
+    const oldest = pairSecrets.keys().next().value
+    if (!oldest) break
+    pairSecrets.delete(oldest)
+  }
+}
+
+export async function laivoxPairStart(signal, now = Date.now()) {
+  const data = await requestPairStart(signal)
+  const pairId = typeof data?.pair_id === 'string' ? data.pair_id.trim() : ''
+  const pollSecret = typeof data?.poll_secret === 'string' ? data.poll_secret.trim() : ''
+  const userCode = typeof data?.user_code === 'string' ? data.user_code.trim() : ''
+  const authorizeUrl = typeof data?.authorize_url === 'string' ? data.authorize_url.trim() : ''
+  if (!/^[0-9a-f]{64}$/iu.test(pairId) || !pollSecret || !userCode || !isAllowedPairAuthorizeUrl(authorizeUrl)) {
+    throw new Error('LAIVOX_REQUEST_FAILED')
+  }
+  const expiresInSec = Math.min(900, Math.max(30, Number(data?.expires_in) || 600))
+  const intervalMs = Math.min(10_000, Math.max(1500, Number(data?.interval_ms) || 2500))
+  const expiresAt = now + expiresInSec * 1000
+  prunePairSecrets(now)
+  pairSecrets.set(pairId, { pollSecret, expiresAt })
+  return { pairId, userCode, authorizeUrl, expiresAt, intervalMs }
+}
+
+export async function laivoxPairPoll(pairIdRaw, setKey, signal, now = Date.now()) {
+  const pairId = typeof pairIdRaw === 'string' ? pairIdRaw.trim() : ''
+  if (!/^[0-9a-f]{64}$/iu.test(pairId)) throw new Error('INVALID_INPUT')
+  prunePairSecrets(now)
+  const entry = pairSecrets.get(pairId)
+  if (!entry || entry.expiresAt <= now) throw new Error('PAIR_EXPIRED')
+  const data = await requestPairPoll({ pairId, pollSecret: entry.pollSecret }, signal)
+  if (data?.status === 'pending') {
+    const intervalMs = Math.min(10_000, Math.max(1500, Number(data?.interval_ms) || 2500))
+    return { status: 'pending', intervalMs }
+  }
+  if (data?.status === 'approved' && typeof data?.api_key === 'string' && data.api_key) {
+    pairSecrets.delete(pairId)
+    const key = await setKey(data.api_key, signal)
+    return { status: 'approved', connected: true, key }
+  }
+  pairSecrets.delete(pairId)
+  throw new Error('PAIR_EXPIRED')
+}
+
+export async function laivoxSwitchLedger(gatewayFor, forgetCache, ledgerRaw, signal) {
+  const ledger = ledgerRaw === 'pack' ? 'pack' : (ledgerRaw === 'membership' ? 'membership' : '')
+  if (!ledger) throw new Error('INVALID_INPUT')
+  const { client } = await gatewayFor(undefined, signal)
+  const res = await client.switchLedger(ledger, signal)
+  forgetCache?.()
+  const freshGw = await gatewayFor(undefined, signal, true)
+  return {
+    ok: true,
+    ledger: res?.ledger === 'pack' ? 'pack' : 'membership',
+    changed: Boolean(res?.changed),
+    status: laivoxStatusView(freshGw),
   }
 }
 

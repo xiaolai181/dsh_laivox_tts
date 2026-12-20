@@ -14,7 +14,7 @@ export const CUSTOM_PROVIDER_MANIFESTS = Object.freeze({
   siliconflow: Object.freeze({
     id: 'siliconflow',
     label: '硅基流动 SiliconFlow (CosyVoice2)',
-    description: '国内直连低延迟首选；支持 CosyVoice2-0.5B（中英日韩+方言）、8 预置音色与上传参考音色 URI。',
+    description: '国内直连低延迟首选，支持中英日韩与多种方言，提供预置音色及自定义参考音色。',
     defaultBaseUrl: 'https://api.siliconflow.cn/v1',
     altBaseUrls: Object.freeze([
       Object.freeze({ label: '国内站 (.cn)', url: 'https://api.siliconflow.cn/v1' }),
@@ -56,7 +56,7 @@ export const CUSTOM_PROVIDER_MANIFESTS = Object.freeze({
   dashscope: Object.freeze({
     id: 'dashscope',
     label: '阿里云百炼 DashScope',
-    description: 'Qwen3 直连，CosyVoice 与 Qwen Audio 3.1 请填写百炼业务空间 HTTP 地址 https://{WorkspaceId}.cn-beijing.maas.aliyuncs.com。',
+    description: '阿里云百炼语音合成，支持多种中文与多语种音色；使用部分模型时需填写业务空间地址。',
     defaultBaseUrl: 'https://dashscope.aliyuncs.com',
     altBaseUrls: Object.freeze([
       Object.freeze({ label: '北京 (华北2)', url: 'https://dashscope.aliyuncs.com' }),
@@ -109,7 +109,7 @@ export const CUSTOM_PROVIDER_MANIFESTS = Object.freeze({
   minimax: Object.freeze({
     id: 'minimax',
     label: 'MiniMax T2A v2',
-    description: '长文本主力引擎；纯 Bearer 鉴权无需 GroupId，原生返回 hex 音频。',
+    description: '适合长文本稳定朗读，填入 API Key 即可连接使用。',
     defaultBaseUrl: 'https://api.minimax.cn',
     altBaseUrls: Object.freeze([
       Object.freeze({ label: '国内默认 (api.minimax.cn)', url: 'https://api.minimax.cn' }),
@@ -162,7 +162,7 @@ export const CUSTOM_PROVIDER_MANIFESTS = Object.freeze({
   breeze: Object.freeze({
     id: 'breeze',
     label: 'Breeze Blue TTS',
-    description: '支持语气指令与多方言音色筛选；原生 24kHz 输出，单段安全切分 ≤800 字符。',
+    description: '支持语气指令与多方言音色筛选，声音自然清晰。',
     defaultBaseUrl: 'https://api.breeze.blue',
     altBaseUrls: Object.freeze([]),
     portalUrl: 'https://breezeblue.ai',
@@ -201,7 +201,7 @@ export const CUSTOM_PROVIDER_MANIFESTS = Object.freeze({
   elevenlabs: Object.freeze({
     id: 'elevenlabs',
     label: 'ElevenLabs',
-    description: '海外高拟真多语种引擎；填写 API Key 后可同步账号音色列表并直接试听官方样音。',
+    description: '多语种高拟真声音平台，填写 API Key 后可同步账号音色并试听样音。',
     defaultBaseUrl: 'https://api.elevenlabs.io',
     altBaseUrls: Object.freeze([]),
     portalUrl: 'https://elevenlabs.io/app/settings/api-keys',
@@ -249,7 +249,7 @@ export const CUSTOM_PROVIDER_MANIFESTS = Object.freeze({
   'fish-audio': Object.freeze({
     id: 'fish-audio',
     label: 'Fish Audio',
-    description: '支持 s3-pro 多语种克隆声线；建议选择固定音色 ID，避免逐句变声。',
+    description: '支持多语种克隆声线；建议选定固定音色以保持听感一致。',
     defaultBaseUrl: 'https://api.fish.audio',
     altBaseUrls: Object.freeze([]),
     portalUrl: 'https://fish.audio/zh-CN/go-api/api-keys',
@@ -297,7 +297,7 @@ export const CUSTOM_PROVIDER_MANIFESTS = Object.freeze({
   mimo: Object.freeze({
     id: 'mimo',
     label: '小米 MiMo V2.5 TTS',
-    description: '通过 /v1/chat/completions 返回音频，支持语气指令与 9 个中英预置音色。',
+    description: '小米语音合成，支持语气指令与 9 个中英预置音色。',
     defaultBaseUrl: 'https://api.xiaomimimo.com/v1',
     altBaseUrls: Object.freeze([
       Object.freeze({ label: '按量付费', url: 'https://api.xiaomimimo.com/v1' }),
@@ -338,7 +338,7 @@ export const CUSTOM_PROVIDER_MANIFESTS = Object.freeze({
   'local-http': Object.freeze({
     id: 'local-http',
     label: '自建本地配音（OpenAI 兼容）',
-    description: '仅支持接入遵循标准 OpenAI TTS 格式（POST /v1/audio/speech 返回 WAV/MP3 二进制音频）的自建本地配音；本地部署与调试排障由用户自行负责，不提供本地环境排障或解释支持。',
+    description: '接入遵循标准 OpenAI TTS 格式的自建本地配音服务；本地部署与故障排查由用户自行负责，不提供本地环境排障支持。',
     defaultBaseUrl: 'http://localhost:8880/v1/audio/speech',
     altBaseUrls: Object.freeze([]),
     portalUrl: null,

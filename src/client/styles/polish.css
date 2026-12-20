@@ -64,9 +64,11 @@
 .lv-inspector .lv-row-editor { transition: none; }
 
 .lv-studio .lv-role-card {
-  position: relative; display: grid; grid-template-columns: minmax(0, 1fr); gap: 8px; align-items: start;
-  padding: 14px 14px 14px 18px; overflow: hidden;
+  position: relative; display: flex; flex-direction: column; gap: 8px; align-items: stretch;
+  padding: 14px 14px 14px 18px; overflow: hidden; min-width: 0;
 }
+.lv-studio .lv-role-card > .lv-role-head, .lv-studio .lv-role-card > .lv-role-voice { width: 100%; }
+.lv-studio .lv-role-card > .lv-role-voice { margin-top: auto; }
 .lv-studio .lv-role-card::before {
   content: ""; position: absolute; left: 0; top: 0; bottom: 0; width: 4px;
   background: var(--lv-role-color, var(--lv-ink-dim));
@@ -76,7 +78,7 @@
 .lv-role-voice { display: flex; align-items: center; gap: 8px; min-width: 0; }
 .lv-role-edge summary { cursor: pointer; color: var(--lv-ink-mute); }
 .lv-ui .lv-role-pick { flex: 1; min-width: 0; display: flex; justify-content: space-between; align-items: center; gap: 8px; text-align: left; }
-.lv-ui .lv-role-pick span { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.lv-ui .lv-role-pick .lv-role-pick-label { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .lv-ui .lv-role-pick small { flex: none; white-space: nowrap; }
 .lv-role-edge { color: var(--lv-ink-mute); }
 .lv-role-list { display: flex; flex-direction: column; }

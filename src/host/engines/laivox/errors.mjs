@@ -112,7 +112,8 @@ export function laivoxPauseInfo(error) {
   }
   // Which ledger the key draws on, and whether the other one could be used instead (newer gateways).
   const details = error?.details ?? {}
-  if (details.ledger === 'pack' || details.ledger === 'membership') info.ledger = details.ledger
+  if (details.ledger === 'ai_pack' || error?.message === 'DSH_AI_QUOTA_REQUIRED' || error?.message === 'AI_QUOTA_EXCEEDED' || error?.message === 'DAILY_AI_LIMIT' || error?.message === 'DAILY_TOKEN_LIMIT') info.ledger = 'ai_pack'
+  else if (details.ledger === 'pack' || details.ledger === 'membership') info.ledger = details.ledger
   // Older gateways put the ledger only inside usage_day (pack / account).
   else if (day && typeof day === 'object' && (day.ledger === 'pack' || day.ledger === 'account')) info.ledger = day.ledger === 'pack' ? 'pack' : 'membership'
   if (typeof details.membership_available === 'boolean') info.membershipAvailable = details.membership_available

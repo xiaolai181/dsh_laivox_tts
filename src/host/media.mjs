@@ -209,6 +209,46 @@ export function collectExportEnginesUsed(items = []) {
   return finalizeCompliance(used)
 }
 
+function resampledFrames(srcFrames, srcRate, dstRate) {
+  if (!Number.isFinite(srcFrames) || srcFrames <= 0) return 0
+  if (srcRate === dstRate) return srcFrames
+  return Math.max(1, Math.round(srcFrames * dstRate / srcRate))
+}
+
+function resolveMixedTargetFormat(rows, format) {
+  const first = rows[0]
+  const firstRate = first?.rate || 24000
+  const firstChannels = first?.channels || 1
+  const mixed = rows.some(row => (row?.rate || 24000) !== firstRate || (row?.channels || 1) !== firstChannels)
+  if (!mixed) return { mixed: false, rate: firstRate, channels: firstChannels }
+  const uniqueRates = new Set(rows.map(row => row?.rate || 24000))
+  const rate = uniqueRates.size === 1 ? firstRate : chooseStemsTargetRate(rows, format)
+  const channels = rows.some(row => (row?.channels || 1) === 2) ? 2 : 1
+  return { mixed: true, rate, channels }
+}
+
+function entryTotals(parts, keyRows, dsp, rate, channels, mixed) {
+  const { totalBytes: gapBytes } = planGapBytes(parts, dsp, rate, channels)
+  const audioFrames = mixed
+    ? keyRows.reduce((total, item) => total + resampledFrames(logicalFrames(item), item.rate || 24000, rate), 0)
+    : keyRows.reduce((total, item) => total + logicalFrames(item), 0)
+  const audioBytes = mixed
+    ? audioFrames * channels * 2
+    : keyRows.reduce((total, item) => total + logicalPcmBytes(item), 0)
+  const frames = audioFrames + Math.round(gapBytes / (channels * 2))
+  const bytes = audioBytes + gapBytes
+  return { frames, bytes, seconds: frames / rate }
+}
+
+export function singleBookWavBytes(plan) {
+  if (!plan?.ready?.length) return 0
+  const first = plan.ready[0]
+  const gapBytes = plan.ready.length > 1
+    ? Math.round(first.rate * CHAPTER_GAP_SECONDS) * first.channels * 2 * (plan.ready.length - 1)
+    : 0
+  return plan.ready.reduce((sum, entry) => sum + entry.bytes, 0) + gapBytes
+}
+
 export async function planBookExport(library, book, format, signal, { chapterSet = null, from = null, to = null, requireSameFormat = false, audioDsp = undefined, allowPartial = false } = {}) {
   const dsp = audioDsp === undefined ? ((await library.settings?.())?.values?.audioDsp ?? null) : audioDsp
   const allChapters = []
@@ -227,13 +267,13 @@ export async function planBookExport(library, book, format, signal, { chapterSet
   })
   const ready = []
   const skipped = []
+  const pending = []
   const usedEngines = new Set()
   const audioKeyMap = typeof library.audioKeysForChapters === 'function'
     ? await library.audioKeysForChapters(chapters.map(row => row.id))
     : null
   if (!chapters.length) return { chapters, ready, skipped, title: '小说配音（LaiVox）', totalSeconds: 0, ...finalizeCompliance(usedEngines) }
   const title = (await library.chapter(chapters[0].id)).bookTitle
-  let baseFormat = null
   for (const row of chapters) {
     signal?.throwIfAborted?.()
     if (!row.hasAudio) { skipped.push({ row, reason: '尚未生成音频' }); continue }
@@ -252,29 +292,40 @@ export async function planBookExport(library, book, format, signal, { chapterSet
     }
     const parts = allowPartial ? job.progress.parts.filter(part => keys.has(part.key)) : job.progress.parts
     if (!parts.length) { skipped.push({ row, reason: '尚未生成音频' }); continue }
-    const first = keys.get(parts[0].key)
-    if (parts.some(part => { const item = keys.get(part.key); return item.rate !== first.rate || item.channels !== first.channels })) {
-      skipped.push({ row, reason: '音频格式不一致' })
+    const keyRows = parts.map(part => keys.get(part.key))
+    const uniqueRates = new Set(keyRows.map(item => item.rate || 24000))
+    const firstRate = keyRows[0].rate || 24000
+    if (uniqueRates.size === 1 && format === 'mp3' && !mp3RateSupported(firstRate)) {
+      skipped.push({ row, reason: `采样率 ${firstRate} 不支持 MP3` })
       continue
     }
-    if (format === 'mp3' && !mp3RateSupported(first.rate)) {
-      skipped.push({ row, reason: `采样率 ${first.rate} 不支持 MP3` })
-      continue
-    }
-    if (requireSameFormat) {
-      if (!baseFormat) baseFormat = { rate: first.rate, channels: first.channels }
-      else if (first.rate !== baseFormat.rate || first.channels !== baseFormat.channels) {
-        skipped.push({ row, reason: '音频格式与首章不一致' })
-        continue
-      }
-    }
+    const target = resolveMixedTargetFormat(keyRows, format)
     for (const part of parts) usedEngines.add(collectSegmentEngine(part, keys.get(part.key), job))
-    // Keep only what the archive needs up front; parts and keys are read again
-    // chapter by chapter while streaming, so a long book is not held in memory.
-    const { totalBytes: gapBytes } = planGapBytes(parts, dsp, first.rate, first.channels)
-    const frames = parts.reduce((total, part) => total + logicalFrames(keys.get(part.key)), 0) + Math.round(gapBytes / (first.channels * 2))
-    const bytes = parts.reduce((total, part) => total + logicalPcmBytes(keys.get(part.key)), 0) + gapBytes
-    ready.push({ row, job: job.id, rate: first.rate, channels: first.channels, bytes, frames, seconds: frames / first.rate })
+    if (requireSameFormat) {
+      pending.push({ row, job: job.id, parts, keyRows, target })
+    } else {
+      // Keep only what the archive needs up front; parts and keys are read again
+      // chapter by chapter while streaming, so a long book is not held in memory.
+      const totals = entryTotals(parts, keyRows, dsp, target.rate, target.channels, target.mixed)
+      ready.push({ row, job: job.id, rate: target.rate, channels: target.channels, ...totals })
+    }
+  }
+  if (requireSameFormat && pending.length) {
+    const firstTarget = pending[0].target
+    const bookMixed = pending.some(item => item.target.rate !== firstTarget.rate || item.target.channels !== firstTarget.channels)
+    let bookRate = firstTarget.rate
+    let bookChannels = firstTarget.channels
+    if (bookMixed) {
+      const allKeyRows = pending.flatMap(item => item.keyRows)
+      const allRates = new Set(allKeyRows.map(item => item.rate || 24000))
+      bookRate = allRates.size === 1 ? (allKeyRows[0].rate || 24000) : chooseStemsTargetRate(allKeyRows, format)
+      bookChannels = allKeyRows.some(item => (item.channels || 1) === 2) ? 2 : 1
+    }
+    for (const item of pending) {
+      const needsResample = item.target.mixed || item.keyRows.some(k => (k.rate || 24000) !== bookRate || (k.channels || 1) !== bookChannels)
+      const totals = entryTotals(item.parts, item.keyRows, dsp, bookRate, bookChannels, needsResample)
+      ready.push({ row: item.row, job: item.job, rate: bookRate, channels: bookChannels, ...totals })
+    }
   }
   const audioSeconds = ready.reduce((sum, entry) => sum + entry.seconds, 0)
   const gapSeconds = requireSameFormat && ready.length > 1 ? (ready.length - 1) * CHAPTER_GAP_SECONDS : 0
@@ -617,22 +668,36 @@ export function registerMediaRoutes(route, library, encodePcm = sharedEncodePcm,
     }
   }
 
-  async function* pcmRows(chapter, rows, signal, onRowDone, { gapPlan = null, loudnessTarget = 'off' } = {}) {
+  async function* pcmRows(chapter, rows, signal, onRowDone, { gapPlan = null, loudnessTarget = 'off', targetRate = null, targetChannels = null } = {}) {
     for (let index = 0; index < rows.length; index++) {
       const row = rows[index]
       signal?.throwIfAborted()
+      const dstRate = targetRate ?? row.rate ?? 24000
+      const dstChannels = targetChannels ?? row.channels ?? 1
       const gapBytes = index > 0 ? (gapPlan?.gapsBytes?.[index - 1] ?? 0) : 0
       if (gapBytes > 0) {
-        const gapSlice = Math.max(2, (row.rate || 24000) * (row.channels || 1) * 2 * PCM_SLICE_SECONDS)
+        const gapSlice = Math.max(2, dstRate * dstChannels * 2 * PCM_SLICE_SECONDS)
         yield* yieldSilence(gapBytes, gapSlice, signal)
       }
       const audio = await library.audio(chapter, row.key)
       if (!audio) throw new Error('AUDIO_MISSING')
+      const srcRate = audio.rate ?? row.rate ?? dstRate
+      const srcChannels = audio.channels ?? row.channels ?? dstChannels
       let pcm = await decodeStoredAudio(audio, signal)
       if (loudnessTarget && loudnessTarget !== 'off') {
-        pcm = applySoftLoudness(pcm, loudnessTarget, audio.rate, audio.channels)
+        pcm = applySoftLoudness(pcm, loudnessTarget, srcRate, srcChannels)
       }
-      const sliceBytes = Math.max(2, (audio.rate || 24000) * (audio.channels || 1) * 2 * PCM_SLICE_SECONDS)
+      if (srcRate !== dstRate || srcChannels !== dstChannels) {
+        const frameMeta = audio.frames != null ? audio : row
+        const expected = logicalPcmBytes(frameMeta)
+        if (expected > 0 && pcm.byteLength !== expected) throw new Error('STORED_AUDIO_DECODE_FAILED')
+        const srcFrames = logicalFrames(frameMeta)
+        const dstFrames = resampledFrames(srcFrames, srcRate, dstRate)
+        const dstBytes = dstFrames * dstChannels * 2
+        pcm = resamplePcm16(pcm, srcRate, srcChannels, dstRate, dstChannels, dstFrames)
+        if (pcm.byteLength !== dstBytes) throw new Error('STORED_AUDIO_DECODE_FAILED')
+      }
+      const sliceBytes = Math.max(2, dstRate * dstChannels * 2 * PCM_SLICE_SECONDS)
       if (pcm.byteLength <= sliceBytes) {
         yield pcm
       } else {
@@ -681,7 +746,6 @@ export function registerMediaRoutes(route, library, encodePcm = sharedEncodePcm,
     const keys = new Map((await library.audioKeys(entry.row.id)).map(item => [item.key, item]))
     const rows = parts.map(part => keys.get(part.key))
     if (!rows.length || rows.some(row => !row)) throw new Error('AUDIO_MISSING')
-    if (rows.some(row => row.rate !== entry.rate || row.channels !== entry.channels)) throw new Error('WAV_FORMAT_MISMATCH')
     return { rows, parts }
   }
 
@@ -705,13 +769,13 @@ export function registerMediaRoutes(route, library, encodePcm = sharedEncodePcm,
     const { rows, parts } = await chapterRows(entry)
     const gapPlan = planGapBytes(parts, dsp, entry.rate, entry.channels)
     yield wavHeader(entry.bytes, entry.rate, entry.channels)
-    yield* pcmRows(entry.row.id, rows, signal, undefined, { gapPlan, loudnessTarget: dsp?.loudnessTarget ?? DEFAULT_LOUDNESS_TARGET })
+    yield* pcmRows(entry.row.id, rows, signal, undefined, { gapPlan, loudnessTarget: dsp?.loudnessTarget ?? DEFAULT_LOUDNESS_TARGET, targetRate: entry.rate, targetChannels: entry.channels })
   }
 
   async function* mp3Content(entry, encode = encodePcm, signal, dsp = null) {
     const { rows, parts } = await chapterRows(entry)
     const gapPlan = planGapBytes(parts, dsp, entry.rate, entry.channels)
-    yield* encode(entry.rate, entry.channels, pcmRows(entry.row.id, rows, signal, undefined, { gapPlan, loudnessTarget: dsp?.loudnessTarget ?? DEFAULT_LOUDNESS_TARGET }))
+    yield* encode(entry.rate, entry.channels, pcmRows(entry.row.id, rows, signal, undefined, { gapPlan, loudnessTarget: dsp?.loudnessTarget ?? DEFAULT_LOUDNESS_TARGET, targetRate: entry.rate, targetChannels: entry.channels }))
   }
 
   async function* progressContent(inner, state) {
@@ -744,7 +808,7 @@ export function registerMediaRoutes(route, library, encodePcm = sharedEncodePcm,
       const entry = plan.ready[index]
       const { rows, parts } = await chapterRows(entry)
       const gapPlan = planGapBytes(parts, dsp, entry.rate, entry.channels)
-      yield* pcmRows(entry.row.id, rows, signal, undefined, { gapPlan, loudnessTarget: dsp?.loudnessTarget ?? DEFAULT_LOUDNESS_TARGET })
+      yield* pcmRows(entry.row.id, rows, signal, undefined, { gapPlan, loudnessTarget: dsp?.loudnessTarget ?? DEFAULT_LOUDNESS_TARGET, targetRate: entry.rate, targetChannels: entry.channels })
       if (state) state.done += 1
     }
   }
@@ -752,8 +816,7 @@ export function registerMediaRoutes(route, library, encodePcm = sharedEncodePcm,
   async function* singleBookAudio(plan, format, signal, state, encode = null, dsp = null) {
     const first = plan.ready[0]
     if (format === 'wav') {
-      const gapBytes = plan.ready.length > 1 ? Math.round(first.rate * CHAPTER_GAP_SECONDS) * first.channels * 2 * (plan.ready.length - 1) : 0
-      const totalBytes = plan.ready.reduce((sum, entry) => sum + entry.bytes, 0) + gapBytes
+      const totalBytes = singleBookWavBytes(plan)
       if (totalBytes > EXPORT_LIMIT - 36) throw new Error('WAV_FORMAT_MISMATCH')
       yield wavHeader(totalBytes, first.rate, first.channels)
       yield* mergedPcmStream(plan, signal, state, dsp)
@@ -921,8 +984,7 @@ export function registerMediaRoutes(route, library, encodePcm = sharedEncodePcm,
     const onRowDone = state ? () => { state.done += 1 } : undefined
     const countBytes = state ? bytes => { state.bytes += bytes } : undefined
     try {
-      const { rate, channels } = ordered[0]
-      if (ordered.some(row => row.rate !== rate || row.channels !== channels)) throw new Error('WAV_FORMAT_MISMATCH')
+      const { mixed, rate, channels } = resolveMixedTargetFormat(ordered, format)
       const dsp = await readAudioDsp()
       const gapPlan = planGapBytes(exportParts, dsp, rate, channels)
       const loudnessTarget = dsp?.loudnessTarget ?? DEFAULT_LOUDNESS_TARGET
@@ -931,15 +993,18 @@ export function registerMediaRoutes(route, library, encodePcm = sharedEncodePcm,
         const chapter = await library.chapter(job.chapter)
         const name = `${String(chapter.ordinal).padStart(3, '0')}-${sanitizeName(chapter.title, '章节')}.mp3`
         const disposition = attachment(name)
-        const iterator = encodePcm(rate, channels, pcmRows(job.chapter, ordered, request.signal, onRowDone, { gapPlan, loudnessTarget }))[Symbol.asyncIterator]()
+        const iterator = encodePcm(rate, channels, pcmRows(job.chapter, ordered, request.signal, onRowDone, { gapPlan, loudnessTarget, targetRate: rate, targetChannels: channels }))[Symbol.asyncIterator]()
         const stream = downloadStream(iterator, request.signal, settle, countBytes)
         return new Response(stream, { headers: { 'Content-Type': 'audio/mpeg', 'Content-Disposition': disposition } })
       }
-      const bytes = ordered.reduce((total, row) => total + logicalPcmBytes(row), 0) + gapPlan.totalBytes
+      const audioBytes = mixed
+        ? ordered.reduce((total, row) => total + resampledFrames(logicalFrames(row), row.rate || 24000, rate) * channels * 2, 0)
+        : ordered.reduce((total, row) => total + logicalPcmBytes(row), 0)
+      const bytes = audioBytes + gapPlan.totalBytes
       if (bytes > EXPORT_LIMIT - 36) throw new Error('WAV_FORMAT_MISMATCH')
       async function* chapterWav() {
         yield wavHeader(bytes, rate, channels)
-        yield* pcmRows(job.chapter, ordered, request.signal, onRowDone, { gapPlan, loudnessTarget })
+        yield* pcmRows(job.chapter, ordered, request.signal, onRowDone, { gapPlan, loudnessTarget, targetRate: rate, targetChannels: channels })
       }
       const stream = downloadStream(chapterWav(), request.signal, settle, countBytes)
       return new Response(stream, { headers: { ...headers, 'Content-Length': String(bytes + 44), 'Content-Disposition': 'attachment; filename="novel.wav"' } })
@@ -1007,7 +1072,7 @@ export function registerMediaRoutes(route, library, encodePcm = sharedEncodePcm,
       totalSeconds: Math.round(plan.totalSeconds),
       estimatedBytes,
       estimatedBuildSeconds,
-      exceedsLimit: estimatedBytes > ZIP_LIMIT,
+      exceedsLimit: mode === 'single' && format === 'wav' ? singleBookWavBytes(plan) > EXPORT_LIMIT - 36 : estimatedBytes > ZIP_LIMIT,
       enginesUsed: plan.enginesUsed ?? [],
       complianceTier: plan.complianceTier ?? 'laivox_full',
       disclaimerRequired: plan.disclaimerRequired !== false,
@@ -1072,6 +1137,7 @@ export function registerMediaRoutes(route, library, encodePcm = sharedEncodePcm,
         throw Object.assign(new Error('AUDIO_INCOMPLETE'), { details: { ready: 0, total: plan.chapters.length } })
       }
       assertComplianceConfirmed(params, plan.complianceTier)
+      if (mode === 'single' && format === 'wav' && singleBookWavBytes(plan) > EXPORT_LIMIT - 36) throw new Error('WAV_FORMAT_MISMATCH')
       if (estimateZip(plan, format, { mode, subtitles }) > ZIP_LIMIT) throw new Error('ZIP_TOO_LARGE')
       const baseName = sanitizeName(plan.title, '小说配音（LaiVox）')
       if (mode === 'single') {

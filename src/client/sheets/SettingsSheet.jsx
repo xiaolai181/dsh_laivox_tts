@@ -131,9 +131,10 @@ function Production({ options, choose, engines, models, reloadModels, busy, open
     { id: 'laivox', label: 'LaiVox', kind: 'laivox', provider: 'laivox', isCustom: false, isLocal: false },
   ]
   const list = sortEnginesLaiVoxFirst(rawList)
-  const activeManifest = list.find(item => item.id === options.engine) ?? null
+  const selectedEngine = newBookEngine || options.engine
+  const activeManifest = list.find(item => item.id === selectedEngine) ?? null
   return <section className="lv-card">
-    <CardHead id="lv-models" icon="AudioLines" accent title={t("制作与发声")} badge={resolveEngineLabel(options.engine, list, { short: false })} badgeTone="ok"
+    <CardHead id="lv-models" icon="AudioLines" accent title={t("制作与声音设置")} badge={resolveEngineLabel(selectedEngine, list, { short: false })} badgeTone="ok"
       actions={openVoices ? <button type="button" className="lv-subtle" onClick={openVoices}>{t("打开音色库")}</button> : null}/>
     <span className="lv-field-label">{t("新书默认配音来源")}</span>
     {list.length >= 4 ? (
@@ -155,7 +156,7 @@ function Production({ options, choose, engines, models, reloadModels, busy, open
             : isCustom
               ? t('第三方')
               : t('内置')
-        const selected = (newBookEngine || options.engine) === value
+        const selected = selectedEngine === value
         return <button type="button" key={value} className="lv-engine-card" disabled={busy} aria-pressed={selected}
           title={title}
           onClick={() => { if (!selected) void choose({ engine: value }) }}>
@@ -178,7 +179,7 @@ function Production({ options, choose, engines, models, reloadModels, busy, open
             : isCustom
               ? t('第三方配音平台（自带 Key）')
               : t('内置在线语音 · 无需账号'))
-        const selected = (newBookEngine || options.engine) === value
+        const selected = selectedEngine === value
         return <button type="button" key={value} disabled={busy} aria-pressed={selected}
           title={title}
           onClick={() => { if (!selected) void choose({ engine: value }) }}>
@@ -186,7 +187,7 @@ function Production({ options, choose, engines, models, reloadModels, busy, open
         </button>
       })}</div>
     )}
-    <small>{engineSettingNote(options.engine, options.mode, activeManifest)}</small>
+    <small>{engineSettingNote(selectedEngine, options.mode, activeManifest)}</small>
     <small className="lv-muted">{t('单个角色可在编导台或选音色弹窗中随时指定其他来源（不受此默认切换影响）。')}</small>
     <span className="lv-field-label">{t("默认制作模式")}</span>
     <div className="lv-segmented" role="group" aria-label={t("默认制作模式")}>{Object.entries(MODE_NAMES).map(([value, label]) =>
@@ -412,6 +413,11 @@ function LaivoxCard({ keyInfo, packHref, packRequest, packIdentity, reloadKey, o
   const [secret, setSecret] = useState('')
   const [showSecret, setShowSecret] = useState(false)
   const [editingKey, setEditingKey] = useState(false)
+  const [manualKeyOpen, setManualKeyOpen] = useState(false)
+  const [pair, setPair] = useState(null)
+  const [pairing, setPairing] = useState(false)
+  const [switchingLedger, setSwitchingLedger] = useState(false)
+  const pairTimerRef = useRef(null)
   const [saving, setSaving] = useState(false)
   const [clearing, setClearing] = useState(false)
   const [message, setMessage] = useState('')
@@ -660,9 +666,78 @@ function LaivoxCard({ keyInfo, packHref, packRequest, packIdentity, reloadKey, o
     </div>
   </div>
 
+  useEffect(() => {
+    return () => {
+      if (pairTimerRef.current) { clearTimeout(pairTimerRef.current); pairTimerRef.current = null }
+    }
+  }, [])
+
+  function stopPairPoll() {
+    if (pairTimerRef.current) { clearTimeout(pairTimerRef.current); pairTimerRef.current = null }
+    setPairing(false)
+  }
+
+  async function startPair() {
+    if (pairing || saving || clearing) return
+    stopPairPoll()
+    setPairing(true); setMessage(''); setFailed(false)
+    try {
+      const started = await post('key/pair/start', {})
+      setPair(started)
+      const pollOnce = async () => {
+        try {
+          const res = await post('key/pair/poll', { pairId: started.pairId })
+          if (res?.status === 'approved' && res.connected) {
+            stopPairPoll()
+            setPair(null)
+            await reloadKey(res.key)
+            setReloadEpoch(n => n + 1)
+            setMessage(deferText(() => t('已连接 LaiVox 账号')))
+            try { window.dispatchEvent(new Event('lv-laivox-refresh')) } catch {}
+            return
+          }
+          const delay = Math.min(10_000, Math.max(1500, Number(res?.intervalMs) || 2500))
+          pairTimerRef.current = setTimeout(() => { void pollOnce() }, delay)
+        } catch (err) {
+          stopPairPoll()
+          setPair(null)
+          setFailed(true)
+          setMessage(deferText(() => err?.message === 'PAIR_EXPIRED' ? t('配对已过期，请重新点击一键连接') : explain(err)))
+        }
+      }
+      const firstDelay = Math.min(10_000, Math.max(1500, Number(started?.intervalMs) || 2500))
+      pairTimerRef.current = setTimeout(() => { void pollOnce() }, firstDelay)
+    } catch (error) {
+      stopPairPoll()
+      setFailed(true)
+      setMessage(deferText(() => explain(error)))
+    }
+  }
+
+  async function switchLedger(target) {
+    if (switchingLedger || opening || loading || updatingKey) return
+    setSwitchingLedger(true); setMessage(''); setFailed(false)
+    try {
+      const res = await post('laivox/ledger', { ledger: target })
+      if (res?.status) {
+        onStatusLoaded?.(res.status)
+        setReading(previous => ({ ...(previous?.key === cardKey ? previous : {}), key: cardKey, status: res.status }))
+      }
+      await load(true)
+      try { window.dispatchEvent(new Event('lv-laivox-refresh')) } catch {}
+      setMessage(deferText(() => target === 'pack' ? t('已切换为使用朗读时长包（无需更换 Key）') : t('已切回会员朗读额度（无需更换 Key）')))
+    } catch (error) {
+      setFailed(true)
+      setMessage(deferText(() => explain(error)))
+    } finally {
+      setSwitchingLedger(false)
+    }
+  }
+
   return <form className="lv-card lv-laivox-settings" onSubmit={saveKey}>
     <CardHead id="lv-laivox" icon="Sparkles" accent={configured && !keyInvalid} title={headingTitle} badge={statusBadge} badgeTone={statusTone}/>
-    {configured && (masked || expiry) && <div className="lv-laivox-account" role="status" data-account={accountId || undefined} title={accountId || undefined}>
+    {configured && (status?.emailMasked || masked || expiry) && <div className="lv-laivox-account" role="status" data-account={accountId || undefined} title={accountId || undefined}>
+      {status?.emailMasked && <small>{t('账号 {v1}', { v1: status.emailMasked })}</small>}
       {masked && <small>{masked}</small>}
       {expiry && <small>{expiry}</small>}
     </div>}
@@ -703,6 +778,16 @@ function LaivoxCard({ keyInfo, packHref, packRequest, packIdentity, reloadKey, o
           {loading && <ActivityMark state="running"/>}{loading ? t('正在刷新…') : current?.error ? t('重试') : t('刷新')}
         </button>
         {keyInfo?.keyPage && <a href={keyInfo.keyPage} target="_blank" rel="noopener noreferrer">{t("管理额度 ↗")}</a>}
+        {status?.features?.ledgerSwitch && status.ledger === 'membership' && status.packAvailable && (
+          <button type="button" className="lv-subtle" disabled={switchingLedger || loading || opening || updatingKey} onClick={() => void switchLedger('pack')}>
+            {switchingLedger ? t('正在切换…') : t('切用朗读时长包')}
+          </button>
+        )}
+        {status?.features?.ledgerSwitch && status.ledger === 'pack' && status.membershipAvailable && (
+          <button type="button" className="lv-subtle" disabled={switchingLedger || loading || opening || updatingKey} onClick={() => void switchLedger('membership')}>
+            {switchingLedger ? t('正在切换…') : t('切回会员额度')}
+          </button>
+        )}
         {packLink}
       </div>
       {current?.packCatalog?.available && <small className="lv-quota-pack-price">{packPriceLine(current.packCatalog)}</small>}
@@ -750,10 +835,25 @@ function LaivoxCard({ keyInfo, packHref, packRequest, packIdentity, reloadKey, o
         </div>
       </div>
     ) : <>
-      {keyInputBlock}
       <div className="lv-inline">
-        <button type="submit" className="lv-primary" disabled={!secret.trim() || saving || clearing}>{saving ? t('正在验证…') : t('验证并保存')}</button>
+        <button type="button" className="lv-primary" disabled={pairing || saving || clearing} onClick={() => void startPair()}>
+          {pairing ? t('正在等待浏览器授权…') : t('一键连接 LaiVox（浏览器授权）')}
+        </button>
+        {pairing && <button type="button" className="lv-subtle" onClick={() => { stopPairPoll(); setPair(null) }}>{t('取消')}</button>}
       </div>
+      {pair && <div className="lv-laivox-pair" role="status">
+        <small>{t('核对码：{code}', { code: pair.userCode })}</small>
+        <div className="lv-inline">
+          <a className="lv-primary" href={pair.authorizeUrl} target="_blank" rel="noopener noreferrer">{t('打开浏览器授权连接 ↗')}</a>
+        </div>
+      </div>}
+      <details open={manualKeyOpen || autoFocusKey} onToggle={e => setManualKeyOpen(e.currentTarget.open)}>
+        <summary>{t('已有连接密钥？手动粘贴')}</summary>
+        {keyInputBlock}
+        <div className="lv-inline">
+          <button type="submit" className="lv-primary" disabled={!secret.trim() || saving || clearing}>{saving ? t('正在验证…') : t('验证并保存')}</button>
+        </div>
+      </details>
       <div className="lv-inline">
         {keyInfo?.startPage && <a href={keyInfo.startPage} target="_blank" rel="noopener noreferrer">{t('注册并获取 Key（新用户）↗')}</a>}
         {keyInfo?.keyPage && <a href={keyInfo.keyPage} target="_blank" rel="noopener noreferrer">{t('已有账号，获取 Key ↗')}</a>}
@@ -1157,6 +1257,7 @@ export function SettingsSheet({ w, space, focus, player, announcements, laivoxAc
             </div>
           </section> : narratorAccountId ? <section className="lv-card lv-laivox-narrator-card">
             <CardHead id="lv-laivox-narrator" icon="Mic" title={t('默认朗读／旁白音色')} badge="LaiVox"/>
+            <small className="lv-muted">{t('仅在默认或角色使用 LaiVox 配音时生效。')}</small>
             <NarratorDefault hideLabel key={narratorAccountId + ':' + (w.keyInfo?.masked ?? '')} account={narratorAccountId} values={values} save={w.saveSetting}/>
           </section> : null
         )}

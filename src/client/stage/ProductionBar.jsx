@@ -17,7 +17,7 @@ import { ACTIVE, MODE_NAMES } from './production.mjs'
 import { productionView } from '../workbench/productionView.mjs'
 import { formatMixSummary } from '../workbench/enginePitch.mjs'
 import { openUsageDay, pacePauseReason } from '../workbench/laivox.mjs'
-import { notePackOpened } from '../workbench/packLink.mjs'
+import { notePackOpened, withPackTab } from '../workbench/packLink.mjs'
 import { defaultEditorialProviderFor, hasKnownSynthQuotaBlock } from '../workbench/laivoxCapabilities.mjs'
 import { roleDisplayName } from '../i18n/display.mjs'
 import { roleColor } from './roleColor.mjs'
@@ -69,8 +69,10 @@ function LaivoxPauseActions({ w, pause, opened, fill, retry }) {
     : pause.kind === 'account' ? <button type="button" className="lv-primary" onClick={() => w.setPanel('production')}>{t("打开设置")}</button>
       : pause.kind === 'voice' ? <button type="button" className="lv-primary" onClick={() => w.setPanel('roles')}>{t("打开角色")}</button>
         // A pack key whose hours ran out or lapsed can buy more on the web page.
-        : (pause.kind === 'quota' || pause.kind === 'membership') && pause.ledger === 'pack' && w.keyInfo?.packPage
-          ? <a className="lv-primary" href={w.packLink || w.keyInfo.packPage} target="_blank" rel="noopener noreferrer" onPointerEnter={() => void w.preparePackLink?.()} onFocus={() => void w.preparePackLink?.()} onClick={() => notePackOpened()}>{t(pause.poolReason === 'pace_limit' ? '升级时长包 ↗' : '购买朗读时长包 ↗')}</a> : null
+        : (pause.kind === 'quota' || pause.kind === 'membership') && pause.ledger === 'ai_pack' && w.keyInfo?.packPage
+          ? <a className="lv-primary" href={withPackTab(w.packLink || w.keyInfo.packPage, 'ai')} target="_blank" rel="noopener noreferrer" onPointerEnter={() => void w.preparePackLink?.()} onFocus={() => void w.preparePackLink?.()} onClick={() => notePackOpened()}>{t('选购 AI 精编包 ↗')}</a>
+          : (pause.kind === 'quota' || pause.kind === 'membership') && (pause.ledger === 'pack' || (!pause.canAuthorize && pause.ledger !== 'ai_pack')) && w.keyInfo?.packPage
+            ? <a className="lv-primary" href={w.packLink || w.keyInfo.packPage} target="_blank" rel="noopener noreferrer" onPointerEnter={() => void w.preparePackLink?.()} onFocus={() => void w.preparePackLink?.()} onClick={() => notePackOpened()}>{t(pause.poolReason === 'pace_limit' ? '升级时长包 ↗' : '购买朗读时长包 ↗')}</a> : null
   // The other ledger is usable: the key can be switched to it on the web page instead of buying more.
   const ledgerPause = pause.kind === 'quota' || pause.kind === 'membership'
   const switchHint = !ledgerPause ? ''
@@ -145,7 +147,7 @@ function ChannelFaultStack({ faults = [], w, job, engineItems, rolesList, onPick
           {(pause?.kind === 'quota' || pause?.kind === 'membership') && pause?.ledger === 'pack' && w.keyInfo?.packPage && (
             <a className="lv-link" href={w.packLink || w.keyInfo.packPage} target="_blank" rel="noopener noreferrer"
               onPointerEnter={() => void w.preparePackLink?.()} onFocus={() => void w.preparePackLink?.()} onClick={() => notePackOpened()}>
-              {t('购买朗读时长包 ↗')}
+              {t(pause.poolReason === 'pace_limit' ? '升级时长包 ↗' : '购买朗读时长包 ↗')}
             </a>
           )}
           {fault.engine === 'laivox' && pause?.kind !== 'quota' && (
@@ -331,7 +333,14 @@ export function ProductionBar({ w, compact = false, compactInListen = false, has
     if (primary.kind === 'connect') return w.setPanel('production')
     if (primary.kind === 'pause') return w.jobAction(job.id, 'pause')
     if (primary.kind === 'resume') return w.jobAction(job.id, 'resume')
-    if (primary.kind === 'start') { setCleanOnce(false); return start() }
+    if (primary.kind === 'start') {
+      setCleanOnce(false)
+      if (primary.forceRecast) {
+        const hasLockedLines = Boolean(chapter?.editorial?.lines?.some(l => l.manualLocked))
+        return start('generate', { editorialProvider: 'laivox-cloud', forceRecast: true, ...(hasLockedLines ? { showPlan: true } : {}) })
+      }
+      return start()
+    }
   }
   const pause = job?.state === 'paused' && job.laivoxPause && NEEDS_ACTION.has(job.laivoxPause.kind) ? job.laivoxPause : null
   const keyUnlocked = (w.keySavedAt ?? 0) > 0 && Boolean(job?.id) && !w.resumedAfterKey?.has(job.id)

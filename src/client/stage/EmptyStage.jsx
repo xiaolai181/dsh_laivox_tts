@@ -60,27 +60,36 @@ export function EmptyStage({ w, create, openImport, books, openBook, openLibrary
   }
   return <div className="lv-empty-stage"><small className="lv-kicker">{t("这一章还没有音频")}</small>
     <h2>{t(MODE_NAMES[w.options.mode])}</h2>
-    <div className="lv-inline lv-empty-controls">
-      <div className="lv-segmented" role="group" aria-label={t("本书默认配音来源")}>
-        {engineItems.map(item => <button key={item.id} type="button" aria-pressed={engine === item.id} disabled={w.busy}
-          onClick={() => selectEmptyEngine(item.id)}>
-          {item.id === 'edge' ? resolveEngineLabel('edge', engineItems, { short: false }) : (item.label || resolveEngineLabel(item.id, engineItems))}
-          {item.id === 'laivox' && <span className="lv-badge-rec">{t('推荐')}</span>}
-        </button>)}
+    <div className="lv-empty-controls">
+      <div className="lv-empty-control-row">
+        <span className="lv-field-label">{t('配音来源')}</span>
+        <div className="lv-segmented" role="group" aria-label={t("本书默认配音来源")}>
+          {engineItems.map(item => <button key={item.id} type="button" aria-pressed={engine === item.id} disabled={w.busy}
+            onClick={() => selectEmptyEngine(item.id)}>
+            {item.id === 'edge' ? resolveEngineLabel('edge', engineItems, { short: false }) : (item.label || resolveEngineLabel(item.id, engineItems))}
+            {item.id === 'laivox' && <span className="lv-badge-rec">{t('推荐')}</span>}
+          </button>)}
+        </div>
       </div>
-      <div className="lv-segmented" role="group" aria-label={t("制作模式")}>
-        {Object.entries(MODE_NAMES).map(([value, label]) => <button key={value} type="button" aria-pressed={w.options.mode === value}
-          disabled={w.busy} onClick={() => { if (w.options.mode !== value) void w.chooseOptions({ mode: value }) }}>{t(label)}</button>)}
+      <div className="lv-empty-control-row">
+        <span className="lv-field-label">{t('制作模式')}</span>
+        <div className="lv-segmented" role="group" aria-label={t("制作模式")}>
+          {Object.entries(MODE_NAMES).map(([value, label]) => <button key={value} type="button" aria-pressed={w.options.mode === value}
+            disabled={w.busy} onClick={() => { if (w.options.mode !== value) void w.chooseOptions({ mode: value }) }}>{t(label)}</button>)}
+        </div>
       </div>
-      {multi && <div className="lv-segmented" role="group" aria-label={t('编剧引擎')}>
-        <button type="button" aria-pressed={isCloudEditorial} disabled={w.busy}
-          onClick={() => { if (!isCloudEditorial && chapter?.book && typeof w.saveBookPreferences === 'function') void w.saveBookPreferences(chapter.book, { editorialProvider: 'laivox-cloud' }) }}>
-          {t('LaiVox 云端精编')}<span className="lv-badge-rec">{t('推荐')}</span>
-        </button>
-        <button type="button" aria-pressed={!isCloudEditorial} disabled={w.busy}
-          onClick={() => { if (isCloudEditorial && chapter?.book && typeof w.saveBookPreferences === 'function') void w.saveBookPreferences(chapter.book, { editorialProvider: 'builtin' }) }}>
-          {t('本地基础分角')}
-        </button>
+      {multi && <div className="lv-empty-control-row">
+        <span className="lv-field-label">{t('编剧方式')}</span>
+        <div className="lv-segmented" role="group" aria-label={t('编剧引擎')}>
+          <button type="button" aria-pressed={isCloudEditorial} disabled={w.busy}
+            onClick={() => { if (!isCloudEditorial && chapter?.book && typeof w.saveBookPreferences === 'function') void w.saveBookPreferences(chapter.book, { editorialProvider: 'laivox-cloud' }) }}>
+            {t('LaiVox 云端精编')}<span className="lv-badge-rec">{t('推荐')}</span>
+          </button>
+          <button type="button" aria-pressed={!isCloudEditorial} disabled={w.busy}
+            onClick={() => { if (isCloudEditorial && chapter?.book && typeof w.saveBookPreferences === 'function') void w.saveBookPreferences(chapter.book, { editorialProvider: 'builtin' }) }}>
+            {t('本地基础分角')}
+          </button>
+        </div>
       </div>}
     </div>
     <p>{multi

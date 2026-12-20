@@ -3,7 +3,7 @@ import { explain, formatBytes, get, post, url } from '../api.mjs'
 import { Icon } from '../components/Icon.jsx'
 import { Overlay } from '../components/Overlay.jsx'
 import { Popover } from '../components/Popover.jsx'
-import { useVoiceDirectory } from '../editorial/VoicePicker.jsx'
+import { useEngineDirectories, useVoiceDirectory } from '../editorial/VoicePicker.jsx'
 import { deferText, displayText, translate as t } from '../i18n/locale.mjs'
 import { previewChannel } from '../player/previewChannel.mjs'
 import { emotions } from '../stage/ImmersiveLines.jsx'
@@ -71,6 +71,23 @@ export function QuickStudioScene({ w, books, openSettings, openVoices, onOpenCha
   const submittingRef = useRef(false)
 
   const directory = useVoiceDirectory(engine)
+  const historyEngines = useMemo(() => {
+    const known = new Map(engineItems.map(item => [item.id, item]))
+    const out = []
+    const seen = new Set()
+    for (const item of items) {
+      const id = item?.engine
+      if (!id || id === engine || seen.has(id)) continue
+      const manifest = known.get(id)
+      if (!manifest) continue
+      if (id === 'laivox' && w.keyInfo?.configured === false) continue
+      if (manifest?.configured === false) continue
+      seen.add(id)
+      out.push(id)
+    }
+    return out
+  }, [items, engine, engineItems, w.keyInfo?.configured])
+  const extraDirs = useEngineDirectories(historyEngines, [engine])
   const usableVoices = useMemo(
     () => (directory.voices ?? []).filter(voice => voice.usable !== false),
     [directory.voices],
@@ -80,10 +97,15 @@ export function QuickStudioScene({ w, books, openSettings, openVoices, onOpenCha
     () => usableVoices.filter(voice => favoriteSet.has(`${engine}:${voice.id}`)),
     [usableVoices, favoriteSet, engine],
   )
-  const voiceNames = useMemo(
-    () => new Map((directory.voices ?? []).map(voice => [voice.id, voice.name || voice.id])),
-    [directory.voices],
-  )
+  const voiceNames = useMemo(() => {
+    const map = new Map()
+    for (const voice of directory.voices ?? []) map.set(`${engine}:${voice.id}`, voice.name || voice.id)
+    for (const [engId, dir] of Object.entries(extraDirs ?? {})) {
+      if (!Array.isArray(dir?.voices)) continue
+      for (const voice of dir.voices) map.set(`${engId}:${voice.id}`, voice.name || voice.id)
+    }
+    return map
+  }, [directory.voices, engine, extraDirs])
 
   useEffect(() => {
     alive.current = true
@@ -506,7 +528,7 @@ export function QuickStudioScene({ w, books, openSettings, openVoices, onOpenCha
         {items.map(item => {
           const isPlaying = playingId === item.id
           const isBusy = busyId === item.id
-          const voiceLabel = voiceNames.get(item.voiceId) || item.voiceId
+          const voiceLabel = voiceNames.get(`${item.engine}:${item.voiceId}`) || item.voiceId
           return <li key={item.id} className="lv-quick-card" data-pinned={item.pinned || undefined}>
             <div className="lv-quick-card-head">
               <div className="lv-quick-meta">

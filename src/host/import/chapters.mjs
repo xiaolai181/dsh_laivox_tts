@@ -236,15 +236,45 @@ export function contextAt(text, offset, bounds = null) {
   return result
 }
 
-const AUX_TITLE_RE = /^(?:封面|书封|版权(?:页|信息)?|扉页|目录|内容简介|简介|内容提要|作者简介|前言|序言?|自序|代序|序曲|后记|跋|致谢|鸣谢|出版说明|编者按|cover|copyright|title\s*page|table\s*of\s*contents|contents|preface|foreword|afterword|acknowledgments?)$/iu
+const AUX_STRUCTURAL_RE = /^(?:封面|书封|封底|版权(?:页|信息)?|版權(?:頁|資訊)?|扉页|扉頁|书名页|書名頁|图书在版编目|CIP|目\s*[录錄]|注\s*[释釋]|参考文献|索\s*引|cover|copyright|title\s*page|table\s*of\s*contents|contents|imprint|colophon|bibliography|index|notes|endnotes|footnotes)$/iu
+const AUX_SHORT_RE = /^(?:内容简介|简介|内容提要|作者简介|前言|序言?|自序|代序|序曲|译者序|推荐序|后记|後記|译后记|编后记|跋|致谢|致謝|鸣谢|出版说明|编者按|献词|题词|preface|foreword|afterword|acknowledgments?|dedication|epigraph|about\s+the\s+author)$/iu
+const STRONG_NUMBERED_TITLE_RE = /^(?:第\s*[一二三四五六七八九十百千万零〇0-9]+\s*[章节回卷部篇集]|\d{1,3}[.．、\s])/u
+
+function hasStrongAuxContentSignal(title, text) {
+  const cleanTitle = String(title ?? '').trim()
+  if (STRONG_NUMBERED_TITLE_RE.test(cleanTitle)) return false
+  const body = String(text ?? '')
+  if (!body || body.length > 3500) return false
+  if (/(?:ISBN|图书在版编目)/iu.test(body)) return true
+  if (/(?:版权所有|Copyright)/iu.test(body) && /(?:出版社|版次|印次)/u.test(body)) return true
+  const hasRuleLine = /(?:-{4,}|—{4,}|─{4,})/u.test(body)
+  const hasBookHeader = /^\s*书名[：:][^\n]{1,60}(?:\r?\n|$)/u.test(body)
+  if (hasBookHeader && hasRuleLine) return true
+  const hasAuthorBio = /作者简介[：:]?/u.test(body)
+  const hasDialogueQuotes = (body.match(/[“「『][^”」』]{4,}[”」』]/gu) ?? []).length >= 2
+  if (hasAuthorBio && hasRuleLine && !hasDialogueQuotes) return true
+  return false
+}
 
 export function detectAuxChapters(chapters) {
   const aux = new Set()
   if (!Array.isArray(chapters) || chapters.length <= 1) return aux
-  for (const chapter of chapters) {
+  for (let i = 0; i < chapters.length; i++) {
+    const chapter = chapters[i]
     const clean = String(chapter?.title ?? '').trim().replace(/^[《「『【\[(\s]+|[》」』】\])\s]+$/gu, '').trim()
-    if (!clean || !AUX_TITLE_RE.test(clean)) continue
-    if (String(chapter?.text ?? '').length < 500) aux.add(chapter.offset)
+    const bodyLen = String(chapter?.text ?? '').length
+    if (clean && AUX_STRUCTURAL_RE.test(clean) && bodyLen <= 3500) {
+      aux.add(chapter.offset)
+      continue
+    }
+    if (clean && AUX_SHORT_RE.test(clean) && bodyLen < 500) {
+      aux.add(chapter.offset)
+      continue
+    }
+    const isEdge = i === 0 || i === chapters.length - 1 || /^分节\s*\d+/u.test(clean)
+    if (isEdge && hasStrongAuxContentSignal(clean, chapter?.text)) {
+      aux.add(chapter.offset)
+    }
   }
   if (aux.size >= chapters.length) {
     let keep = chapters[0]

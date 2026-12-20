@@ -2,11 +2,13 @@ import { useEffect, useState } from 'react'
 
 const MINT_COOLDOWN_MS = 3000
 const EXPIRY_LEAD_MS = 30_000
-const RETURN_MS = 30 * 60 * 1000
+const RETURN_MS = 10 * 60 * 1000
+const RETURN_THROTTLE_MS = 3000
 let cached = null
 let flight = null
 let flightIdentity = null
 let openedAt = 0
+let lastReturnRefreshAt = 0
 let lastMintAt = 0
 let lastIdentity = ''
 let expiryTimer = null
@@ -53,12 +55,31 @@ export function subscribePackLink(listener) {
 // same #h= code is never opened multiple times against the gateway's 5-use limit.
 export function notePackOpened(now = Date.now()) {
   openedAt = now
+  lastReturnRefreshAt = 0
   clearCached(true)
 }
 
-export function takePackReturn(now = Date.now()) {
-  if (!openedAt || now - openedAt > RETURN_MS) return false
+export function hasPendingPackReturn(now = Date.now()) {
+  return Boolean(openedAt && now - openedAt <= RETURN_MS)
+}
+
+export function clearPackReturn() {
   openedAt = 0
+  lastReturnRefreshAt = 0
+}
+
+// Keep refreshing on focus/visibility inside the 10-minute window (3s throttle)
+// until a grant arrives or the window expires, so early tab switches do not
+// burn the only refresh opportunity.
+export function takePackReturn(now = Date.now()) {
+  if (!openedAt) return false
+  if (now - openedAt > RETURN_MS) {
+    openedAt = 0
+    lastReturnRefreshAt = 0
+    return false
+  }
+  if (lastReturnRefreshAt && now - lastReturnRefreshAt < RETURN_THROTTLE_MS) return false
+  lastReturnRefreshAt = now
   return true
 }
 
@@ -68,6 +89,7 @@ export function resetPackLinkForTest() {
   flight = null
   flightIdentity = null
   openedAt = 0
+  lastReturnRefreshAt = 0
   lastMintAt = 0
   lastIdentity = ''
   listeners.clear()

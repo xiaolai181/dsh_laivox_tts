@@ -53,11 +53,17 @@ function stripSensitiveDeep(value) {
   return value
 }
 
+function lookupManifest(manifests, key) {
+  if (!manifests || typeof key !== 'string' || !key) return null
+  if (manifests instanceof Map) return manifests.get(key) ?? null
+  return Object.hasOwn(manifests, key) ? manifests[key] : null
+}
+
 function sanitizeArchiveRoleVoices(voices = {}, manifests = null) {
   const bindings = []
   if (voices?.override?.engine && voices?.override?.voiceId) {
     const eng = voices.override.engine
-    const manifest = manifests?.get(eng)
+    const manifest = lookupManifest(manifests, eng)
     bindings.push({
       slot: 'override',
       engineRef: eng,
@@ -68,7 +74,7 @@ function sanitizeArchiveRoleVoices(voices = {}, manifests = null) {
   }
   for (const [engineRef, voiceId] of Object.entries(voices ?? {})) {
     if (engineRef === 'override' || engineRef === 'locked' || typeof voiceId !== 'string' || !voiceId) continue
-    const manifest = manifests?.get(engineRef)
+    const manifest = lookupManifest(manifests, engineRef)
     bindings.push({
       slot: 'default',
       engineRef,

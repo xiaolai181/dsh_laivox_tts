@@ -20,3 +20,7 @@ export function roleMatchesQuery(role, query) {
   const names = [role.name, roleDisplayName(role), ...(Array.isArray(role.meta?.aliases) ? role.meta.aliases : [])]
   return names.some(name => typeof name === 'string' && roleNameKey(name).includes(query))
 }
+
+export function isDirectedNeutral(line) {
+  return (!line?.emotion || line.emotion === 'neutral') && Boolean(String(line?.instruct ?? '').trim())
+}

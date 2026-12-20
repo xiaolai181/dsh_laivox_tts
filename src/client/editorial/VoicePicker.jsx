@@ -715,8 +715,8 @@ export function VoicePicker({
           : t('将使用：跟随默认自动选角（仅对「{role}」生效）', { role: roleName || t('当前角色') })}</small>
         {saveProblem && <small role="alert" className="lv-error">{displayText(saveProblem)}</small>}
         <div className="lv-inline lv-dialog-actions"><button type="button" onClick={close}>{t("取消")}</button>
-          <button type="button" className="lv-primary" disabled={unchanged ? false : !usable || saving || (!submitHandler)} onClick={() => { if (unchanged) close(); else void confirm() }}>
-            {saving ? t('正在保存…') : unchanged ? t('关闭') : draftOnly ? t('加入草稿') : t('使用此音色')}</button></div>
+          <button type="button" className="lv-primary" disabled={unchanged || !usable || saving || (!submitHandler)} onClick={() => void confirm()}>
+            {saving ? t('正在保存…') : draftOnly ? t('加入草稿') : t('使用此音色')}</button></div>
       </div>
     </div>
   </Overlay>

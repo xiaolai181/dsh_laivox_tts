@@ -1,4 +1,4 @@
-import { roleDisplayName } from '../i18n/display.mjs'
+import { isDirectedNeutral, roleDisplayName } from '../i18n/display.mjs'
 import { translate as t } from '../i18n/locale.mjs'
 import React, { useEffect, useRef, useState } from 'react'
 import { normalizeInstruct, INSTRUCT_PRESETS, presetIntensity, legacyInstruct } from '../../domain/voice-direction.mjs'
@@ -47,7 +47,16 @@ export function ScriptRowEditor({ part, roles, others = [], disabled, label, cha
           {roles.map(role=><option key={role.id} value={role.id}>{roleDisplayName(role)}</option>)}</select></label><button disabled={disabled} className="lv-subtle" onClick={() => newRole(part)}>{t("＋新角色")}</button></div>}
     {others.length > 0 && <label>{t("其他角色")}<select aria-label={t("{v1}其他角色", { v1: label })} disabled={disabled} value={others.some(role => role.id === part.roleId) ? part.roleId : ''} onChange={event => event.target.value && change({ roleId: event.target.value })}>
       <option value="">{t("其他角色…")}</option>{others.map(role => <option key={role.id} value={role.id}>{roleDisplayName(role)}</option>)}</select></label>}
-    <div className="lv-inline lv-row-emotions" role="group" aria-label={t("{v1}情绪", { v1: label })}>{Object.entries(emotions).map(([value,name])=><button disabled={disabled} key={value} aria-pressed={emotion===value} onClick={()=>change({emotion:value,intensity:presetIntensity(value,0)})}>{t(name)}</button>)}</div>
+    <div className="lv-inline lv-row-emotions" role="group" aria-label={t("{v1}情绪", { v1: label })}>{Object.entries(emotions).map(([value,name])=>{
+      const directed = isDirectedNeutral(part)
+      const pressed = value === 'neutral' ? (emotion === 'neutral' && !directed) : emotion === value
+      return <button disabled={disabled} key={value} aria-pressed={pressed} onClick={()=>change({
+        emotion: value,
+        intensity: presetIntensity(value, 0),
+        ...(value === 'neutral' && directed ? { instruct: undefined } : {}),
+      })}>{t(name)}</button>
+    })}</div>
+    {isDirectedNeutral(part) && <small className="lv-muted">{t('当前按演播指令演绎')}</small>}
     <div className="lv-row-directions">
       {part.content != null && <label>{t('台词')}<textarea ref={textareaRef} disabled={disabled} value={body} onChange={event => setBody(event.target.value)} onBlur={commitBody} onKeyDown={event => {
         if ((event.ctrlKey || event.metaKey) && !event.altKey && (event.key === 'b' || event.key === 'B')) {

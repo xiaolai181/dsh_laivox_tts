@@ -183,7 +183,7 @@ export function ProductionLive({ chapter, operation, player, listenFrom, collaps
   }
   picker.current = pick
   const alertAction = operation.state === 'paused' && operation.error ? pauseActionSpec(operation.laivoxPause, packPage) : null
-  const canSwitchLocal = (operation.error === 'DSH_AI_DISABLED' || operation.error === 'LAIVOX_AI_REFUND_PENDING') && typeof onSwitchEditorialLocal === 'function'
+  const canSwitchLocal = ['DSH_AI_DISABLED', 'LAIVOX_AI_REFUND_PENDING', 'DSH_AI_QUOTA_REQUIRED', 'LAIVOX_AI_QUOTA'].includes(operation.error) && typeof onSwitchEditorialLocal === 'function'
   const uncertainLine = operation.uncertain && typeof operation.uncertain === 'object'
     ? [
         operation.uncertain.engine ? `engine=${operation.uncertain.engine}` : '',

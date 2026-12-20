@@ -220,6 +220,10 @@ export function aiQuotaSummary({ status = null, usage = null, keyInfo = null, ai
   const membershipPlentiful = hasMembership && (memUnlimited || (memTokens !== null && memPct !== null && memTokens > 350_000 && memPct > 20))
   const membershipLow = hasMembership && !membershipPlentiful && (memTokens !== null ? (memTokens <= 350_000 || (memPct !== null && memPct <= 20)) : false)
 
+  const aiReserved = Number.isFinite(ai?.reserved) && ai.reserved > 0 ? ai.reserved : 0
+  const packReserved = Number.isFinite(pack?.reserved) && pack.reserved > 0 ? pack.reserved : 0
+  const hasAiReserved = aiReserved > 0 || packReserved > 0
+
   let caption = t('云端 AI 精编额度（跨端共用，不扣朗读时长）')
   let headline = ''
   let text = ''
@@ -306,12 +310,28 @@ export function aiQuotaSummary({ status = null, usage = null, keyInfo = null, ai
       packLabel = t('补 AI 精编包（¥5 起 · 约 9 万字）')
       showUpgradePro = Boolean(membershipHref)
       upgradeLabel = t('升级 Pro')
+    } else if (!hasMembership && packActive && ((packRemainingPct !== null && packRemainingPct <= 20) || pack?.renewAllowed === true)) {
+      showPackLink = Boolean(aiPackHref)
+      packLabel = t('续购 AI 精编包（¥5 起 · 约 9 万字）')
+      showMembershipLink = Boolean(membershipHref)
+      membershipLabel = t('开通 LaiVox 会员（¥19.99 起 · 朗读+AI全包）')
+    } else if (hasMembership && memTokens === null && !packActive && !status?.aiAllowed) {
+      showPackLink = Boolean(aiPackHref)
+      packLabel = t('补 AI 精编包（¥5 起 · 约 9 万字）')
+      showUpgradePro = Boolean(membershipHref)
+      upgradeLabel = t('升级 Pro')
     } else if (!packActive && !hasMembership) {
       showPackLink = Boolean(aiPackHref)
       packLabel = t('选购 AI 精编包（¥5 起 · 约 9 万字）')
       showMembershipLink = Boolean(membershipHref)
       membershipLabel = t('开通 LaiVox 会员（¥19.99 起 · 朗读+AI全包）')
     }
+  }
+
+  if (hasAiReserved && !packHeld) {
+    const reservedHint = t('含处理中任务占用，结算后自动更新')
+    if (breakdown) breakdown += ` · ${reservedHint}`
+    else if (text) text += ` · ${reservedHint}`
   }
 
   return {

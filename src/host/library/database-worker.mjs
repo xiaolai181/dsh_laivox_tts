@@ -5,7 +5,7 @@ import { DatabaseSync } from 'node:sqlite'
 import { isCustomEngineId } from '../../domain/engine-caps.mjs'
 import { DEFAULT_LOUDNESS_TARGET, defaultSettings, emotions, narrator, roleNameKey, validateProductionPatch } from '../../domain/production.mjs'
 import { firstTitle, proposalSummary, titleOf } from '../input.mjs'
-import { resolveGenerationOptions } from '../../domain/workflow.mjs'
+import { EDITORIAL_PROVIDER_CLOUD, normalizeEditorialProvider, resolveGenerationOptions } from '../../domain/workflow.mjs'
 import { countAiBatches } from '../../domain/ai-batch.mjs'
 import { extractWindowChars } from '../../domain/ai.mjs'
 import { SEGMENT_VERSION, segmentChapter, segmentVersion } from '../../domain/segment.mjs'
@@ -1530,9 +1530,21 @@ function estimateGroup({ ids, input, cleanWindow, castWindow, version, extract, 
     const spec = input?.retake === true ? { ...resolved, clean: false, cast: false, reuse: true } : resolved
     const provisional = spec.clean && spec.cast
     const removed = spec.clean ? [] : (spec.reuse || spec.purpose === 'cast' ? editorial?.removed ?? [] : [])
+    const isCloud = normalizeEditorialProvider(spec.editorialProvider) === EDITORIAL_PROVIDER_CLOUD
     const counts = spec.clean || spec.cast
-      ? countAiBatches({ text: row.text, removed, clean: spec.clean, cast: spec.cast, cleanWindow, castWindow, version: Number.isSafeInteger(version) ? version : SEGMENT_VERSION, extract: extract === true && Boolean(spec.cast), extractChars: Number.isFinite(extractChars) ? extractChars : extractWindowChars({}) })
-      : { clean: 0, cast: 0, requests: 0 }
+      ? countAiBatches({
+        text: row.text,
+        removed,
+        clean: spec.clean,
+        cast: spec.cast,
+        cleanWindow: isCloud ? 6000 : cleanWindow,
+        castWindow,
+        version: isCloud ? undefined : (Number.isSafeInteger(version) ? version : SEGMENT_VERSION),
+        extract: isCloud ? Boolean(spec.cast) : (extract === true && Boolean(spec.cast)),
+        extractChars: isCloud ? 4000 : (Number.isFinite(extractChars) ? extractChars : extractWindowChars({})),
+        metadata: isCloud && Boolean(spec.cast),
+      })
+      : { clean: 0, metadata: 0, cast: 0, requests: 0 }
     return {
       id: row.id, rev: row.rev, rolesRev: row.rolesRev, editorialResultJob: editorial?.resultJob ?? null,
       characters: row.characters, spec, provisional, clean: counts.clean, cast: counts.cast, requests: counts.requests,

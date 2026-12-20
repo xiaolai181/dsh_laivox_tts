@@ -65,7 +65,7 @@ export async function start(ctx, { samplesDir } = {}) {
   try { await library.configureAudioLimit((await library.settings()).values.audioLimit) }
   catch (error) { ctx.logger?.warn('LaiVox audio limit setting ignored: ' + (error?.message ?? error)) }
   // LaiVox key and account: only used when the user picks LaiVox or saves a key.
-  const { gatewayFor, keyStatus, setKey, clearKey } = createLaivoxSession({ credentials: ctx.credentials })
+  const { gatewayFor, keyStatus, setKey, clearKey, forget } = createLaivoxSession({ credentials: ctx.credentials })
   const gate = createStreamGate()
   const editorial = createEditorialService(ctx.llm, library, { gate, gatewayFor })
   const imports = createImportService(library, root, ctx.llm, { gate })
@@ -115,7 +115,7 @@ export async function start(ctx, { samplesDir } = {}) {
   const deliverables = createDeliverableImports({ imports, services: { sessionQuery: optional('sessionQuery'), fs: optional('fs'),
     workspaceRoot: () => optional('sandboxPolicy')()?.workspaceRoot } })
   const chat = registerChat(ctx, { library, jobs, imports, errorCode, speech, registry, gatewayFor })
-  registerAPI(ctx, { library, jobs, imports, chat, gatewayFor, keyStatus, setKey, clearKey, migrationWarning, voicePreview, mp3, snippets, speech, quickStudio, deliverables, updateChecker, announcements, registry, customResolver, modelGate: gate, root })
+  registerAPI(ctx, { library, jobs, imports, chat, gatewayFor, keyStatus, setKey, clearKey, forgetKeyCache: forget, migrationWarning, voicePreview, mp3, snippets, speech, quickStudio, deliverables, updateChecker, announcements, registry, customResolver, modelGate: gate, root })
   // Expired conversation readings and old import drafts: once now, then hourly.
   void snippets.sweep()
   sweepTimer = setInterval(() => { void snippets.sweep() }, SWEEP_INTERVAL)

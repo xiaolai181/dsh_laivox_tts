@@ -226,6 +226,9 @@ export function VoiceLibraryScene({ w, openSettings, onTryQuick }) {
     }
   }
 
+const AGE_LABELS = { child: '儿童', teen: '少年', young: '青年', adult: '成年', middle: '中年', elder: '老年' }
+const ageLabel = value => AGE_LABELS[value] ? t(AGE_LABELS[value]) : value
+
   function renderVoiceCard(voice) {
     const fav = favoriteSet.has(`${engine}:${voice.id}`)
     const isPlaying = playingId === voice.id
@@ -239,7 +242,7 @@ export function VoiceLibraryScene({ w, openSettings, onTryQuick }) {
           <strong>{voice.name || voice.id}</strong>
           <div className="lv-voice-tags">
             <small>{genderLabel(voice.gender)}</small>
-            {(voice.age_group ?? voice.age) && <small>· {voice.age_group ?? voice.age}</small>}
+            {(voice.age_group ?? voice.age) && <small>· {ageLabel(voice.age_group ?? voice.age)}</small>}
             {voice.language && <small>· {voice.language}</small>}
             {isMineVoice(voice) && <small>· {t('我的音色')}</small>}
             {voice.note && <small>· {voice.note}</small>}
@@ -310,7 +313,7 @@ export function VoiceLibraryScene({ w, openSettings, onTryQuick }) {
           </button>)}
         </div>
         <button type="button" className="lv-subtle" onClick={() => openSettings?.('custom-engines')}>
-          <Icon name="Plus" size={14}/>{" " + t('+ 添加第三方平台')}
+          <Icon name="Plus" size={14}/>{" " + t('添加第三方平台')}
         </button>
         <button type="button" onClick={directory.refresh}><Icon name="RefreshCw"/>{" " + t('刷新目录')}</button>
         {isCustom && (
@@ -332,7 +335,7 @@ export function VoiceLibraryScene({ w, openSettings, onTryQuick }) {
       {ages.length > 0 && (
         <select aria-label={t('年龄')} value={age} onChange={event => setAge(event.target.value)}>
           <option value="">{t('全部年龄')}</option>
-          {ages.map(item => <option key={item} value={item}>{item}</option>)}
+          {ages.map(item => <option key={item} value={item}>{ageLabel(item)}</option>)}
         </select>
       )}
       {isCustom && (

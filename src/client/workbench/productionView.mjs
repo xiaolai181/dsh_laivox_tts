@@ -116,6 +116,11 @@ export function productionView(chapter, options = {}, { keyMissing = false, engi
     warnings.push(t('有角色使用了 LaiVox，请先连接 LaiVox 或为该角色更换音色'))
   }
   const recipeChanged = audio.has && hasRecipeEngineShift(chapter, mode, engine, scopedRoles, engines)
+  const explicitCloudUpgrade = mode === 'multi'
+    && audio.has && audio.mode === 'multi'
+    && Boolean(chapter?.editorial?.cast)
+    && chapter?.bookEditorialProvider === 'laivox-cloud'
+    && chapter?.editorial?.provider !== 'laivox-cloud'
   let next
   if (active) next = job.state === 'paused'
     ? { kind: 'resume', label: t('继续制作'), hint: '', warnings }
@@ -134,6 +139,11 @@ export function productionView(chapter, options = {}, { keyMissing = false, engi
   else if (recipeChanged) next = {
     kind: 'start', label: t('更新音频'),
     hint: t('仅重新合成变更角色或段落，其余自动复用'), warnings,
+  }
+  else if (explicitCloudUpgrade) next = {
+    kind: 'start', label: t('用云端精编重做'),
+    hint: t('当前为本地分角剧本；重做将生成云端人物建档与演播指令'),
+    forceRecast: true, warnings,
   }
   else if (audio.stale) next = { kind: 'start', label: t('更新音频'), hint: t('只重做受影响的段，其余复用'), warnings }
   else if (!audio.complete) next = { kind: 'start', label: t('继续制作'), hint: t('只合成缺少的段'), warnings }

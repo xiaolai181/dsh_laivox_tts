@@ -28,8 +28,11 @@ import {
   laivoxCatalog,
   laivoxHandoff,
   laivoxPackCatalog,
+  laivoxPairPoll,
+  laivoxPairStart,
   laivoxReportTermsConsent,
   laivoxStatusView,
+  laivoxSwitchLedger,
   laivoxUsage,
   PACK_PAGE,
   PRIVACY_PAGE,
@@ -302,7 +305,7 @@ export async function chapterProjection(library, id, requestedJob, detail = true
   const keyMap = new Map(readyRows.map(item => [item.key, item]))
   const current = jobs.find(job => job.spec.purpose === 'generate' && job.state !== 'cancelled')
   const completeHere = jobs.some(job => isComplete(job, ready))
-  const latestComplete = KEEP_PREVIOUS_AUDIO && current && !completeHere ? await library.latestCompleteAudioJob(id) : null
+  const latestComplete = KEEP_PREVIOUS_AUDIO && !completeHere ? await library.latestCompleteAudioJob(id) : null
   const previous = requestedJob && await library.job(requestedJob)
   const requested = previous?.chapter === id && previous.spec?.purpose === 'generate' ? previous : null
   let pinned = !current && chapter.playback?.job ? await library.job(chapter.playback.job) : undefined
@@ -314,14 +317,18 @@ export async function chapterProjection(library, id, requestedJob, detail = true
     const switchedId = chapter.playback?.job
     if (switchedId && (cachedModes.reading?.jobId === switchedId || cachedModes.multi?.jobId === switchedId)) {
       const candidate = jobs.find(job => job.id === switchedId) ?? await library.job(switchedId)
-      const newerCompleteAt = completeJob ? Math.max(completeJob.completed_at ?? 0, completeJob.completedAt ?? 0, completeJob.created ?? 0) : 0
+      const newerCompleteAt = completeJob ? Math.max(completeJob.completed_at ?? 0, completeJob.created ?? 0) : 0
       if (candidate?.chapter === id && (!completeJob || completeJob.id === candidate.id || chapter.playback.modeSwitchedAt >= newerCompleteAt)) {
         switchedJob = candidate
       }
     }
   }
+  const completeOrder = job => job ? (job.completed_at ?? job.created ?? 0) : 0
+  if (!current && pinned && !requested && !switchedJob && isComplete(latestComplete, ready) && pinned.id !== latestComplete.id && completeOrder(latestComplete) > completeOrder(pinned)) {
+    pinned = undefined
+  }
   let playable = choosePlayable({ requested: requested ?? switchedJob, jobs, latestComplete, pinned, ready, keepPrevious: KEEP_PREVIOUS_AUDIO })
-  if (!playable) playable = await library.historicalAudioJob(id)
+  if (!playable) playable = isComplete(latestComplete, ready) ? latestComplete : await library.historicalAudioJob(id)
   const previousComplete = playable && completeJob && playable.id !== completeJob.id && !isComplete(playable, ready) ? { id: completeJob.id } : null
   const media = playable ? await mediaProjection(library, playable, detail, keyMap) : []
   const working = await library.chapterOperation(id, chapter.rev)
@@ -383,7 +390,7 @@ export async function chapterProjection(library, id, requestedJob, detail = true
   return { ...state, cleanPreview, script }
 }
 
-export function registerAPI(ctx, { library, jobs, imports, chat, gatewayFor, keyStatus, setKey, clearKey, migrationWarning, voicePreview, mp3, snippets, speech, quickStudio, deliverables, updateChecker, announcements, registry = defaultRegistry, customResolver = null, modelGate = undefined, root = null }) {
+export function registerAPI(ctx, { library, jobs, imports, chat, gatewayFor, keyStatus, setKey, clearKey, forgetKeyCache = null, migrationWarning, voicePreview, mp3, snippets, speech, quickStudio, deliverables, updateChecker, announcements, registry = defaultRegistry, customResolver = null, modelGate = undefined, root = null }) {
   const tmpDir = root ? join(root, 'tmp') : join(tmpdir(), 'laivox-archive-tmp')
   const production = createProductionService(library, gatewayFor, { registry })
   const quick = quickStudio ?? createQuickStudioService({ library, gatewayFor, registry })
@@ -607,6 +614,9 @@ export function registerAPI(ctx, { library, jobs, imports, chat, gatewayFor, key
   route('laivox/usage/authorize', 'POST', (request, _params, body) => laivoxAuthorize(gatewayFor, body, request.signal))
   // The read-aloud pack's price (requires a valid key).
   route('laivox/pack-catalog', 'GET', request => laivoxPackCatalog(gatewayFor, request.signal))
+  route('key/pair/start', 'POST', request => laivoxPairStart(request.signal))
+  route('key/pair/poll', 'POST', (request, _params, body) => laivoxPairPoll(body?.pairId, setKey, request.signal))
+  route('laivox/ledger', 'POST', (request, _params, body) => laivoxSwitchLedger(gatewayFor, forgetKeyCache, body?.ledger, request.signal))
   route('key/save', 'POST', (request, _params, body) => setKey(body.apiKey, request.signal))
   route('key/clear', 'POST', () => {
     if (typeof clearKey !== 'function') throw new Error('KEY_CLEAR_UNSUPPORTED')
@@ -1370,7 +1380,7 @@ export function registerAPI(ctx, { library, jobs, imports, chat, gatewayFor, key
     const gw = await gatewayFor(undefined, request.signal)
     const status = laivoxStatusView(gw)
     if (status.features?.aiEditorial !== true) throw new Error('DSH_AI_DISABLED')
-    if (status.aiPack?.held || status.denyCode === 'REFUND_PENDING') throw new Error('LAIVOX_AI_REFUND_PENDING')
+    if (status.aiPack?.held || (!status.aiAllowed && status.denyCode === 'REFUND_PENDING')) throw new Error('LAIVOX_AI_REFUND_PENDING')
     const allowed = status.aiAllowed || status.aiPackAvailable || Boolean(status.aiPack?.active && !status.aiPack?.held)
     if (!allowed) throw new Error('DSH_AI_QUOTA_REQUIRED')
     const roles = await library.roles(chapter.book)

@@ -1,6 +1,6 @@
 {
   "meta": {
-    "title": "小說配音（LaiVox）",
+    "title": "LaiVox 配音",
     "description": "多角色有聲劇配音工作台：匯入 TXT/EPUB/PDF/MD/DOCX，支援 AI 編劇、雲端精編與編導台逐句精修；單書多引擎混配，內建 Edge 開箱即用，支援 LaiVox 擬人配音與小米 MiMo、Breeze Blue、百煉、矽基流動、MiniMax、ElevenLabs、Fish Audio 等 7+ 第三方及本機 TTS，含分軌匯出、對話朗讀與 AI 排隊建書。",
     "detail": "docs/DETAIL.zh-hant.md"
   }

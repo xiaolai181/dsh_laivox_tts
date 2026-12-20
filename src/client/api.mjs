@@ -26,7 +26,7 @@ export const POST_TIMEOUT_MS = 135_000
 // One review round stays inside this limit. A longer book continues from the saved checkpoint.
 export const REVIEW_POST_TIMEOUT_MS = 120_000
 export const get = (path, params, signal) => fetch(url(path, params), { cache: 'no-store', signal: deadline(signal, 25_000) }).then(read)
-export const post = (path, body, keepalive = false, signal, timeout = POST_TIMEOUT_MS) => fetch(url(path), {
+export const post = (path, body = {}, keepalive = false, signal, timeout = POST_TIMEOUT_MS) => fetch(url(path), {
   method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body), keepalive, signal: deadline(signal, timeout),
 }).then(read)
 export function formatBytes(bytes) {

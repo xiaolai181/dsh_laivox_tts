@@ -15,7 +15,7 @@ import { openUsageDay } from './laivox.mjs'
 import { clearDraft, draftGeneration, draftKey, draftWindowId, loadDraft, saveDraft } from './draftSession.mjs'
 import { defaultEditorialProviderFor, hasKnownAiQuotaBlock, hasKnownSynthQuotaBlock } from './laivoxCapabilities.mjs'
 import { diffNewPausedJobs, pauseActionSpec, pauseNoticeFor, pauseNoticeKey, scanPausedJobs } from './pauseNotice.mjs'
-import { ensurePackLink, notePackOpened, takePackReturn, usePackLink } from './packLink.mjs'
+import { ensurePackLink, notePackOpened, clearPackReturn, takePackReturn, usePackLink } from './packLink.mjs'
 
 const pageSize = 80
 const activeJob = job => ['queued', 'running', 'paused'].includes(job?.state)
@@ -137,7 +137,7 @@ export function useWorkbench(player, navigation, memory) {
   keyInfoRef.current = keyInfo
   const keySavedAtRef = useRef(keySavedAt)
   keySavedAtRef.current = keySavedAt
-  const requestHandoff = useCallback(() => post('laivox/handoff'), [])
+  const requestHandoff = useCallback(() => post('laivox/handoff', {}), [])
   const packIdentity = keyInfo?.configured ? [keyInfo.account ?? '', keyInfo.masked ?? '', keySavedAt].join('|') : ''
   const needQuotaPackLink = Boolean(
     (hasKnownSynthQuotaBlock(keyInfo) && keyInfo?.capabilities?.features?.pack === true)
@@ -146,6 +146,8 @@ export function useWorkbench(player, navigation, memory) {
   const needPackLink = Boolean(packIdentity && keyInfo?.packPage && (
     needQuotaPackLink ||
     (chapter?.operation?.state === 'paused' && pauseActionSpec(chapter.operation.laivoxPause, keyInfo.packPage)?.type === 'link') ||
+    (chapter?.operation?.state === 'partial' && Array.isArray(chapter.operation.channelFaults)
+      && chapter.operation.channelFaults.some(f => f?.engine === 'laivox' && (f.laivoxPause?.kind === 'quota' || f.laivoxPause?.kind === 'membership'))) ||
     (typeof notice === 'object' && !isDeferredText(notice) && (notice?.packLink === true || (typeof notice?.href === 'string' && notice.href.startsWith(keyInfo.packPage))))
   ))
   const packLink = usePackLink(keyInfo?.packPage, needPackLink, requestHandoff, packIdentity)
@@ -1223,21 +1225,38 @@ export function useWorkbench(player, navigation, memory) {
     setKeyInfo(previous => previous?.configured ? { ...previous, ...(nextAccount !== undefined ? { account: nextAccount } : {}), capabilities: caps } : previous)
     void reloadEngines()
   }, [])
+  const syncInFlightRef = useRef(null)
+  const lastGrantOrderRef = useRef('')
   const syncLaivoxCapabilities = useCallback(async (fresh = false) => {
     if (!keyInfoRef.current?.configured) return
+    if (syncInFlightRef.current) return syncInFlightRef.current
     const keySnap = keyInfoRef.current.keyFingerprint ?? keyInfoRef.current.masked ?? ''
-    try {
-      const value = await get('laivox/status', fresh ? { fresh: 1 } : {})
-      if (!life.current || !value?.account || !keyInfoRef.current?.configured) return
-      const curSnap = keyInfoRef.current.keyFingerprint ?? keyInfoRef.current.masked ?? ''
-      if (keySnap !== curSnap) return
-      const caps = capabilitiesFromStatus(value)
-      if (!caps) return
-      const cur = keyInfoRef.current
-      if (sameCapabilities(cur.capabilities, caps) && value.account === cur.account) return
-      setKeyInfo(previous => previous?.configured ? { ...previous, account: value.account, capabilities: caps } : previous)
-      void reloadEngines()
-    } catch { /* silent background sync; never block UI */ }
+    const job = (async () => {
+      try {
+        const value = await get('laivox/status', fresh ? { fresh: 1 } : {})
+        if (!life.current || !value?.account || !keyInfoRef.current?.configured) return
+        const curSnap = keyInfoRef.current.keyFingerprint ?? keyInfoRef.current.masked ?? ''
+        if (keySnap !== curSnap) return
+        const grantId = value.recentGrant?.merchantOrderId || ''
+        if (grantId && grantId !== lastGrantOrderRef.current) {
+          const hadPrev = lastGrantOrderRef.current !== ''
+          lastGrantOrderRef.current = grantId
+          clearPackReturn()
+          if (hadPrev || fresh) {
+            flashNotice(deferText(() => t('额度已到账，可点击继续制作')))
+          }
+        }
+        const caps = capabilitiesFromStatus(value)
+        if (!caps) return
+        const cur = keyInfoRef.current
+        if (sameCapabilities(cur.capabilities, caps) && value.account === cur.account) return
+        setKeyInfo(previous => previous?.configured ? { ...previous, account: value.account, capabilities: caps } : previous)
+        void reloadEngines()
+      } catch { /* silent background sync; never block UI */ }
+      finally { syncInFlightRef.current = null }
+    })()
+    syncInFlightRef.current = job
+    return job
   }, [])
   async function reloadKey(updated) {
     const order = ++keyRead.current
@@ -1504,6 +1523,7 @@ export function useWorkbench(player, navigation, memory) {
     }
     wakeRef.current = wake
     if (typeof document !== 'undefined') document.addEventListener('visibilitychange', wake)
+    if (typeof window !== 'undefined') window.addEventListener('focus', wake)
     void poll()
     void reloadModels(abort.signal)
     void reloadEngines(abort.signal)
@@ -1533,6 +1553,7 @@ export function useWorkbench(player, navigation, memory) {
       life.current = false; navOrder.current++; navRead.current?.abort(); abort.abort()
       clearTimeout(timer)
       if (typeof document !== 'undefined') document.removeEventListener('visibilitychange', wake)
+      if (typeof window !== 'undefined') window.removeEventListener('focus', wake)
       stopExportPoll()
       if (noticeTimer.current) clearTimeout(noticeTimer.current)
       answer(null)
@@ -1779,6 +1800,11 @@ export function useWorkbench(player, navigation, memory) {
               setPendingStart({ chapterId: batch ? null : (target?.id ?? null), purpose, mode: current.mode, engine: current.engine })
               continue
             }
+            if (planReply === 'refresh-plan') {
+              await syncLaivoxCapabilities(true)
+              setPendingStart({ chapterId: batch ? null : (target?.id ?? null), purpose, mode: current.mode, engine: current.engine })
+              continue
+            }
             if (planReply === 'open-laivox-settings') {
               setPanel('laivox')
               return { ok: false, reason: 'key' }
@@ -1852,7 +1878,7 @@ export function useWorkbench(player, navigation, memory) {
 
   async function jobAction(id, action, extra = {}) {
     if (jobRef.current.has(id)) return { ok: false, busy: true }
-    if (action === 'cancel' && !await decide({ title: deferText(() => t('取消这个任务？')), text: deferText(() => t('任务将结束。已经生成的音频仍可播放。')),
+    if (action === 'cancel' && !await decide({ cancelJobId: id, title: deferText(() => t('取消这个任务？')), text: deferText(() => t('任务将结束。已经生成的音频仍可播放。')),
       choices: [['cancel', deferText(() => t('取消任务'))], [null, deferText(() => t('保留任务'))]], destructive: true })) return { ok: false, cancelled: true }
     jobRef.current.set(id, action); setActions(new Map(jobRef.current))
     let result = { ok: true }
@@ -1924,6 +1950,38 @@ export function useWorkbench(player, navigation, memory) {
     }
     return result
   }
+
+  useEffect(() => {
+    const cancelJobId = dialog?.cancelJobId
+    const expectedResolve = dialogRef.current
+    if (!cancelJobId || !expectedResolve) return
+    const dismiss = message => {
+      if (dialogRef.current !== expectedResolve) return
+      answer(null)
+      flashNotice(message)
+    }
+    if (chapter?.operation?.id === cancelJobId) {
+      if (!activeJob(chapter.operation)) {
+        const done = chapter.operation.state === 'completed'
+        dismiss(deferText(() => t(done ? '任务已完成，无需取消' : '任务已结束，无需取消')))
+      }
+      return
+    }
+    const controller = new AbortController()
+    get('jobs/item', { id: cancelJobId }, controller.signal)
+      .then(item => {
+        if (controller.signal.aborted || activeJob(item)) return
+        const done = item?.state === 'completed'
+        dismiss(deferText(() => t(done ? '任务已完成，无需取消' : '任务已结束，无需取消')))
+      })
+      .catch(error => {
+        if (controller.signal.aborted || error?.name === 'AbortError') return
+        if (error?.message === 'JOB_NOT_FOUND') {
+          dismiss(deferText(() => t('任务已结束，无需取消')))
+        }
+      })
+    return () => controller.abort()
+  }, [dialog?.cancelJobId, chapter?.operation?.id, chapter?.operation?.state, jobCounts])
 
   async function clearAudio(target) {
     const scope = target.chapter ? '本章' : '整本书'

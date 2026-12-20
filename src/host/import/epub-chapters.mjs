@@ -209,13 +209,27 @@ function parallelHeadings(resource) {
   })
 }
 
+const SEPARATOR_ONLY_RE = /^[-_=—─*·\s]+$/u
+
 function fallbackTitle(resource, index) {
   if (resource.head) return { title: resource.head.title, kind: 'heading' }
   if (resource.hasNotes) return { title: '注释', kind: 'spine' }
   const first = resource.lines[0]
   const usable = first && !excludedOffset(resource.ranges, first.offset) && first.title.length <= 48 &&
     headingStyle(first.title)?.strong && !isCitation(first.title)
-  return { title: usable ? first.title : '分节 ' + (index + 1), kind: 'spine' }
+  if (usable) return { title: first.title, kind: 'spine' }
+  const base = '分节 ' + (index + 1)
+  const pick = resource.lines.find(line => {
+    const text = String(line?.title ?? '').trim()
+    if (!text || SEPARATOR_ONLY_RE.test(text)) return false
+    if (excludedOffset(resource.ranges, line.offset)) return false
+    if (isCitation(text)) return false
+    return true
+  })
+  if (!pick) return { title: base, kind: 'spine' }
+  const clean = pick.title.trim()
+  const snippet = [...clean].length > 24 ? [...clean].slice(0, 24).join('') + '…' : clean
+  return { title: `${base} · ${snippet}`, kind: 'spine' }
 }
 
 export function planEpubChapters(text, input, { navLinks, ncxLinks, failed }) {
