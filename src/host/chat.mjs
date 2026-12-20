@@ -161,7 +161,8 @@ export function registerChat(ctx, { library, jobs, imports, errorCode, speech, r
       }
       const confirmation = plan.aiPlan?.confirmation ?? null
       return withCost({ kind: 'make', requests: plan.aiPlan?.requests ?? 0, provisional: plan.aiPlan?.provisional === true,
-        selection: plan.aiPlan?.selection ?? null, confirmation, code: aiPlanCode(confirmation?.proof) }, plan.costPlan, session, id)
+        selection: plan.aiPlan?.selection ?? null, confirmation, code: aiPlanCode(confirmation?.proof),
+        cloudBlockCode: plan.cloudBlockCode ?? null, synthBlock: plan.synthBlock ?? null }, plan.costPlan, session, id)
     }
     if (proposal.payload?.kind === 'script_patch') {
       const chap = await library.chapterDetail(proposal.payload.chapter)

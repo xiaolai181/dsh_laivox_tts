@@ -31,6 +31,7 @@ async function loadBookChapters(library, bookId, chapterIds = null, scope = 'all
 
 function deriveBatchState(jobRows, currentState = 'running', failedChapters = [], snapshot = null) {
   if (currentState === 'cancelled') return 'cancelled'
+  if (currentState === 'failed') return 'failed'
   if (snapshot?.phase === 'preparing' && currentState === 'running') return 'running'
   const preFailed = Array.isArray(failedChapters) && failedChapters.length > 0
   if (!jobRows.length) return preFailed ? 'partial_failed' : 'completed'
@@ -258,6 +259,12 @@ export function createBatchPipeline({ library, jobs, production, registry }) {
       }
 
       activePreparations.add(operationId)
+      const batchSnapshot = {
+        engine, mode, purpose, clean: input.clean === true, skipExistingScript,
+        autoCastFallback, allowAiCastOnFallback, overwriteVoices: input.overwriteVoices === true,
+        applyDsp: input.applyDsp === true, selection, presetId: preset?.id ?? null,
+        chapterIds: chapters.map(ch => ch.id), phase: 'preparing',
+      }
       await library.createBatchRun({
         claimOnly: true,
         id: operationId,
@@ -266,15 +273,15 @@ export function createBatchPipeline({ library, jobs, production, registry }) {
         jobIds: [],
         failedChapters: [],
         state: 'running',
-        snapshot: {
-          engine, mode, purpose, clean: input.clean === true, skipExistingScript,
-          autoCastFallback, allowAiCastOnFallback, overwriteVoices: input.overwriteVoices === true,
-          applyDsp: input.applyDsp === true, selection, presetId: preset?.id ?? null,
-          chapterIds: chapters.map(ch => ch.id), phase: 'preparing',
-        },
+        snapshot: batchSnapshot,
       })
 
+      let finalized = false
+      let createdRun
+      let autoCastCount = 0
+      let skippedProtectedCount = 0
       let appliedPreset = null
+      try {
       if (preset) {
         appliedPreset = await library.applyPresetToBook({
           presetId: preset.id,
@@ -288,8 +295,6 @@ export function createBatchPipeline({ library, jobs, production, registry }) {
       const failedChapters = []
       const failedSet = new Set()
       const candidateIds = []
-      let autoCastCount = 0
-      let skippedProtectedCount = 0
 
       for (const ch of chapters) {
         signal?.throwIfAborted?.()
@@ -446,7 +451,6 @@ export function createBatchPipeline({ library, jobs, production, registry }) {
       }
 
       const runState = jobIds.length > 0 ? 'running' : (failedChapters.length > 0 ? 'partial_failed' : 'completed')
-      let createdRun
       try {
         await assertPreparing()
         createdRun = await library.updateBatchRunState({
@@ -461,6 +465,7 @@ export function createBatchPipeline({ library, jobs, production, registry }) {
             chapterIds: chapters.map(ch => ch.id), phase: 'queued',
           },
         })
+        finalized = true
       } catch (err) {
         for (const id of jobIds) {
           await jobs.action(id, 'cancel').catch(() => {})
@@ -470,6 +475,18 @@ export function createBatchPipeline({ library, jobs, production, registry }) {
 
       if (jobIds.length > 0) {
         jobs.kick?.()
+      }
+      } catch (prepErr) {
+        if (!finalized) {
+          await library.updateBatchRunState({
+            id: operationId,
+            jobIds: [],
+            failedChapters: [],
+            state: 'failed',
+            snapshot: { ...batchSnapshot, phase: 'failed', error: prepErr?.message ?? 'SERVICE_UNAVAILABLE' },
+          }).catch(() => {})
+        }
+        throw prepErr
       }
       const status = await reconcileRun(createdRun)
       return {
@@ -529,10 +546,17 @@ export function createBatchPipeline({ library, jobs, production, registry }) {
     if (!run) throw new Error('BATCH_NOT_FOUND')
     const jobRows = await Promise.all((run.jobIds ?? []).map(id => library.job(id)))
     const retryIds = new Set((run.failedChapters ?? []).map(item => item.chapterId).filter(Boolean))
+    let hasSkippedUncertain = false
     for (const job of jobRows) {
-      if (job && !job.progress?.uncertain && job.progress?.error !== 'UNCERTAIN_RESULT' && (job.state === 'partial' || job.progress?.error) && job.chapter) retryIds.add(job.chapter)
+      if (!job) continue
+      const isUncertain = Boolean(job.progress?.uncertain || job.progress?.error === 'UNCERTAIN_RESULT')
+      if (isUncertain) { hasSkippedUncertain = true; continue }
+      if ((job.state === 'partial' || job.progress?.error) && job.chapter) retryIds.add(job.chapter)
     }
-    if (!retryIds.size) return reconcileRun(run)
+    if (!retryIds.size) {
+      if (hasSkippedUncertain) throw new Error('UNCERTAIN_RESULT')
+      return reconcileRun(run)
+    }
     const snapshot = run.snapshot && typeof run.snapshot === 'object' ? run.snapshot : {}
     if (!snapshot.engine) throw new Error('CONFIRMATION_REQUIRED')
     const preview = await estimateBatchCost({
@@ -544,7 +568,7 @@ export function createBatchPipeline({ library, jobs, production, registry }) {
       mode: snapshot.mode ?? 'multi',
       skipExistingScript: snapshot.skipExistingScript !== false,
       autoCastFallback: snapshot.autoCastFallback !== false,
-      presetId: run.presetId ?? snapshot.presetId,
+      presetId: null,
       operationId: extra.operationId ?? randomUUID(),
     })
     if (preview.costPlan?.requiresConfirmation && !extra.costConfirmation) {
@@ -554,7 +578,7 @@ export function createBatchPipeline({ library, jobs, production, registry }) {
       ...snapshot,
       autoSynthesize: snapshot.purpose !== 'cast',
       bookId: run.book,
-      presetId: run.presetId ?? snapshot.presetId,
+      presetId: null,
       chapterIds: [...retryIds],
       operationId: extra.operationId ?? preview.costPlan?.operationId ?? randomUUID(),
       confirmation: extra.confirmation,

@@ -1555,7 +1555,28 @@ export function createJobQueue({ library, editorial, llm, gatewayFor, errorCode,
     let affectedMode = 'default'
     let laivoxRoleCount = 0
     if (defaultEngine === 'laivox') {
-      usesLaivox = true
+      const rolesByBook = new Map()
+      let anyLaivox = false
+      for (const row of rows ?? []) {
+        let ch = null
+        if (typeof library.chapter === 'function') {
+          try { ch = await library.chapter(row.id) } catch {}
+        }
+        const bookId = row?.book || ch?.book || null
+        if (!bookId) { anyLaivox = true; break }
+        if (!rolesByBook.has(bookId)) {
+          try { rolesByBook.set(bookId, (await library.roles(bookId)) ?? []) }
+          catch { rolesByBook.set(bookId, []) }
+        }
+        const allRoles = rolesByBook.get(bookId)
+        const scopedRoles = input?.mode === 'reading'
+          ? allRoles.filter(role => role?.id === 'narrator')
+          : chapterRolesInScope(allRoles, ch)
+        const hasUncast = input?.mode !== 'reading' && Boolean(row?.spec?.cast || input?.cast)
+        const eff = effectiveEnginesForChapter(scopedRoles, 'laivox', input?.mode || row?.spec?.mode || 'reading', { hasUncast })
+        if (eff.has('laivox')) { anyLaivox = true; break }
+      }
+      usesLaivox = !rows?.length || anyLaivox
     } else {
       const rolesByBook = new Map()
       const countedRoleIds = new Set()
@@ -2018,7 +2039,75 @@ export function createJobQueue({ library, editorial, llm, gatewayFor, errorCode,
     if (!job.progress?.fill || targetEngine) await library.markFill(id, nextFill)
   }
 
-  async function retryEngineJob(id, targetEngine, batchPriority) {
+  async function cloudIdentityForJob(job, signal) {
+    const needsCloud = (job?.spec?.clean || job?.spec?.cast)
+      && normalizeEditorialProvider(job?.spec?.editorialProvider) === EDITORIAL_PROVIDER_CLOUD
+      && (!job.progress?.stage || ['cleaning', 'metadata', 'scripting'].includes(job.progress.stage))
+    if (!needsCloud) return null
+    let gw = null
+    try { gw = await gatewayFor?.(job.progress?.account ?? undefined, signal) }
+    catch (error) { if (signal?.aborted) throw error }
+    return engineCostIdentity('laivox', null, gw?.account ?? null, gw?.credentialFingerprint ?? null).identity
+  }
+
+  async function ensureJobGrant(job, kind, extra = {}, signal) {
+    if (!supportsGrants || typeof library.recordGrant !== 'function') return
+    const progress = job?.progress ?? {}
+    const needsAi = Boolean((job?.spec?.clean || job?.spec?.cast)
+      && (!progress.stage || ['cleaning', 'metadata', 'scripting'].includes(progress.stage)))
+    // 全局切 Edge 补完且无需待执行 AI/云端步骤时，所有剩余段均走零计费 Edge，直接放行
+    if (!needsAi && progress.fill && !progress.fill.engine) return
+    const settings = (await library.settings?.())?.values ?? {}
+    const chapter = await library.chapter(job.chapter)
+    if (!chapter) return
+    const rawEngines = await costEngines([{ id: job.chapter, book: chapter.book, spec: job.spec, progress }], job.spec, settings, signal)
+    const filledEngine = typeof progress.fill?.engine === 'string' && progress.fill.engine ? progress.fill.engine : null
+    const engines = filledEngine ? rawEngines.filter(item => item.engine !== filledEngine) : rawEngines
+    const hasNonEdgeSynth = engines.some(item => item.engine !== 'edge')
+    // 纯 Edge 且无需待执行 AI/云端步骤时直接放行
+    if (!needsAi && !hasNonEdgeSynth) return
+    const cloudIdentity = await cloudIdentityForJob(job, signal)
+    const currentAuth = await authorizedFor(job.id)
+    const authOk = Boolean(
+      Array.isArray(currentAuth?.authorizedEngines)
+      && (!cloudIdentity || currentAuth.cloudIdentity === cloudIdentity)
+      && engines.every(req => currentAuth.authorizedEngines.some(item => samePlan(item, req)))
+    )
+    if (authOk) return
+    const costPlan = buildCostPlan({
+      operationId: extra.operationId || extra.costConfirmation?.snapshot?.operationId || randomUUID(),
+      libraryId: await library.libraryId(),
+      purpose: 'generate',
+      scope: {
+        recovery: kind,
+        jobId: job.id,
+        rev: job.rev,
+        ...(cloudIdentity ? { cloudIdentity } : {}),
+      },
+      engines,
+      chars: [...String(chapter.text ?? '')].length,
+      segments: (progress.parts ?? []).length || 1,
+    })
+    if (!extra.costConfirmation) throw confirmationRequiredError(costPlan)
+    const approved = verifyCostConfirmation(extra.costConfirmation, { costPlan, purpose: 'generate' })
+    await library.recordGrant({
+      operationId: approved.operationId,
+      ownerId: await library.libraryId(),
+      scopeSubject: costPlan.scopeSubject,
+      purpose: 'generate',
+      planDigest: approved.digest,
+      scope: {
+        ...approved.scope,
+        authorizedEngines: approved.engines,
+        ...(cloudIdentity ? { cloudIdentity } : {}),
+      },
+      termsVersion: CURRENT_TERMS_VERSION,
+      jobIds: [job.id],
+      kind,
+    })
+  }
+
+  async function retryEngineJob(id, targetEngine, batchPriority, extra = {}, signal) {
     if (typeof targetEngine !== 'string' || !targetEngine) throw new Error('INVALID_INPUT')
     forgetAutoResume(id)
     const priority = batchPriority ?? await library.reserveJobPriority()
@@ -2028,6 +2117,7 @@ export function createJobQueue({ library, editorial, llm, gatewayFor, errorCode,
       if (job.spec?.purpose !== 'generate') throw new Error('INVALID_INPUT')
       if (!['paused', 'partial'].includes(job.state)) throw new Error('JOB_STATE_CHANGED')
       if (hasUncertain(job)) throw new Error('UNCERTAIN_RESULT')
+      await ensureJobGrant(job, 'retry-engine', extra, signal)
       const p = job.progress ?? {}
       for (const part of p.parts ?? []) {
         if ((part?.engine ?? job.spec?.engine) === targetEngine && part?.error) delete part.error
@@ -2057,10 +2147,12 @@ export function createJobQueue({ library, editorial, llm, gatewayFor, errorCode,
     throw new Error('JOB_STATE_CHANGED')
   }
 
-  async function resolveUncertain(id, extra = {}) {
+  async function resolveUncertain(id, extra = {}, signal) {
     const job = await library.job(id)
     if (!job) throw new Error('JOB_NOT_FOUND')
-    if (job.state !== 'paused' || job.progress?.error !== 'UNCERTAIN_RESULT') throw new Error('JOB_STATE_CHANGED')
+    if (job.state !== 'paused' || (job.progress?.error !== 'UNCERTAIN_RESULT' && !job.progress?.uncertain && !job.progress?.parts?.some(item => item?.uncertain))) {
+      throw new Error('JOB_STATE_CHANGED')
+    }
     const decision = extra?.decision
     if (!['later', 'skip', 'regenerate', 'check'].includes(decision)) throw new Error('INVALID_INPUT')
     const progress = job.progress ?? {}
@@ -2068,7 +2160,7 @@ export function createJobQueue({ library, editorial, llm, gatewayFor, errorCode,
       return { state: job.state, revision: job.rev, operationId: extra.operationId ?? null, missingParts: progress.uncertain ? [progress.uncertain] : [] }
     }
     const uncertainParts = (progress.parts ?? []).filter(item => item?.uncertain)
-    if (!uncertainParts.length) throw new Error('JOB_STATE_CHANGED')
+    if (!uncertainParts.length && !progress.uncertain) throw new Error('JOB_STATE_CHANGED')
     if (decision === 'skip') {
       for (const part of uncertainParts) {
         part.skipped = true
@@ -2079,21 +2171,46 @@ export function createJobQueue({ library, editorial, llm, gatewayFor, errorCode,
     } else {
       const settings = (await library.settings())?.values ?? {}
       const chapter = await library.chapter(job.chapter)
-      const engines = await costEngines([{ id: job.chapter, book: chapter.book, spec: job.spec, progress }], job.spec, settings)
+      const engines = await costEngines([{ id: job.chapter, book: chapter.book, spec: job.spec, progress }], job.spec, settings, signal)
+      const cloudIdentity = await cloudIdentityForJob(job, signal)
       const costPlan = buildCostPlan({
         operationId: extra.operationId || extra.costConfirmation?.snapshot?.operationId || randomUUID(),
         libraryId: await library.libraryId(),
         purpose: 'generate',
-        scope: { recovery: 'regenerate', jobId: id, rev: job.rev, parts: uncertainParts.map(part => ({
-          id: part.id, key: part.key, uncertain: part.uncertain, textFingerprint: costFingerprint(part.text),
-        })) },
+        scope: {
+          recovery: 'regenerate',
+          jobId: id,
+          rev: job.rev,
+          parts: uncertainParts.map(part => ({
+            id: part.id, key: part.key, uncertain: part.uncertain, textFingerprint: costFingerprint(part.text),
+          })),
+          ...(cloudIdentity ? { cloudIdentity } : {}),
+        },
         engines,
-        chars: uncertainParts.reduce((sum, part) => sum + [...String(part.text ?? '')].length, 0),
-        segments: uncertainParts.length,
+        chars: uncertainParts.length
+          ? uncertainParts.reduce((sum, part) => sum + [...String(part.text ?? '')].length, 0)
+          : [...String(chapter?.text ?? '')].length,
+        segments: uncertainParts.length || 1,
       })
       if (!extra.costConfirmation) throw confirmationRequiredError(costPlan)
       const approved = verifyCostConfirmation(extra.costConfirmation, { costPlan, purpose: 'generate' })
-      await claimCostIntent(library, approved, 'resolve-uncertain')
+      if (typeof library.recordGrant === 'function') {
+        await library.recordGrant({
+          operationId: approved.operationId,
+          ownerId: await library.libraryId(),
+          scopeSubject: costPlan.scopeSubject,
+          purpose: 'generate',
+          planDigest: approved.digest,
+          scope: {
+            ...approved.scope,
+            authorizedEngines: approved.engines,
+            ...(cloudIdentity ? { cloudIdentity } : {}),
+          },
+          termsVersion: CURRENT_TERMS_VERSION,
+          jobIds: [id],
+          kind: 'resolve-uncertain',
+        })
+      }
       for (const part of uncertainParts) {
         delete part.uncertain
         delete part.downloaded
@@ -2110,13 +2227,13 @@ export function createJobQueue({ library, editorial, llm, gatewayFor, errorCode,
     return { state: row.state, revision: row.rev, operationId: extra.operationId ?? null, missingParts: [] }
   }
 
-  async function performAction(id, action, start, batchPriority, extra = {}) {
+  async function performAction(id, action, start, batchPriority, extra = {}, signal) {
     if (action === 'retry-engine') {
       if (start !== undefined) throw new Error('INVALID_INPUT')
-      return retryEngineJob(id, extra?.engine, batchPriority)
+      return retryEngineJob(id, extra?.engine, batchPriority, extra, signal)
     }
     if (action === 'resolve-uncertain') {
-      return resolveUncertain(id, extra)
+      return resolveUncertain(id, extra, signal)
     }
     if (action === 'fill-edge') {
       if (start !== undefined) throw new Error('INVALID_INPUT')
@@ -2135,6 +2252,9 @@ export function createJobQueue({ library, editorial, llm, gatewayFor, errorCode,
       const job = await library.job(id)
       if (!job) throw new Error('JOB_NOT_FOUND')
       if (job.state === target || (action === 'resume' && job.state === 'running')) return job
+      if (action === 'resume' && job.spec?.purpose === 'generate') {
+        await ensureJobGrant(job, 'resume', extra, signal)
+      }
       if (job.state === 'running' && action !== 'resume') {
         const active = flight ?? await claiming
         if (active?.job.id !== id) continue
@@ -2272,7 +2392,8 @@ export function createJobQueue({ library, editorial, llm, gatewayFor, errorCode,
       if (input.mode !== undefined || input.operationId !== undefined) return enqueuePrepared(ids, input, signal)
       if (normalizeEditorialProvider(input?.editorialProvider) === EDITORIAL_PROVIDER_CLOUD) throw new Error('CONFIRMATION_REQUIRED')
       if (!Array.isArray(ids) || !ids.length || ids.length > 500) throw new Error('INVALID_INPUT')
-      const prepared = await prepare(ids, { ...input, estimateAi: input.estimateAi === true }, signal)
+      const opId = input.operationId ?? input.costConfirmation?.snapshot?.operationId
+      const prepared = await prepare(ids, { ...input, ...(opId ? { operationId: opId } : {}), estimateAi: input.estimateAi === true }, signal)
       if (prepared.costPlan?.requiresConfirmation) {
         if (!input.costConfirmation) throw confirmationRequiredError(prepared.costPlan)
         verifyCostConfirmation(input.costConfirmation, {
@@ -2281,7 +2402,7 @@ export function createJobQueue({ library, editorial, llm, gatewayFor, errorCode,
         })
         return enqueuePrepared(ids, {
           ...input,
-          operationId: input.operationId ?? prepared.costPlan.operationId,
+          operationId: opId ?? prepared.costPlan.operationId,
           bases: input.bases ?? prepared.rows.map(row => ({ id: row.id, rev: row.rev, rolesRev: row.rolesRev, editorialResultJob: row.editorialResultJob ?? null })),
         }, signal)
       }

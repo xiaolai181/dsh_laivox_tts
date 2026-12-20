@@ -654,16 +654,19 @@ export function createLibraryTools({ library, jobs, imports, services = {}, regi
         return [{ type: 'text', text: `《${r.title ?? ''}》(rev=${r.rev}) 共 ${r.totalLines} 段台词；超长连续旁白 ${r.longNarrationSpans.length} 处；疑似多音字 ${r.polyphoneHints.length} 个。` }]
       },
     },
-    async execute(args, { signal }) {
+    async execute(args, { agent, signal }) {
       signal.throwIfAborted()
+      const session = sessionOf(agent)
+      if (typeof args?.book === 'string' && args.book.trim()) assertSessionBook(session, args.book.trim())
       let chapterId = typeof args?.chapter === 'string' && args.chapter.trim() ? args.chapter.trim() : undefined
       if (!chapterId) {
-        const ctx = await library.chapterReadingContext?.({ book: args?.book, allowSpoilers: true, limit: 120 })
+        const ctx = await library.chapterReadingContext?.({ book: args?.book, allowSpoilers: spoilerAllowed(session, args?.book), limit: 120 })
         chapterId = ctx?.chapter
       }
       if (!chapterId) throw new Error('CHAPTER_NOT_FOUND')
       const detail = await library.chapterDetail(chapterId)
       if (!detail) throw new Error('CHAPTER_NOT_FOUND')
+      assertSessionBook(session, detail.book)
       const roles = detail.roles ?? await library.roles(detail.book)
       const roleMap = new Map((roles ?? []).map(r => [r.id, r]))
       const settings = (await library.settings?.())?.values ?? null
@@ -777,6 +780,7 @@ export function createLibraryTools({ library, jobs, imports, services = {}, regi
       }
       const detail = await library.chapterDetail(args.chapter)
       if (!detail) throw new Error('CHAPTER_NOT_FOUND')
+      assertSessionBook(session, detail.book)
       if (args.expectedRev !== detail.rev) throw new Error('VERSION_CONFLICT')
 
       const roles = detail.roles ?? await library.roles(detail.book)
@@ -853,9 +857,10 @@ export function createLibraryTools({ library, jobs, imports, services = {}, regi
         return [{ type: 'text', text: `《${r.bookTitle}》共有 ${r.roles.length} 个角色，可用引擎：${r.engines.map(e => `${e.id}(${e.voices.length})`).join('、')}。` }]
       },
     },
-    async execute(args, { signal }) {
+    async execute(args, { agent, signal }) {
       signal.throwIfAborted()
       const book = await shelf(args?.book)
+      assertSessionBook(sessionOf(agent), book.id)
       const roles = await library.roles(book.id)
       const roleCounts = new Map()
       if (typeof args?.chapter === 'string' && args.chapter.trim()) {

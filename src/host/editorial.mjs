@@ -456,8 +456,6 @@ export function createBuiltinLightScriptwriter({ extractChars = null } = {}) {
       const settled = settleChapterGaps(chapter.text, scriptLines, removed, await library.roles(chapter.book))
       if (settled.length) {
         progress.cast.push(settled.map(line => ({ ...line, id: progress.nextLineId++, line: lineOf(line.start) })))
-        for (const row of progress.windows) if (row.state === 'gap') row.state = 'done'
-        progress.castDone = progress.windows.filter(row => row.state === 'done').length
         progress.extractLines = progress.cast.flat().map(line => ({
           start: line.start, end: line.end, roleId: line.roleId, emotion: line.emotion,
           ...(line.instruct ? { instruct: line.instruct } : {}),
@@ -465,6 +463,14 @@ export function createBuiltinLightScriptwriter({ extractChars = null } = {}) {
         await save()
         if (onBatch) await onBatch(progress.cast.flat())
         scriptLines = progress.cast.flat().sort((a, b) => a.start - b.start || a.id - b.id)
+      }
+      let clearedGaps = false
+      for (const row of progress.windows) {
+        if (row.state === 'gap') { row.state = 'done'; clearedGaps = true }
+      }
+      if (clearedGaps) {
+        progress.castDone = progress.windows.filter(row => row.state === 'done').length
+        await save()
       }
       progress.localFilledGaps = progress.cast.flat().filter(line => line.autoFilledGap).length
       progress.gaps = [

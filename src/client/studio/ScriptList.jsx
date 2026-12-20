@@ -42,7 +42,7 @@ function spokenLine(part, next, roleIds, mode) {
   const prefix = cleanText.slice(0, mark.offset)
   return <>{prefix ? <span aria-label={t('这个名字不会被朗读')}>{prefix}</span> : null}{mark.text}</>
 }
-export function ScriptList({ chapter, roles, draft, setDraft, restoreDraft, stale, textDirty, notify, busy, player, newRole, options, generate, jobAction, wakePoll = null, actions, openSettings, openRoles, openVoices = null, openDay, packPage, onPreparePack, focus, onFocusApplied, pendingCount = 0, confirmSave, saveVoice, narratorSetting, keyInfo, reviewMarks, onToggleMark, onUndo, onRedo, canUndo = false, canRedo = false, onRefreshChapter, wideLayout = false, selectedPartId = null, onSelectPart = null, openLexicon = null, lexiconRules = null, favoriteVoices = [] }) {
+export function ScriptList({ chapter, roles, draft, setDraft, restoreDraft, stale, textDirty, notify, busy, player, newRole, options, generate, jobAction, includeRange = null, wakePoll = null, actions, openSettings, openRoles, openVoices = null, openDay, packPage, onPreparePack, focus, onFocusApplied, pendingCount = 0, confirmSave, saveVoice, narratorSetting, keyInfo, reviewMarks, onToggleMark, onUndo, onRedo, canUndo = false, canRedo = false, onRefreshChapter, wideLayout = false, selectedPartId = null, onSelectPart = null, openLexicon = null, lexiconRules = null, favoriteVoices = [] }) {
   const listRef = useRef(null)
   const [roleFilter, setRoleFilter] = useState('')
   const [search, setSearch] = useState('')
@@ -239,9 +239,15 @@ export function ScriptList({ chapter, roles, draft, setDraft, restoreDraft, stal
           return
         }
         if (operation.scope === 'range') {
-          const result = await post('jobs/action', { action: 'include', id: operation.id, ...includePayload(part) })
-          if (result?.included) {
-            await post('jobs/action', { id: operation.id, action: 'resume', start: part.start })
+          const inc = includeRange
+            ? await includeRange(operation.id, includePayload(part), undefined, { detailed: true })
+            : { included: Boolean((await post('jobs/action', { action: 'include', id: operation.id, ...includePayload(part) }))?.included), cancelled: false }
+          if (inc?.cancelled) return
+          if (inc?.included) {
+            const resumed = jobAction
+              ? await jobAction(operation.id, 'resume', { start: part.start })
+              : (await post('jobs/action', { id: operation.id, action: 'resume', start: part.start }), { ok: true })
+            if (resumed?.cancelled) return
             wakePoll?.({ fast: true })
             await onRefreshChapter?.()
             notify(deferText(() => t('已继续制作，并先做这一段')))
@@ -250,7 +256,10 @@ export function ScriptList({ chapter, roles, draft, setDraft, restoreDraft, stal
           await startPart()
           return
         }
-        await post('jobs/action', { id: operation.id, action: 'resume', start: part.start })
+        const resumed = jobAction
+          ? await jobAction(operation.id, 'resume', { start: part.start })
+          : (await post('jobs/action', { id: operation.id, action: 'resume', start: part.start }), { ok: true })
+        if (resumed?.cancelled) return
         wakePoll?.({ fast: true })
         await onRefreshChapter?.()
         notify(deferText(() => t('已继续制作，并先做这一段')))
@@ -272,8 +281,11 @@ export function ScriptList({ chapter, roles, draft, setDraft, restoreDraft, stal
         return
       }
       if (active && operation.scope === 'range') {
-        const result = await post('jobs/action', { action: 'include', id: operation.id, ...includePayload(part) })
-        if (result?.included) {
+        const inc = includeRange
+          ? await includeRange(operation.id, includePayload(part), undefined, { detailed: true })
+          : { included: Boolean((await post('jobs/action', { action: 'include', id: operation.id, ...includePayload(part) }))?.included), cancelled: false }
+        if (inc?.cancelled) return
+        if (inc?.included) {
           wakePoll?.({ fast: true })
           await onRefreshChapter?.()
           notify(deferText(() => t('已加入当前制作任务')))

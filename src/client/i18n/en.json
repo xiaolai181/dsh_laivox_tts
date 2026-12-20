@@ -2835,5 +2835,18 @@
   "结果待核对": "Result awaiting review",
   "查看结果": "Check result",
   "这条快速配音仍待核对，请先查看原操作的结果。": "This quick take still needs review. Check the result of the original operation first.",
-  "上次批量制作在准备时中断，请检查已创建的任务，再确认重试未完成章节。": "Batch preparation was interrupted. Check existing jobs before confirming a retry of unfinished chapters."
+  "上次批量制作在准备时中断，请检查已创建的任务，再确认重试未完成章节。": "Batch preparation was interrupted. Check existing jobs before confirming a retry of unfinished chapters.",
+  "确认连接测试？": "Confirm connection test?",
+  "本次测试将向所配置的平台发送一段短句，可能消耗对应平台额度。": "This test sends a short phrase to the configured provider and may consume provider quota.",
+  "确认测试": "Confirm test",
+  "确认验证并保存？": "Confirm verification and save?",
+  "保存时将向所配置的平台发送一次连接验证，可能消耗对应平台额度。": "Saving runs a connection check against the configured provider and may consume provider quota.",
+  "确认保存": "Confirm save",
+  "确认新建配音？": "Start a new take?",
+  "开始快速配音": "Start quick take",
+  "清除记录": "Dismiss record",
+  "这条快速配音已被删除。": "This quick take has been removed.",
+  "已忽略该条待核对记录。": "This pending review record has been dismissed.",
+  "云端清洗返回内容为空，已停止覆盖原文，请重试或改用原文。": "Cloud cleaning returned empty output. Original text was kept; retry or keep the source text.",
+  "云端清洗删改幅度过大，已触发原文保护并保留原正文。": "Cloud cleaning modified too much of the text. Safety protection kept the original text."
 }

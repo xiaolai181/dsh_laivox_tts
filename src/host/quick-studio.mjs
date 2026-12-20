@@ -293,12 +293,31 @@ export function createQuickStudioService({
     throw new Error(current.reason || 'QUICK_PENDING')
   }
 
+  async function dismiss(id) {
+    assertTermsAccepted(await library.settings())
+    if (typeof id !== 'string' || !id) throw new Error('INVALID_INPUT')
+    if (running.has(id) || starting.has(id)) throw new Error('QUICK_PENDING')
+    const grant = await library.operationGrant(id)
+    if (!grant || grant.purpose !== 'quick') throw new Error('OPERATION_NOT_FOUND')
+    if (!['uncertain', 'running'].includes(grant.state)) {
+      return { operationId: id, state: grant.state, dismissed: true }
+    }
+    await library.updateOperationState({
+      operationId: id,
+      state: 'failed',
+      expectedRevision: grant.revision,
+      progress: { ...(grant.progress ?? {}), reason: 'DISMISSED' },
+    })
+    return { operationId: id, state: 'failed', dismissed: true }
+  }
+
   return {
     synthesize,
     start,
     status,
     pending,
     recover,
+    dismiss,
     async dispose() {
       disposed = true
       const pending = [...inflight]

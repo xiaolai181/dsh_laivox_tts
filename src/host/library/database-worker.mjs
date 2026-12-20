@@ -2508,7 +2508,7 @@ function applyPresetRolesForActiveJob({ presetId, book } = {}) {
   return { appliedVoices }
 }
 
-const BATCH_STATES = new Set(['running', 'paused', 'completed', 'partial_failed', 'cancelled'])
+const BATCH_STATES = new Set(['running', 'paused', 'completed', 'partial_failed', 'failed', 'cancelled'])
 
 function batchRunProjection(row) {
   if (!row) return null

@@ -78,8 +78,9 @@ export async function runFollowListen(ctx, decision, chapterId, start, offset, o
       }
     }
     if (decision.type === 'resume' || decision.n == null) {
-      await ctx.resumeJob(decision.id, decision.start)
+      const resumed = await ctx.resumeJob(decision.id, decision.start)
       if (ctx.isStale(order, chapterId)) return
+      if (resumed?.cancelled) return
     } else if (decision.scope !== 'range') {
       const { focused } = await ctx.focusJob(decision.id, decision.n)
       if (ctx.isStale(order, chapterId)) return

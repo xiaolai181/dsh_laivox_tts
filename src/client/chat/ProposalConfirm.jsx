@@ -292,7 +292,12 @@ function MakeConfirm({ proposal, session, actions, onSettled }) {
     finally { pending.current = false; if (alive.current) setBusy(false) }
   }
   const hidden = Math.max(0, summary.chapters - summary.titles.length)
-  const keyMissing = useKeyMissing(summary.engine === 'LaiVox')
+  const cloudBlock = hosted.plan?.cloudBlockCode || null
+  const synthBlock = hosted.plan?.synthBlock || null
+  const blockCode = cloudBlock || synthBlock?.code || null
+  const keyMissingByPlan = blockCode === 'LAIVOX_KEY_REQUIRED'
+  const keyMissing = useKeyMissing(summary.engine === 'LaiVox') || keyMissingByPlan
+  const planBlocked = Boolean(blockCode && !keyMissingByPlan)
   return <div className="lv-hproposal">
     <div className="lv-hline">
       <span className="lv-hdot" aria-hidden="true"/>
@@ -301,15 +306,17 @@ function MakeConfirm({ proposal, session, actions, onSettled }) {
         <CostNotice plan={hosted.plan}/>
         {summary.usesAi && model && <span className="lv-hmeta">{model}{requests == null ? '' : ' · ' + t('预计 {requests} 次常规请求', { requests })}</span>}</span>
       <span className="lv-hactions">
-        <button className="lv-hbtn lv-hprimary" disabled={confirmButtonDisabled({ busy, keyMissing, usesAi: summary.usesAi, requiresPlan: true, hosted })} onClick={() => { if (keyMissing) { requestSettings(); return } settle(async () => {
-          if (!hosted.plan || (summary.usesAi && !hosted.plan.confirmation)) return
+        <button className="lv-hbtn lv-hprimary" disabled={confirmButtonDisabled({ busy, keyMissing, usesAi: summary.usesAi, requiresPlan: true, hosted, blocked: planBlocked })} onClick={() => { if (keyMissing) { requestSettings(); return } settle(async () => {
+          if (planBlocked || !hosted.plan || (summary.usesAi && !hosted.plan.confirmation)) return
           return actions.confirm(session, proposal.id, { confirmation: hosted.plan.confirmation, costConfirmation: costConfirmation(hosted.plan) })
         }) }}>{busy ? t('正在加入…') : keyMissing ? t('先连接 LaiVox') : t('确认制作')}</button>
+        {planBlocked && <button className="lv-hbtn" type="button" onClick={() => requestSettings()}>{t('去设置')}</button>}
         <button className="lv-hbtn" disabled={busy} onClick={() => settle(() => actions.dismiss(session, proposal.id))}>{t("忽略")}</button>
         <button className="lv-hbtn" disabled={busy} aria-expanded={open} onClick={() => setOpen(value => !value)}>
           {open ? t('收起') : t('章节')}<Icon name={open ? 'ChevronUp' : 'ChevronDown'} size={14}/></button>
       </span>
     </div>
+    {planBlocked && <span className="lv-halert" role="alert">{explain(blockCode)}</span>}
     {open && <div className="lv-hexpand">
       <ol className="lv-hlist">{summary.titles.map((title, index) => <li key={index}>{title}</li>)}</ol>
       {hidden > 0 && <span className="lv-hhint">{t("另有") + " "}{hidden}{" " + t("章")}</span>}

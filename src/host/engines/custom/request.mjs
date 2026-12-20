@@ -549,8 +549,9 @@ export function createCustomHttpRuntime({
   }
 
   function isRedirectBlockedError(error) {
+    if (error?.code === 'ERR_REDIRECT_BLOCKED') return true
     const msg = `${error?.message ?? ''} ${error?.cause?.message ?? ''}`.toLowerCase()
-    return error?.name === 'TypeError' && msg.includes('redirect')
+    return (error?.name === 'TypeError' || msg.includes('redirect blocked')) && msg.includes('redirect')
   }
 
   function resolveTimeoutMs(ratePolicy, textLength, explicitTimeoutMs) {
@@ -643,6 +644,26 @@ export function createCustomHttpRuntime({
             const concurrencyHint = readPositiveHeaderNumber(response, 'maximum-concurrent-requests')
 
             if (!response.ok) {
+              if (response.status >= 300 && response.status < 400) {
+                const detail = `HTTP ${response.status} redirect blocked`
+                diagnostics.record({
+                  ts: now(),
+                  engineId,
+                  kind,
+                  status: response.status,
+                  code: 'CUSTOM_ENGINE_INVALID_REQUEST',
+                  errorKind: 'protocol',
+                  ttfbMs,
+                  totalMs: now() - started,
+                  snippet: detail,
+                })
+                throw Object.assign(new Error('CUSTOM_ENGINE_INVALID_REQUEST'), {
+                  status: response.status,
+                  detail,
+                  errorKind: 'protocol',
+                  noRetry: true,
+                })
+              }
               const rawText = await response.text().catch(() => '')
               const safeDetail = redactSecret(rawText, secrets).slice(0, 240)
               const defaultErr = mapStatusError(response.status, safeDetail, isLocal)
@@ -805,9 +826,12 @@ export function createCustomHttpRuntime({
             snippet: redactSecret(error?.message ?? '', secrets),
           })
           breaker.recordTransientFailure(engineId)
+          const netCode = error?.code ?? error?.cause?.code
+          const isBeforeConnect = error?.beforeConnect === true
+            || ['ENOTFOUND', 'EAI_AGAIN', 'ECONNREFUSED', 'ENETUNREACH', 'EHOSTUNREACH', 'EACCES'].includes(netCode)
           if (requestPurpose === 'synthesis' || (isTimeout && !effectiveRetryOnTimeout)) {
             wrapped.noRetry = true
-            wrapped.uncertain = requestPurpose === 'synthesis'
+            wrapped.uncertain = requestPurpose === 'synthesis' && !isBeforeConnect
             throw wrapped
           }
           lastError = wrapped

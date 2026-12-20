@@ -1290,7 +1290,11 @@ export function useWorkbench(player, navigation, memory) {
   }
   async function confirmTerms() {
     const ok = await saveSetting({ termsAcceptedVersion: CURRENT_TERMS_VERSION })
-    if (ok) setConfirmedTermsVersion(CURRENT_TERMS_VERSION)
+    if (ok) {
+      setConfirmedTermsVersion(CURRENT_TERMS_VERSION)
+      void reloadModels()
+      void reloadEngines()
+    }
     return ok
   }
   // Production choices apply to this session at once and become the default.
@@ -1605,10 +1609,29 @@ export function useWorkbench(player, navigation, memory) {
   async function generate(purpose = 'generate', batch = false, note = '', overrides = {}) {
     const { showPlan = false, batchBook = book, listen = false, keepDrafts = false, preconfirmed = false, batchChapters, ...forced } = overrides
     let current = { ...options, ...forced }
-    if (current.engine === 'laivox' && keyInfo?.configured === false) {
-      setPanel('production')
-      flashNotice(deferText(() => t('先连接 LaiVox')))
-      return { ok: false, reason: 'key' }
+    if (purpose === 'generate' && current.engine === 'laivox' && keyInfo?.configured === false) {
+      const targetChapter = batch ? null : chapter
+      let allOverridden = false
+      if (!batch && targetChapter) {
+        const roles = Array.isArray(targetChapter.roles) ? targetChapter.roles : []
+        if (current.mode === 'reading') {
+          const narrator = roles.find(r => r?.id === 'narrator')
+          const ov = narrator?.voices?.override?.engine
+          allOverridden = Boolean(ov && ov !== 'laivox')
+        } else if (targetChapter.editorial?.version === 3 && Array.isArray(targetChapter.editorial?.lines) && targetChapter.editorial.lines.length > 0 && !current.cast) {
+          const used = new Set(['narrator', ...targetChapter.editorial.lines.map(l => l?.roleId).filter(Boolean)])
+          allOverridden = [...used].every(id => {
+            const r = roles.find(item => item?.id === id)
+            const ov = r?.voices?.override?.engine
+            return Boolean(ov && ov !== 'laivox')
+          })
+        }
+      }
+      if (!allOverridden) {
+        setPanel('production')
+        flashNotice(deferText(() => t('先连接 LaiVox')))
+        return { ok: false, reason: 'key' }
+      }
     }
     planCancelled.current = false
     const lock = 'start:' + (batch ? 'batch:' + batchBook : chapter?.id ?? memory.activeId ?? 'new')
@@ -1837,11 +1860,19 @@ export function useWorkbench(player, navigation, memory) {
       const payload = extra && typeof extra === 'object' ? { id, action, ...extra } : { id, action }
       try { await post('jobs/action', payload) }
       catch (error) {
-        if (action !== 'resolve-uncertain' || extra.decision !== 'regenerate' || error.message !== 'CONFIRMATION_REQUIRED' || !error.details?.costPlan) throw error
+        const canConfirm = (action === 'resolve-uncertain' && extra.decision === 'regenerate')
+          || action === 'resume'
+          || action === 'retry-engine'
+        if (!canConfirm || error.message !== 'CONFIRMATION_REQUIRED' || !error.details?.costPlan) throw error
+        const confirmTitle = action === 'retry-engine'
+          ? deferText(() => t('重试此平台'))
+          : action === 'resume'
+            ? deferText(() => t('继续制作'))
+            : deferText(() => t('确认重做缺口'))
         const approved = await decide({
-          title: deferText(() => t('确认重做缺口')),
+          title: confirmTitle,
           text: deferText(() => t('重试失败章节可能产生朗读或模型用量，确认继续？')),
-          choices: [['confirm', deferText(() => t('确认重做缺口'))], [null, deferText(() => t('稍后处理'))]],
+          choices: [['confirm', confirmTitle], [null, deferText(() => t('稍后处理'))]],
         })
         if (!approved) return { ok: false, cancelled: true }
         const { proof, ...snapshot } = error.details.costPlan
@@ -2075,11 +2106,14 @@ export function useWorkbench(player, navigation, memory) {
     player.seek(n, 0)
     player.play()
   }
-  async function includeRange(id, start, end) {
-    const payload = { action: 'include', id, start, end: end ?? start + 1 }
+  async function includeRange(id, startOrPayload, end, { detailed = false } = {}) {
+    const payload = startOrPayload && typeof startOrPayload === 'object'
+      ? { action: 'include', id, ...startOrPayload }
+      : { action: 'include', id, start: startOrPayload, end: end ?? startOrPayload + 1 }
     try {
       const result = await post('jobs/action', payload)
-      return Boolean(result?.included)
+      const included = Boolean(result?.included)
+      return detailed ? { included, cancelled: false } : included
     } catch (error) {
       if (error?.message !== 'CONFIRMATION_REQUIRED' || !error?.details?.costPlan) throw error
       const plan = error.details.costPlan
@@ -2088,14 +2122,15 @@ export function useWorkbench(player, navigation, memory) {
         text: deferText(() => t('新增范围可能产生朗读用量，确认后才会合成。')),
         choices: [['start', deferText(() => t('确认并继续'))], [null, deferText(() => t('取消'))]],
       })
-      if (ok !== 'start') return false
+      if (ok !== 'start') return detailed ? { included: false, cancelled: true } : false
       const { proof, ...snapshot } = plan
       const result = await post('jobs/action', {
         ...payload,
         operationId: plan.operationId,
         costConfirmation: { snapshot, proof },
       })
-      return Boolean(result?.included)
+      const included = Boolean(result?.included)
+      return detailed ? { included, cancelled: false } : included
     }
   }
   async function listenFrom(start, offset = 0) {
@@ -2125,7 +2160,7 @@ export function useWorkbench(player, navigation, memory) {
       generate: focusStart => generate('generate', false, '', { focusStart, listen: true }),
       refresh: (jobId, adopt) => refresh(undefined, jobId, adopt),
       includeRange,
-      resumeJob: (id, begin) => post('jobs/action', { id, action: 'resume', start: begin }),
+      resumeJob: (id, begin) => jobAction(id, 'resume', { start: begin }),
       focusJob: (id, n) => post('jobs/action', { action: 'focus', id, n }),
       flashMismatch: mode => flashNotice(deferText(() => t('当前任务是{mode}，先等它结束或停止后，再按现在的模式从这里听', { mode: t(modeLabel[mode] ?? '另一种模式') }))),
       flashBusy: () => flashNotice(deferText(() => t('正在处理上一个操作'))),
@@ -2163,9 +2198,13 @@ export function useWorkbench(player, navigation, memory) {
     if (steered.current.has(key)) return
     steered.current.add(key)
     const task = operation.scope === 'range'
-      ? post('jobs/action', { action: 'include', id: operation.id, start: part.start, end: part.end }).then(result => result?.included ? post('jobs/action', { action: 'focus', id: operation.id, n: snap.n }) : null)
+      ? includeRange(operation.id, part.start, part.end).then(included => included ? post('jobs/action', { action: 'focus', id: operation.id, n: snap.n }) : null)
       : post('jobs/action', { action: 'focus', id: operation.id, n: snap.n })
-    task.catch(() => steered.current.delete(key))
+    task.catch(err => {
+      if (err?.message !== 'CONFIRMATION_REQUIRED' && err?.message !== 'MODEL_PLAN_STALE') {
+        steered.current.delete(key)
+      }
+    })
   }), [player, options.mode])
 
   return {
@@ -2176,7 +2215,7 @@ export function useWorkbench(player, navigation, memory) {
     error: typeof error === 'string' || isDeferredText(error) ? displayText(error) : explain(error), errorCode: error?.message,
     notice: liveNotice, setNotice, clearNotice, flashNotice, openUsageDayAction, errors, clearError: () => { setError(''); setBlocked(null) }, blocked, decide, dialog, answer, memory, selection, setSelection, shelfVersion,
     selectRows, invertRows, clearSelection, selectBook,
-    importEntry, showImport, jobCounts, actions, jobAction, wakePoll, pendingStart, sessionActiveJobId, queueScope, setQueueScope,
+    importEntry, showImport, jobCounts, actions, jobAction, includeRange, wakePoll, pendingStart, sessionActiveJobId, queueScope, setQueueScope,
     navigate, jumpAnchor, chapterNotes, reloadNotes, reviewMarks, reloadReviewMarks, toggleReviewMark, cancelCreation, confirmLeaveWorkbench, refresh, listenOlder, reloadChapter, save, generate, listenFrom, clearListen, editDraft, editScript, restoreScript, editRole, saveRoleVoice, savingRoleIds, migrateLegacyVoicesAndSwitchEngine, saveBookPreferences, saveRoleProfile, upgradeVoiceRule, discardRoles, chooseRoleConflict, clearAudio,
     renameBook, deleteBook, forgetBooks, exportState, exportFormat, setExportFormat, exportBook, cancelExport, compact,
     player,

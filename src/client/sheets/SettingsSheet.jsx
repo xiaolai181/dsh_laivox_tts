@@ -942,6 +942,7 @@ export function SettingsSheet({ w, space, focus, player, announcements, laivoxAc
         adoptSettings={w.adoptSettings}
         reloadEngines={w.reloadEngines}
         notify={w.flashNotice}
+        decide={w.decide}
         onDirtyChange={dirty => { editorDirtyRef.current = dirty }}
         onSaved={() => { editorDirtyRef.current = false; setEditorSession(null) }}
         onBack={() => void requestCloseEditor()}

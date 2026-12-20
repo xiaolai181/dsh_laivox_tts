@@ -68,6 +68,7 @@ export function QuickStudioScene({ w, books, openSettings, openVoices, onOpenCha
   const [promoteError, setPromoteError] = useState('')
   const alive = useRef(true)
   const playToken = useRef(0)
+  const submittingRef = useRef(false)
 
   const directory = useVoiceDirectory(engine)
   const usableVoices = useMemo(
@@ -192,7 +193,8 @@ export function QuickStudioScene({ w, books, openSettings, openVoices, onOpenCha
   }
 
   async function synthesize() {
-    if (!canSynthesize) return
+    if (!canSynthesize || submittingRef.current) return
+    submittingRef.current = true
     setSynthesizing(true)
     setSynthError('')
     try {
@@ -205,8 +207,13 @@ export function QuickStudioScene({ w, books, openSettings, openVoices, onOpenCha
         ...(supportsInstruct && normalizeInstruct(instruct) ? { instruct: normalizeInstruct(instruct) } : {}),
       }
       if (engine !== 'edge' && pendingTakes.some(item => item.engine === engine)) {
-        const confirmedNew = globalThis.confirm?.(t('仍有未确认的配音结果，重新录制可能产生额外用量。是否新建配音？'))
-        if (!confirmedNew) return
+        if (typeof w.decide !== 'function') return
+        const confirmedNew = await w.decide({
+          title: deferText(() => t('确认新建配音？')),
+          text: deferText(() => t('仍有未确认的配音结果，重新录制可能产生额外用量。是否新建配音？')),
+          choices: [['confirm', deferText(() => t('确认并继续'))], [null, deferText(() => t('取消'))]],
+        })
+        if (confirmedNew !== 'confirm') return
       }
       const operationId = crypto.randomUUID()
       let started
@@ -214,8 +221,13 @@ export function QuickStudioScene({ w, books, openSettings, openVoices, onOpenCha
         started = await post('quick/start', { ...payload, operationId })
       } catch (error) {
         if (error?.message !== 'CONFIRMATION_REQUIRED' || !error?.details?.costPlan) throw error
-        const ok = globalThis.confirm?.(t('本次快速配音可能产生朗读用量，确认开始？'))
-        if (!ok) return
+        if (typeof w.decide !== 'function') return
+        const ok = await w.decide({
+          title: deferText(() => t('开始快速配音')),
+          text: deferText(() => t('本次快速配音可能产生朗读用量，确认开始？')),
+          choices: [['confirm', deferText(() => t('确认并继续'))], [null, deferText(() => t('取消'))]],
+        })
+        if (ok !== 'confirm') return
         const { proof, ...snapshot } = error.details.costPlan
         started = await post('quick/start', { ...payload, operationId: error.details.costPlan.operationId, costConfirmation: { snapshot, proof } })
       }
@@ -235,10 +247,25 @@ export function QuickStudioScene({ w, books, openSettings, openVoices, onOpenCha
     } catch (error) {
       if (alive.current) setSynthError(deferText(() => explain(error)))
     } finally {
+      submittingRef.current = false
       if (alive.current) {
         setSynthesizing(false)
         void refreshPending()
       }
+    }
+  }
+
+  async function dismissPending(item) {
+    if (busyId) return
+    setBusyId(item.operationId)
+    try {
+      await post('quick/dismiss', { id: item.operationId })
+      if (!alive.current) return
+      await refreshPending()
+    } catch (error) {
+      if (alive.current) w.flashNotice(deferText(() => explain(error)))
+    } finally {
+      if (alive.current) setBusyId('')
     }
   }
 
@@ -454,6 +481,7 @@ export function QuickStudioScene({ w, books, openSettings, openVoices, onOpenCha
         {pendingTakes.map(item => <div className="lv-inline" key={item.operationId}>
           <span>{resolveEngineLabel(item.engine, engineItems)} · {item.state === 'running' ? t('正在合成…') : t('结果待核对')}</span>
           <button type="button" className="lv-subtle" disabled={Boolean(busyId)} onClick={() => void checkPending(item)}>{t('查看结果')}</button>
+          {!item.recoverable && <button type="button" className="lv-subtle" disabled={Boolean(busyId)} onClick={() => void dismissPending(item)}>{t('清除记录')}</button>}
         </div>)}
       </div>}
       {synthError && <div role="alert" className="lv-error lv-inline">

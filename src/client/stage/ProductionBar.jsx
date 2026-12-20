@@ -341,8 +341,9 @@ export function ProductionBar({ w, compact = false, compactInListen = false, has
   const channelFaults = Array.isArray(job?.channelFaults) ? job.channelFaults : []
   const hasChannelFaults = !active && !preparing && channelFaults.length > 0
   // Finishing with Edge: offered when paused or partial and missing non-Edge parts remain.
-  const canFill = ['paused', 'partial'].includes(job?.state) && !job.fill && !job.retake && job.purpose === 'generate'
-    && (partsLeft(job) > 0 || !(Number(job.total) > 0))
+  const hasUncertainState = Boolean(job?.uncertain || job?.error === 'UNCERTAIN_RESULT')
+  const canFill = ['paused', 'partial'].includes(job?.state) && !hasUncertainState && !job.fill && !job.retake && job.purpose === 'generate'
+    && (partsLeft(job) > 0 || (!isCustomEngineId(job?.engine) && !(Number(job.total) > 0)))
     && (job?.state === 'partial' ? (Boolean(pause) || Boolean(job.error)) : (Boolean(pause) || (Boolean(job.error) && !job.autoResume)))
     && (job?.engine === 'laivox' || isCustomEngineId(job?.engine) || job?.state === 'partial')
   const showPartialBanner = !active && job?.state === 'partial' && !preparing && !hasChannelFaults
@@ -574,12 +575,24 @@ export function ProductionBar({ w, compact = false, compactInListen = false, has
           tone={job.error ? 'warn' : !running ? 'muted' : barPhase === 'synthesizing' ? 'accent' : 'ai'}/>
         {job.laivoxPause?.kind === 'held' && job.laivoxPause.until && <small role="status">{t('暂停至 {time}', { time: new Date(job.laivoxPause.until).toLocaleTimeString() })}</small>}
         {job.laivoxPause?.poolReason === 'pace_limit' && job.laivoxPause.nextExtraAt && <small role="status">{t('恢复时间 {time}', { time: new Date(job.laivoxPause.nextExtraAt).toLocaleTimeString() })}</small>}
-        {blocked && !pending && <LaivoxPauseActions w={w} pause={pause} opened={() => setDayOpenedFor(job.id)} fill={canFill ? () => void fill() : null}
+        {job.state === 'paused' && hasUncertainState && !pending && <div className="lv-inline" role="region" aria-label={t('结果待核对')}>
+          <button type="button" className="lv-subtle" disabled={w.busy} onClick={() => void w.jobAction(job.id, 'resolve-uncertain', { decision: 'later' })}>{t('稍后处理')}</button>
+          <button type="button" className="lv-subtle" disabled={w.busy} onClick={() => void w.jobAction(job.id, 'resolve-uncertain', { decision: 'skip' })}>{t('跳过缺失块')}</button>
+          <button type="button" className="lv-primary" disabled={w.busy} onClick={() => void w.jobAction(job.id, 'resolve-uncertain', { decision: 'regenerate' })}>{t('确认重做缺口')}</button>
+        </div>}
+        {blocked && !hasUncertainState && !pending && <LaivoxPauseActions w={w} pause={pause} opened={() => setDayOpenedFor(job.id)} fill={canFill ? () => void fill() : null}
           retry={((pause.kind === 'quota' && !pause.canAuthorize) || pause.kind === 'membership') ? () => void w.jobAction(job.id, 'resume') : null}/>}
-        {!blocked && canFill && !pending && <div className="lv-inline"><button type="button" onClick={() => void fill()}>{t("用 Edge 补完剩余段")}</button></div>}
+        {!blocked && !hasUncertainState && canFill && !pending && <div className="lv-inline"><button type="button" onClick={() => void fill()}>{t("用 Edge 补完剩余段")}</button></div>}
         {(job.error || job.autoResume) && <details><summary>{t("详情")}</summary><JobProgress job={job} actionPending={pending} compactDetail/></details>}
       </div>
     })()}
+    {!showStatus && job?.state === 'paused' && hasUncertainState && !pending && <div className="lv-production-status" data-paused="true">
+      <div className="lv-inline" role="region" aria-label={t('结果待核对')}>
+        <button type="button" className="lv-subtle" disabled={w.busy} onClick={() => void w.jobAction(job.id, 'resolve-uncertain', { decision: 'later' })}>{t('稍后处理')}</button>
+        <button type="button" className="lv-subtle" disabled={w.busy} onClick={() => void w.jobAction(job.id, 'resolve-uncertain', { decision: 'skip' })}>{t('跳过缺失块')}</button>
+        <button type="button" className="lv-primary" disabled={w.busy} onClick={() => void w.jobAction(job.id, 'resolve-uncertain', { decision: 'regenerate' })}>{t('确认重做缺口')}</button>
+      </div>
+    </div>}
     {pickingRole && pickedRoleObj && <VoicePicker
       key={pickingRole.id}
       engine={pickedEff?.mode === 'pinned' ? pickedEff.engine : (pickingRole.engine || shownEngine)}

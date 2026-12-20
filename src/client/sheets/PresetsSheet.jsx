@@ -10,6 +10,7 @@ const BATCH_STATE_LABELS = {
   paused: '已暂停',
   completed: '已完成',
   partial_failed: '部分失败',
+  failed: '失败',
   cancelled: '已取消',
 }
 
@@ -319,8 +320,13 @@ export function PresetsSheet({ bookId, bookTitle, hasDirtyDraft = false, engines
       })
       let costConfirmation
       if (preview?.costPlan?.requiresConfirmation) {
-        const ok = globalThis.confirm?.(t('本次批量制作可能产生朗读或模型用量，确认开始？'))
-        if (!ok) return
+        if (typeof decide !== 'function') return
+        const ok = await decide({
+          title: deferText(() => t('开始批量制作')),
+          text: deferText(() => t('本次批量制作可能产生朗读或模型用量，确认开始？')),
+          choices: [['confirm', deferText(() => t('确认并继续'))], [null, deferText(() => t('取消'))]],
+        })
+        if (ok !== 'confirm') return
         const { proof, ...snapshot } = preview.costPlan
         costConfirmation = { snapshot, proof }
       }
@@ -394,8 +400,13 @@ export function PresetsSheet({ bookId, bookTitle, hasDirtyDraft = false, engines
         next = await post('batch/retry-failed', { id: batchRun.id, operationId })
       } catch (err) {
         if (err?.message !== 'CONFIRMATION_REQUIRED' || !err?.details?.costPlan) throw err
-        const ok = globalThis.confirm?.(t('重试失败章节可能产生朗读或模型用量，确认继续？'))
-        if (!ok) return
+        if (typeof decide !== 'function') return
+        const ok = await decide({
+          title: deferText(() => t('重试失败章节')),
+          text: deferText(() => t('重试失败章节可能产生朗读或模型用量，确认继续？')),
+          choices: [['confirm', deferText(() => t('确认并继续'))], [null, deferText(() => t('取消'))]],
+        })
+        if (ok !== 'confirm') return
         const { proof, ...snapshot } = err.details.costPlan
         next = await post('batch/retry-failed', {
           id: batchRun.id,

@@ -60,9 +60,10 @@ export function finalLine(state) {
 
 // Primary confirm action stays clickable while `keyMissing` is true so users
 // can jump directly to LaiVox settings instead of being blocked by AI preview.
-export function confirmButtonDisabled({ busy, keyMissing, usesAi, requiresPlan = false, hosted, emptyText = false }) {
+export function confirmButtonDisabled({ busy, keyMissing, usesAi, requiresPlan = false, hosted, emptyText = false, blocked = false }) {
   if (busy) return true
   if (keyMissing) return false
+  if (blocked) return true
   if (emptyText) return true
   if (requiresPlan && (!hosted?.plan || hosted?.pending)) return true
   if (usesAi && (!hosted?.plan?.confirmation || hosted?.pending)) return true

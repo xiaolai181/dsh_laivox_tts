@@ -8,7 +8,10 @@ const described = new Map()
 function describe(actionUrl, session) {
   const cacheKey = actionUrl + '\n' + (session ?? '')
   if (!described.has(cacheKey)) {
-    const pending = get('deliverable/describe', { url: actionUrl, session }).catch(() => ({ importable: false }))
+    const pending = get('deliverable/describe', { url: actionUrl, session }).catch(() => {
+      described.delete(cacheKey)
+      return { importable: false }
+    })
     described.set(cacheKey, pending)
     if (described.size > 300) described.delete(described.keys().next().value)
   }

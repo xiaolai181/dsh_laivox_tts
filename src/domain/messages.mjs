@@ -233,6 +233,10 @@ export const messages = {
   BATCH_INTERRUPTED: '上次批量制作在准备时中断，请检查已创建的任务，再确认重试未完成章节。',
   QUICK_PENDING: '这条快速配音仍待核对，请先查看原操作的结果。',
   QUICK_PENDING_AMBIGUOUS: '有多条相同的快速配音还在进行，请先查看已有结果。',
+  TAKE_REMOVED: '这条快速配音已被删除。',
+  DISMISSED: '已忽略该条待核对记录。',
+  CLEAN_DIFF_EMPTY_OUTPUT: '云端清洗返回内容为空，已停止覆盖原文，请重试或改用原文。',
+  CLEAN_DIFF_GUARD_TRIGGERED: '云端清洗删改幅度过大，已触发原文保护并保留原正文。',
   UPDATE_BUSY: '还有制作任务未结束，完成或取消后再更新。',
 }
 

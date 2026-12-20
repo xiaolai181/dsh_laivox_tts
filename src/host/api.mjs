@@ -9,6 +9,7 @@ import {
   CUSTOM_PROVIDER_IDS,
   getCustomProviderManifest,
   isCrossOriginChange,
+  isStrictLoopbackHostDomain,
   parseExtraBodyJson,
   resolveSafeProbeText,
 } from '../domain/custom-providers.mjs'
@@ -435,7 +436,18 @@ export function registerAPI(ctx, { library, jobs, imports, chat, gatewayFor, key
   const VERIFIED_PROBE_TTL_MS = 15 * 60_000
   const VERIFIED_PROBE_MAX = 64
 
-  async function authorizeProbe(body, { action, engine, identity, voiceId, text, locale }, signal) {
+  function isStrictLoopbackLocalHttp(provider, baseUrl) {
+    if (provider !== 'local-http' || typeof baseUrl !== 'string' || !baseUrl.trim()) return false
+    try {
+      const parsed = new URL(baseUrl.trim())
+      return isStrictLoopbackHostDomain(parsed.hostname, baseUrl.trim())
+    } catch {
+      return false
+    }
+  }
+
+  async function authorizeProbe(body, { action, engine, identity, voiceId, text, locale, provider, baseUrl }, signal) {
+    if (isStrictLoopbackLocalHttp(provider, baseUrl)) return
     const costPlan = buildCostPlan({
       operationId: body?.operationId || body?.costConfirmation?.snapshot?.operationId || randomUUID(),
       libraryId: await library.libraryId?.() ?? 'local',
@@ -476,7 +488,7 @@ export function registerAPI(ctx, { library, jobs, imports, chat, gatewayFor, key
     dismiss: async () => ({ ok: false, dismissed: {} }),
   }
   const TERMS_GET = new Set([
-    'settings', 'key', 'plugin/update-info', 'engines',
+    'settings', 'key', 'plugin/update-info', 'engines', 'models', 'announcements', 'deliverable/describe',
     'library/books', 'library/chapters', 'library/chapter-ids', 'chapter', 'chapter/progress',
     'chapter/resume', 'chapter/audio-plan', 'chapter/takes', 'chapter/marks',
     'jobs', 'jobs/page', 'jobs/item', 'batch/status', 'quick/list', 'session', 'proposal/state',
@@ -740,6 +752,7 @@ export function registerAPI(ctx, { library, jobs, imports, chat, gatewayFor, key
           action: 'save', engine: 'custom:' + cleanCandidate.id,
           identity: costFingerprint({ draftFp, profile: cleanCandidate }),
           voiceId: probeVoice, text: null, locale: null,
+          provider: cleanCandidate.provider, baseUrl: cleanCandidate.baseUrl,
         }, request.signal)
         const probeSignal = request.signal
           ? AbortSignal.any([request.signal, AbortSignal.timeout(12_000)])
@@ -776,15 +789,28 @@ export function registerAPI(ctx, { library, jobs, imports, chat, gatewayFor, key
     const nextSlot = rawKey ? customCreds.createCredentialSlotId() : (clearApiKey ? null : (prev?.keySlot ?? null))
     if (rawKey) {
       cleanProfile.keySlot = nextSlot
-      cleanProfile.keyRevision = prev ? prevRev + 1 : 1
+      const existingSlots = (await library.listCredentialSlots?.({ profileId: cleanProfile.id })) ?? []
+      let maxSlotGen = 0
+      for (const slot of existingSlots) {
+        const parsedGen = Number.parseInt(String(slot?.generation ?? ''), 10)
+        if (Number.isSafeInteger(parsedGen) && parsedGen > maxSlotGen) maxSlotGen = parsedGen
+      }
+      const nextGen = Math.max(prev ? prevRev : 0, maxSlotGen) + 1
+      cleanProfile.keyRevision = nextGen
       await library.registerCredentialSlot?.({
         slotId: nextSlot,
         profileId: cleanProfile.id,
-        generation: String(cleanProfile.keyRevision),
+        generation: String(nextGen),
         origin: new URL(cleanProfile.baseUrl).origin,
         state: 'candidate',
       })
-      await customCreds.setKey(cleanProfile.id, rawKey, nextSlot)
+      try {
+        await customCreds.setKey(cleanProfile.id, rawKey, nextSlot)
+      } catch (error) {
+        await customCreds.deleteKey(cleanProfile.id, nextSlot).catch(() => {})
+        await library.deleteCredentialSlot?.({ slotId: nextSlot }).catch(() => {})
+        throw error
+      }
     } else if (!clearApiKey && prev?.keySlot) {
       cleanProfile.keySlot = prev.keySlot
     }
@@ -906,6 +932,7 @@ export function registerAPI(ctx, { library, jobs, imports, chat, gatewayFor, key
         action: 'test-draft', engine: 'custom:' + (normalizedDraft.id || 'draft'),
         identity: costFingerprint({ draft: normalizedDraft, fingerprint: computeCustomConnectivityFingerprint(normalizedDraft, { secret: effectiveKey }) }),
         voiceId, text, locale: body?.locale,
+        provider: normalizedDraft.provider, baseUrl: normalizedDraft.baseUrl,
       }, request.signal)
       const started = Date.now()
       const pcm = await customResolver.probeDraft(normalizedDraft, {
@@ -940,6 +967,7 @@ export function registerAPI(ctx, { library, jobs, imports, chat, gatewayFor, key
     await authorizeProbe(body, {
       action: 'test-saved', engine, identity: engineCostIdentity(engine, settings).identity,
       voiceId, text, locale: body?.locale,
+      provider: profile?.provider, baseUrl: profile?.baseUrl,
     }, request.signal)
     const started = Date.now()
     const pcm = typeof provider.probe === 'function'
@@ -1477,15 +1505,15 @@ export function registerAPI(ctx, { library, jobs, imports, chat, gatewayFor, key
       return media.clear(body)
     }
     if (body.action === 'retry-engine') {
-      return jobSummary(await jobs.action(idOf(body?.id), 'retry-engine', undefined, undefined, { engine: body?.engine }))
+      return jobSummary(await jobs.action(idOf(body?.id), 'retry-engine', undefined, undefined, { ...body, engine: body?.engine }, request.signal))
     }
     if (body.action === 'fill-edge') {
-      return jobSummary(await jobs.action(idOf(body?.id), 'fill-edge', undefined, undefined, { engine: body?.engine }))
+      return jobSummary(await jobs.action(idOf(body?.id), 'fill-edge', undefined, undefined, { ...body, engine: body?.engine }, request.signal))
     }
     if (body.action === 'resolve-uncertain') {
-      return jobs.action(idOf(body?.id), 'resolve-uncertain', undefined, undefined, body)
+      return jobs.action(idOf(body?.id), 'resolve-uncertain', undefined, undefined, body, request.signal)
     }
-    return jobSummary(await jobs.action(idOf(body?.id), body.action, body.action === 'resume' ? body.start : undefined))
+    return jobSummary(await jobs.action(idOf(body?.id), body.action, body.action === 'resume' ? body.start : undefined, undefined, body, request.signal))
   })
   route('playback/save', 'POST', async (_request, _params, { chapter, n, offset, rate, volume, job, bookmark, expectedRevision, start }) => {
     if (typeof chapter !== 'string' || !Number.isInteger(n) || n < 0 || !Number.isFinite(offset) || offset < 0 || !Number.isFinite(rate) || rate < 0.5 || rate > 2.5
@@ -1560,6 +1588,7 @@ export function registerAPI(ctx, { library, jobs, imports, chat, gatewayFor, key
   route('quick/status', 'GET', (_request, params) => quick.status(params.get('id')))
   route('quick/pending', 'GET', () => quick.pending())
   route('quick/recover', 'POST', (_request, _params, body) => quick.recover(idOf(body?.id)))
+  route('quick/dismiss', 'POST', (_request, _params, body) => quick.dismiss(idOf(body?.id ?? body?.operationId)))
   route('quick/pin', 'POST', (_request, _params, body) => library.pinQuickTake({ id: idOf(body?.id), pinned: Boolean(body?.pinned) }))
   route('quick/delete', 'POST', (_request, _params, body) => library.deleteQuickTake(idOf(body?.id)))
   route('quick/promote', 'POST', (_request, _params, body) => library.promoteQuickTake({

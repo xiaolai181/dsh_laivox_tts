@@ -1053,15 +1053,23 @@ export function createCloudEditorialProvider(gateway, {
       const lang = detectCloudLanguage(chapter.text)
       const roleNameById = new Map((roles ?? []).map(role => [role.id, role.name]))
       roleNameById.set(NARRATOR.id, NARRATOR.name)
-      const safeStart = Number.isInteger(startIndex) && startIndex >= 0 && startIndex < lines.length ? startIndex : 0
-
-      const slicedEntries = lines
-        .slice(safeStart, safeStart + MAX_SPEAKER_REVIEW_ITEMS)
-        .map((line, offset) => ({ line, index: safeStart + offset }))
-        .filter(entry => entry.line?.roleId !== NARRATOR.id)
+      let cursor = Number.isInteger(startIndex) && startIndex >= 0 && startIndex < lines.length ? startIndex : 0
+      let slicedEntries = []
+      while (cursor < lines.length) {
+        const batchEntries = lines
+          .slice(cursor, cursor + MAX_SPEAKER_REVIEW_ITEMS)
+          .map((line, offset) => ({ line, index: cursor + offset }))
+          .filter(entry => entry.line?.roleId !== NARRATOR.id)
+        if (batchEntries.length) {
+          slicedEntries = batchEntries
+          break
+        }
+        cursor += MAX_SPEAKER_REVIEW_ITEMS
+      }
       if (!slicedEntries.length) {
         return { windows: 0, suggestions: [], failed: 0, skippedWindows: [], resumeIndex: null }
       }
+      const safeStart = cursor
       const items = slicedEntries.map(({ line, index }) => ({
         index,
         role: roleNameById.get(line.roleId) ?? NARRATOR.name,

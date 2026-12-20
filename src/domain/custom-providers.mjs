@@ -615,11 +615,76 @@ export function isCrossOriginChange(prevUrl, nextUrl) {
   return Boolean(prevOrigin && nextOrigin && prevOrigin !== nextOrigin)
 }
 
+function expandIpv6Groups(raw) {
+  const value = String(raw ?? '').toLowerCase().trim()
+  if (!value || !value.includes(':')) return null
+  const zoneIdx = value.indexOf('%')
+  const clean = zoneIdx >= 0 ? value.slice(0, zoneIdx) : value
+  let ipv6 = clean
+  let embedded = null
+  const lastColon = clean.lastIndexOf(':')
+  const tail = clean.slice(lastColon + 1)
+  if (tail.includes('.')) {
+    if (!/^\d+\.\d+\.\d+\.\d+$/u.test(tail)) return null
+    const octets = tail.split('.').map(Number)
+    if (octets.some(n => !Number.isInteger(n) || n < 0 || n > 255)) return null
+    embedded = octets.join('.')
+    ipv6 = clean.slice(0, lastColon + 1) + '0:0'
+  }
+  const halves = ipv6.split('::')
+  if (halves.length > 2) return null
+  const left = halves[0] ? halves[0].split(':') : []
+  const right = halves.length === 2 && halves[1] ? halves[1].split(':') : []
+  const missing = 8 - left.length - right.length
+  if (halves.length === 2 ? missing < 0 : missing !== 0) return null
+  const full = halves.length === 2
+    ? [...left, ...Array(missing).fill('0'), ...right]
+    : left
+  if (full.length !== 8) return null
+  const groups = full.map(part => {
+    if (!/^[\da-f]{1,4}$/u.test(part)) return NaN
+    return Number.parseInt(part, 16)
+  })
+  if (groups.some(n => Number.isNaN(n))) return null
+  return { groups, embedded }
+}
+
+export function extractEmbeddedIpv4(raw) {
+  if (!raw || typeof raw !== 'string') return null
+  const host = raw.toLowerCase().replace(/\.+$/gu, '').replace(/^\[|\]$/gu, '')
+  if (!host.includes(':')) return null
+  const parsed = expandIpv6Groups(host)
+  if (!parsed) return null
+  const { groups, embedded } = parsed
+  const isIpv4Mapped = groups[0] === 0 && groups[1] === 0 && groups[2] === 0
+    && groups[3] === 0 && groups[4] === 0 && groups[5] === 0xffff
+  const isNat64WellKnown = groups[0] === 0x0064 && groups[1] === 0xff9b && groups[2] === 0
+    && groups[3] === 0 && groups[4] === 0 && groups[5] === 0
+  if (!isIpv4Mapped && !isNat64WellKnown) return null
+  if (embedded) return embedded
+  const a = (groups[6] >> 8) & 0xff
+  const b = groups[6] & 0xff
+  const c = (groups[7] >> 8) & 0xff
+  const d = groups[7] & 0xff
+  return `${a}.${b}.${c}.${d}`
+}
+
+function isDisallowedIpv4(host) {
+  const [a, b] = host.split('.').map(Number)
+  return a === 0 || a === 10 || a === 127 || a >= 224
+    || (a === 169 && b === 254)
+    || (a === 172 && b >= 16 && b <= 31)
+    || (a === 192 && b === 168)
+    || (a === 100 && b >= 64 && b <= 127)
+}
+
 export function isPrivateOrDisallowedHostDomain(raw) {
   if (!raw || typeof raw !== 'string' || raw.includes('..')) return true
   const host = raw.toLowerCase().replace(/\.+$/gu, '').replace(/^\[|\]$/gu, '')
   if (!host || /(^|\.)(localhost|local|internal)$/u.test(host)) return true
   if (host.includes(':')) {
+    const embedded = extractEmbeddedIpv4(host)
+    if (embedded) return isDisallowedIpv4(embedded)
     const first = Number.parseInt(host.split(':')[0], 16)
     return host.startsWith('::')
       || first >= 0xfc00
@@ -627,12 +692,7 @@ export function isPrivateOrDisallowedHostDomain(raw) {
       || /^(?:64:ff9b:|100::|2002:)/iu.test(host)
   }
   if (!/^\d+\.\d+\.\d+\.\d+$/u.test(host)) return !host.includes('.')
-  const [a, b] = host.split('.').map(Number)
-  return a === 0 || a === 10 || a === 127 || a >= 224
-    || (a === 169 && b === 254)
-    || (a === 172 && b >= 16 && b <= 31)
-    || (a === 192 && b === 168)
-    || (a === 100 && b >= 64 && b <= 127)
+  return isDisallowedIpv4(host)
 }
 
 export function isStrictLoopbackHostDomain(parsedHostname, rawUrl) {

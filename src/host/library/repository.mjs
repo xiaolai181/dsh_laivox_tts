@@ -180,7 +180,10 @@ export async function openLibrary(root, { audioLimit: initialAudioLimit = AUDIO_
           failure = undefined
           attach(next, generation)
           await execute([], false, false, { command: 'configureAudioLimit', args: { bytes: audioLimit } })
-          if (typeof recoveredHandler === 'function') await recoveredHandler()
+          if (typeof recoveredHandler === 'function') {
+            try { await recoveredHandler() }
+            catch { /* 隔离恢复回调异常，避免破坏已健康的新 Worker */ }
+          }
           return
         } catch (error) {
           failure = undefined
@@ -615,8 +618,8 @@ export async function openLibrary(root, { audioLimit: initialAudioLimit = AUDIO_
     activateTake: ({ chapter, key, takeId, expectedRev }) => command('activateTake', { chapter, key, takeId, expectedRev }, true),
     deleteTake: ({ chapter, key, takeId }) => command('deleteTake', { chapter, key, takeId }, true),
     listQuickTakes: (args = {}) => command('listQuickTakes', args, 'read'),
-    quickTake: id => {
-      const row = get('SELECT id,text,engine,voice_id AS voiceId,emotion,intensity,instruct,rate,channels,bytes,codec,frames,duration,pinned,created FROM quick_takes WHERE id=?', id)
+    quickTake: async id => {
+      const row = await get('SELECT id,text,engine,voice_id AS voiceId,emotion,intensity,instruct,rate,channels,bytes,codec,frames,duration,pinned,created FROM quick_takes WHERE id=?', id)
       return row ? { ...row, pinned: Boolean(row.pinned) } : null
     },
     quickTakeAudio: id => get('SELECT id,text,engine,voice_id AS voiceId,emotion,intensity,instruct,rate,channels,bytes,pcm,codec,frames,duration,pinned,created FROM quick_takes WHERE id=?', id),

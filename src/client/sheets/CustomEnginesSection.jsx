@@ -67,11 +67,33 @@ function decodeWavBase64(b64) {
   return new Blob([bytes], { type: 'audio/wav' })
 }
 
+async function postWithCostConfirm(endpoint, payload, { decide, title, text, confirmLabel }) {
+  try {
+    return await post(endpoint, payload)
+  } catch (err) {
+    if (err?.message !== 'CONFIRMATION_REQUIRED' || !err?.details?.costPlan) throw err
+    if (typeof decide !== 'function') throw err
+    const answer = await decide({
+      title,
+      text,
+      choices: [['confirm', confirmLabel], [null, deferText(() => t('取消'))]],
+    })
+    if (answer !== 'confirm') return { cancelled: true }
+    const { proof, ...snapshot } = err.details.costPlan
+    return await post(endpoint, {
+      ...payload,
+      operationId: snapshot.operationId,
+      costConfirmation: { snapshot, proof },
+    })
+  }
+}
+
 export function CustomEngineEditorView({
   initialDraft,
   adoptSettings,
   reloadEngines,
   notify,
+  decide,
   onSaved,
   onBack,
   onDirtyChange,
@@ -265,13 +287,18 @@ export function CustomEngineEditorView({
     setError('')
     setProbeSuccess('')
     try {
-      const res = await post('custom-engines/test', {
+      const res = await postWithCostConfirm('custom-engines/test', {
         draft: profilePayload,
         ...(apiKeyInput.trim() ? { apiKey: apiKeyInput.trim() } : {}),
         ...(draft.defaultVoice.trim() ? { voiceId: draft.defaultVoice.trim() } : {}),
         locale: getLanguage(),
+      }, {
+        decide,
+        title: deferText(() => t('确认连接测试？')),
+        text: deferText(() => t('本次测试将向所配置的平台发送一段短句，可能消耗对应平台额度。')),
+        confirmLabel: deferText(() => t('确认测试')),
       })
-      if (!aliveRef.current || probeRunRef.current !== mine) return
+      if (!aliveRef.current || probeRunRef.current !== mine || res?.cancelled) return
       setProbeRequesting(false)
       const draftConnectivityFp = computeCustomConnectivityFingerprint(profilePayload, {
         secret: apiKeyInput.trim() || undefined,
@@ -337,13 +364,19 @@ export function CustomEngineEditorView({
         setError(deferText(() => t('配置版本已变化，请重新打开后再保存。')))
         return
       }
-      const res = await post('custom-engines/save', {
+      const res = await postWithCostConfirm('custom-engines/save', {
         expectedRevision: openedRevisionRef.current,
         profile,
         ...(apiKeyInput.trim() ? { apiKey: apiKeyInput.trim() } : {}),
         ...(draft.clearApiKey && !apiKeyInput.trim() ? { clearApiKey: true } : {}),
         ...(matchedProbeFp ? { draftProbeFingerprint: matchedProbeFp } : {}),
+      }, {
+        decide,
+        title: deferText(() => t('确认验证并保存？')),
+        text: deferText(() => t('保存时将向所配置的平台发送一次连接验证，可能消耗对应平台额度。')),
+        confirmLabel: deferText(() => t('确认保存')),
       })
+      if (res?.cancelled) return
       await (adoptSettings ? adoptSettings(res?.settings) : reloadEngines?.())
       if (res?.keyClearWarning) {
         notify?.(deferText(() => t('配置已保存；宿主凭据库不支持自动擦除 Key，请到系统凭据管理手动移除。')))
@@ -847,12 +880,17 @@ export function CustomEnginesCard({
     setError('')
     setTestResult(null)
     try {
-      const res = await post('custom-engines/test', {
+      const res = await postWithCostConfirm('custom-engines/test', {
         engine: engineId,
         ...(item.extra?.defaultVoice ? { voiceId: item.extra.defaultVoice } : {}),
         locale: getLanguage(),
+      }, {
+        decide,
+        title: deferText(() => t('确认连接测试？')),
+        text: deferText(() => t('本次测试将向所配置的平台发送一段短句，可能消耗对应平台额度。')),
+        confirmLabel: deferText(() => t('确认测试')),
       })
-      if (!aliveRef.current) return
+      if (!aliveRef.current || res?.cancelled) return
       setTestResult({ ms: res.ms, rate: res.rate, bytes: res.bytes })
       // Refresh settings silently so verifiedAt badge reflects latest test immediately.
       try {

@@ -448,7 +448,7 @@ export async function exportLaivoxBookArchive(library, bookId, { encrypted = fal
         intensity: Number.isInteger(line.intensity) ? line.intensity : 0,
         instruction: line.instruct ?? '',
         ...(line.manualLocked ? { manualLocked: true } : {}),
-        hasAudio: presentAudioParts.some(part => (part.sourceIds ?? [part.id]).includes(line.id) || part.id === index),
+        hasAudio: presentAudioParts.some(({ part }) => (part.sourceIds ?? [part.id]).includes(line.id) || part.id === index),
       }
     })
 
