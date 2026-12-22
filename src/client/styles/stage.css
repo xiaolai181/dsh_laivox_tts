@@ -147,6 +147,8 @@
 .lv-live-queued-badge { display:inline-flex; align-items:center; gap:6px; color:var(--lv-accent); font-size:12px; font-weight:600; }
 .lv-live-queued-dot { width:8px; height:8px; border-radius:50%; background:var(--lv-accent); display:inline-block; animation:lv-now-pulse 1.1s ease-in-out infinite; }
 .lv-edit-stale-bar { display:flex; align-items:center; justify-content:space-between; gap:10px; flex-wrap:wrap; margin-top:12px; }
+.lv-voice-impact-bar { display:flex; align-items:center; justify-content:space-between; gap:12px; flex-wrap:wrap; margin:0 0 12px; padding:10px 14px; border:1px solid var(--lv-warn); border-radius:var(--lv-r-m); background:var(--lv-surface-2); color:var(--lv-ink); font-size:13px; }
+.lv-voice-impact-text { flex:1 1 240px; min-width:0; }
 .lv-channel-faults { display:grid; gap:8px; border-top:1px solid var(--lv-line); padding-top:10px; }
 .lv-channel-fault-card { display:grid; gap:6px; padding:10px 12px; border:1px solid var(--lv-line); border-left:3px solid var(--lv-warn); border-radius:var(--lv-r-m); background:var(--lv-surface); font-size:12.5px; }
 .lv-channel-fault-card[data-tone=error] { border-left-color:var(--lv-danger); }

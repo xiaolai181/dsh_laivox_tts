@@ -121,5 +121,6 @@ export function laivoxPauseInfo(error) {
   const next = error?.details?.next_extra_at ?? day?.next_extra_at ?? (day?.pace && typeof day.pace.reset_at === 'string' ? day.pace.reset_at : undefined)
   if (typeof next === 'string') info.nextExtraAt = next
   if (typeof error?.roleId === 'string') info.roleId = error.roleId
+  if (error?.message === 'LAIVOX_VOICE_CHANGED') info.voiceChanged = true
   return info
 }

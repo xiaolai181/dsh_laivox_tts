@@ -1,7 +1,130 @@
 import { groupSpeech } from '../domain/segment.mjs'
+import { isCustomEngineId } from '../domain/engine-caps.mjs'
 import { applySpokenParts } from '../domain/spoken-text.mjs'
 import { speakableParts } from '../domain/voice-assignment.mjs'
+import { edgeVoices } from './edge.mjs'
 import { chooseVoices } from './editorial.mjs'
+
+export function chapterRolesInScope(roles, chapter) {
+  const list = Array.isArray(roles) ? roles : []
+  if (chapter?.editorial?.version === 3 && Array.isArray(chapter.editorial.lines) && chapter.editorial.lines.length > 0) {
+    const usedIds = new Set(['narrator'])
+    for (const line of chapter.editorial.lines) {
+      if (line?.roleId) usedIds.add(line.roleId)
+    }
+    return list.filter(role => role && usedIds.has(role.id))
+  }
+  return list
+}
+
+export function effectiveEnginesForChapter(roles, mainEngine, mode, { hasUncast = false } = {}) {
+  const list = Array.isArray(roles) ? roles : []
+  if (mode === 'reading') {
+    const narratorRole = list.find(r => r?.id === 'narrator')
+    const eff = narratorRole?.voices?.override?.engine
+      || (mainEngine && typeof narratorRole?.voices?.[mainEngine] === 'string' && narratorRole.voices[mainEngine].trim() ? mainEngine : null)
+      || mainEngine
+    return new Set([eff].filter(Boolean))
+  }
+  const engines = new Set()
+  const narratorRole = list.find(r => r?.id === 'narrator')
+  const navEng = narratorRole?.voices?.override?.engine || mainEngine
+  if (navEng) engines.add(navEng)
+  for (const role of list) {
+    if (!role || role.id === 'narrator') continue
+    const eng = role.voices?.override?.engine || mainEngine
+    if (eng) engines.add(eng)
+  }
+  if (hasUncast && mainEngine) engines.add(mainEngine)
+  if (!engines.size && mainEngine) engines.add(mainEngine)
+  return engines
+}
+
+/**
+ * 统一解析章节混配引擎所需的全部非主引擎音色目录，确保计划/差集/报价/秒切与实际合成产出一致的音频 Key。
+ */
+export async function resolveMixedCatalogs({
+  engine,
+  mode,
+  roles,
+  chapter = null,
+  prepared = null,
+  settings = null,
+  registry = null,
+  gateway = null,
+  gatewayFor = null,
+  primaryCatalog = [],
+  signal,
+  refresh = false,
+  brokenEngines = null,
+  catalogsCache = null,
+  fallbackLaivoxCatalog = null,
+  loadLaivoxCatalog = null,
+  hasUncast = false,
+} = {}) {
+  const scopedChapter = prepared
+    ? { ...(chapter ?? {}), editorial: { ...(chapter?.editorial ?? {}), lines: prepared } }
+    : chapter
+  const scopedRoles = chapterRolesInScope(roles, scopedChapter)
+  const used = effectiveEnginesForChapter(scopedRoles, engine, mode, { hasUncast })
+  const catalogs = {}
+  let freshnessStatus = 'verified'
+
+  if (engine !== 'edge' && used.has('edge')) {
+    catalogs.edge = edgeVoices
+  }
+
+  if (engine !== 'laivox' && used.has('laivox')) {
+    if (brokenEngines?.has?.('laivox') && fallbackLaivoxCatalog) {
+      catalogs.laivox = fallbackLaivoxCatalog
+    } else if (catalogsCache?.has?.('laivox')) {
+      catalogs.laivox = catalogsCache.get('laivox')
+    } else if (typeof loadLaivoxCatalog === 'function') {
+      try {
+        const session = gateway ?? (typeof gatewayFor === 'function' ? await gatewayFor(undefined, signal) : null)
+        if (session) {
+          const cat = await loadLaivoxCatalog(session, signal, { refresh })
+          catalogs.laivox = cat
+          catalogsCache?.set?.('laivox', cat)
+        } else if (fallbackLaivoxCatalog) {
+          catalogs.laivox = fallbackLaivoxCatalog
+        } else {
+          freshnessStatus = 'unverified'
+        }
+      } catch {
+        if (fallbackLaivoxCatalog) catalogs.laivox = fallbackLaivoxCatalog
+        else freshnessStatus = 'unverified'
+      }
+    } else if (fallbackLaivoxCatalog) {
+      catalogs.laivox = fallbackLaivoxCatalog
+    } else {
+      freshnessStatus = 'unverified'
+    }
+  }
+
+  for (const eng of used) {
+    if (eng === engine || !isCustomEngineId(eng)) continue
+    if (catalogsCache?.has?.(eng)) {
+      catalogs[eng] = catalogsCache.get(eng)
+      continue
+    }
+    if (typeof registry?.resolveCatalog !== 'function') {
+      freshnessStatus = 'unverified'
+      continue
+    }
+    try {
+      const cat = await registry.resolveCatalog(eng, { settings, roles, signal, refresh })
+      catalogs[eng] = cat
+      catalogsCache?.set?.(eng, cat)
+    } catch {
+      freshnessStatus = 'unverified'
+    }
+  }
+
+  const hasExtraCatalogs = Object.keys(catalogs).length > 0
+  if (hasExtraCatalogs) catalogs[engine] = primaryCatalog
+  return { catalogs: hasExtraCatalogs ? catalogs : null, freshnessStatus, usedEngines: used }
+}
 
 // The same post-process execute applies once prepare has returned segments.
 export function speechParts(prepared, spec, options = {}) {
@@ -34,6 +157,7 @@ export function toSynthesisParts(prepared, spec, version, roles, catalog, varian
     narratorDefault: spec.laivoxNarratorDefault ?? null,
     manifest: options.manifest ?? null,
     manifests: options.manifests ?? null,
+    catalogs: options.catalogs ?? null,
     lexiconRules: options.lexiconRules ?? null,
     trimSilence: Boolean(options.trimSilence),
   }) }

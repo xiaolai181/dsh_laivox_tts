@@ -380,3 +380,389 @@ export function uncoveredSpeakable(text, lines, removed = [], omitted = []) {
     preview: [...body.slice(gap.start, gap.end)].slice(0, 20).join(''),
   }))
 }
+
+export function lineFingerprint(text) {
+  const normalized = String(text ?? '')
+    .normalize('NFKC')
+    .replace(/[\s\p{P}\p{S}]+/gu, '')
+    .toLowerCase()
+  if (!normalized) return ''
+  let h1 = 0x811c9dc5
+  let h2 = 0x01000193
+  for (let i = 0; i < normalized.length; i++) {
+    const c = normalized.charCodeAt(i)
+    h1 ^= c
+    h1 = Math.imul(h1, 0x01000193)
+    h2 ^= c ^ (i & 0xff)
+    h2 = Math.imul(h2, 0x85ebca6b)
+  }
+  return `${(h1 >>> 0).toString(36)}-${(h2 >>> 0).toString(36)}-${normalized.length}`
+}
+
+function normMatchText(text) {
+  return String(text ?? '')
+    .normalize('NFKC')
+    .replace(/[\s\p{P}\p{S}]+/gu, '')
+    .toLowerCase()
+}
+
+function overlapLen(aStart, aEnd, bStart, bEnd) {
+  if (!Number.isFinite(aStart) || !Number.isFinite(aEnd) || !Number.isFinite(bStart) || !Number.isFinite(bEnd)) return 0
+  return Math.max(0, Math.min(aEnd, bEnd) - Math.max(aStart, bStart))
+}
+
+function lineDisplayText(line) {
+  return String(line?.content ?? line?.text ?? line?.source ?? '')
+}
+
+export function resolveScriptAnchor(anchor, lines) {
+  const list = Array.isArray(lines) ? lines : []
+  if (!anchor || !list.length) return { match: null, exact: false, ambiguous: false, candidates: [] }
+  const anchorText = String(anchor.text ?? '')
+  const anchorNorm = normMatchText(anchorText)
+  const anchorFp = typeof anchor.fingerprint === 'string' && anchor.fingerprint
+    ? anchor.fingerprint
+    : (anchorText ? lineFingerprint(anchorText) : '')
+
+  if (anchor.lineId !== undefined && anchor.lineId !== null) {
+    const byId = list.find(line => String(line?.id) === String(anchor.lineId))
+    if (byId) {
+      const candidateText = lineDisplayText(byId)
+      const candidateFp = lineFingerprint(candidateText)
+      const candidateNorm = normMatchText(candidateText)
+      const fpCompatible = !anchorFp || candidateFp === anchorFp || (anchorNorm && candidateNorm === anchorNorm)
+      if (fpCompatible) {
+        return { match: byId, exact: true, ambiguous: false, candidates: [byId] }
+      }
+    }
+  }
+
+  if (Number.isFinite(anchor.start) && Number.isFinite(anchor.end) && anchor.end > anchor.start) {
+    let bestOverlap = 0
+    const scored = []
+    for (const line of list) {
+      const ov = overlapLen(anchor.start, anchor.end, line?.start, line?.end)
+      if (ov > 0) {
+        scored.push({ line, ov })
+        if (ov > bestOverlap) bestOverlap = ov
+      }
+    }
+    if (bestOverlap > 0) {
+      const top = scored.filter(item => item.ov === bestOverlap).map(item => item.line)
+      if (top.length === 1) {
+        const only = top[0]
+        const textMatches = !anchorNorm || normMatchText(lineDisplayText(only)) === anchorNorm
+        return { match: only, exact: textMatches, ambiguous: false, candidates: top }
+      }
+      if (anchorNorm) {
+        const refined = top.filter(line => normMatchText(lineDisplayText(line)) === anchorNorm)
+        if (refined.length === 1) {
+          return { match: refined[0], exact: true, ambiguous: false, candidates: refined }
+        }
+        if (refined.length > 1) {
+          return { match: refined[0], exact: false, ambiguous: true, candidates: refined }
+        }
+      }
+      return { match: top[0], exact: false, ambiguous: true, candidates: top }
+    }
+  }
+
+  if (anchorNorm) {
+    const textHits = list.filter(line => normMatchText(lineDisplayText(line)) === anchorNorm)
+    if (textHits.length === 1) {
+      return { match: textHits[0], exact: true, ambiguous: false, candidates: textHits }
+    }
+    if (textHits.length > 1) {
+      return { match: textHits[0], exact: false, ambiguous: true, candidates: textHits }
+    }
+  }
+
+  return { match: null, exact: false, ambiguous: false, candidates: [] }
+}
+
+function isLineLocked(line) {
+  return Boolean(line && line.manualLocked === true)
+}
+
+function cloneLockedLine(line) {
+  return {
+    ...line,
+    manualLocked: true,
+  }
+}
+
+export function enforceLockedLines(prevLines, nextLines, chapterText = '') {
+  const locked = (Array.isArray(prevLines) ? prevLines : [])
+    .filter(line => isLineLocked(line) && Number.isSafeInteger(line.start) && Number.isSafeInteger(line.end) && line.end > line.start)
+    .map(cloneLockedLine)
+    .sort((a, b) => a.start - b.start || a.end - b.end)
+  const incoming = (Array.isArray(nextLines) ? nextLines : []).map(line => ({ ...line }))
+  if (!locked.length) {
+    return { lines: incoming.sort((a, b) => (a.start ?? 0) - (b.start ?? 0) || (a.id ?? 0) - (b.id ?? 0)), preservedCount: 0, conflicts: [] }
+  }
+
+  const body = String(chapterText ?? '')
+  const usedIds = new Set(locked.map(line => line.id))
+  let nextId = incoming.reduce((max, line) => (Number.isSafeInteger(line?.id) && line.id > max ? line.id : max), 0)
+  for (const line of locked) {
+    if (Number.isSafeInteger(line.id) && line.id > nextId) nextId = line.id
+  }
+  const allocId = candidate => {
+    if (Number.isSafeInteger(candidate) && !usedIds.has(candidate)) {
+      usedIds.add(candidate)
+      return candidate
+    }
+    nextId += 1
+    usedIds.add(nextId)
+    return nextId
+  }
+
+  const conflicts = []
+  const keptNext = []
+
+  for (const item of incoming) {
+    if (!Number.isSafeInteger(item?.start) || !Number.isSafeInteger(item?.end) || item.end <= item.start) {
+      keptNext.push(item)
+      continue
+    }
+    let spans = [{ start: item.start, end: item.end }]
+    let touched = false
+    for (const lock of locked) {
+      const nextSpans = []
+      for (const span of spans) {
+        if (span.end <= lock.start || span.start >= lock.end) {
+          nextSpans.push(span)
+          continue
+        }
+        touched = true
+        if (span.start < lock.start) nextSpans.push({ start: span.start, end: lock.start })
+        if (span.end > lock.end) nextSpans.push({ start: lock.end, end: span.end })
+      }
+      spans = nextSpans
+    }
+    if (!touched) {
+      keptNext.push({ ...item, id: allocId(item.id), manualLocked: false })
+      continue
+    }
+    for (const span of spans) {
+      const slice = body ? body.slice(span.start, span.end) : ''
+      if (body && !hasSpeakable(slice)) continue
+      keptNext.push({
+        ...item,
+        id: allocId(null),
+        start: span.start,
+        end: span.end,
+        ...(body ? { source: slice, content: slice.trim() || slice } : {}),
+        manualLocked: false,
+      })
+    }
+  }
+
+  // Deduplicate exact overlapping locks if legacy data had duplicates
+  const finalLocked = []
+  for (const lock of locked) {
+    const clash = finalLocked.find(prev => overlapLen(prev.start, prev.end, lock.start, lock.end) > 0)
+    if (clash) {
+      conflicts.push({
+        type: 'locked-overlap',
+        start: lock.start,
+        end: lock.end,
+        lineId: lock.id,
+        preview: lineDisplayText(lock).slice(0, 20),
+      })
+      continue
+    }
+    finalLocked.push(lock)
+  }
+
+  const merged = [...keptNext, ...finalLocked].sort((a, b) => (a.start ?? 0) - (b.start ?? 0) || (a.id ?? 0) - (b.id ?? 0))
+  return {
+    lines: merged,
+    preservedCount: finalLocked.length,
+    conflicts,
+  }
+}
+
+export function validateScriptLineRanges(lines, chapterText, lockedSnapshot = [], removed = [], omitted = []) {
+  const body = String(chapterText ?? '')
+  const list = Array.isArray(lines) ? lines : []
+  const sorted = [...list]
+    .filter(line => line && Number.isSafeInteger(line.start) && Number.isSafeInteger(line.end))
+    .sort((a, b) => a.start - b.start || a.end - b.end)
+
+  const overlaps = []
+  let prev = null
+  for (const line of sorted) {
+    if (line.start < 0 || line.end > body.length || line.end <= line.start) {
+      overlaps.push({
+        type: 'out-of-bounds',
+        lineId: line.id,
+        start: line.start,
+        end: line.end,
+      })
+      continue
+    }
+    if (prev && line.start < prev.end) {
+      overlaps.push({
+        type: 'overlap',
+        firstId: prev.id,
+        secondId: line.id,
+        start: line.start,
+        end: Math.min(prev.end, line.end),
+      })
+    }
+    if (!prev || line.end > prev.end) prev = line
+  }
+
+  const uncovered = uncoveredSpeakable(body, sorted, removed, omitted)
+  const lockViolations = []
+  for (const lock of Array.isArray(lockedSnapshot) ? lockedSnapshot : []) {
+    if (!lock) continue
+    const found = list.find(line =>
+      line?.id === lock.id
+      || (line?.start === lock.start && line?.end === lock.end),
+    )
+    if (!found) {
+      lockViolations.push({ type: 'missing', lineId: lock.id, start: lock.start, end: lock.end })
+      continue
+    }
+    const textChanged = lineDisplayText(found) !== lineDisplayText(lock)
+    const roleChanged = found.roleId !== lock.roleId
+    const emotionChanged = (found.emotion ?? 'neutral') !== (lock.emotion ?? 'neutral')
+    const instructChanged = (found.instruct ?? '') !== (lock.instruct ?? '')
+    const rangeChanged = found.start !== lock.start || found.end !== lock.end
+    if (textChanged || roleChanged || emotionChanged || instructChanged || rangeChanged || !isLineLocked(found)) {
+      lockViolations.push({
+        type: 'modified',
+        lineId: lock.id,
+        start: lock.start,
+        end: lock.end,
+        reasons: [
+          ...(textChanged ? ['text'] : []),
+          ...(roleChanged ? ['role'] : []),
+          ...(emotionChanged ? ['emotion'] : []),
+          ...(instructChanged ? ['instruct'] : []),
+          ...(rangeChanged ? ['range'] : []),
+          ...(!isLineLocked(found) ? ['unlocked'] : []),
+        ],
+      })
+    }
+  }
+
+  return {
+    ok: uncovered.length === 0 && overlaps.length === 0 && lockViolations.length === 0,
+    uncovered,
+    overlaps,
+    lockViolations,
+  }
+}
+
+export function diffScriptLines(prevLines, nextLines) {
+  const prevList = (Array.isArray(prevLines) ? prevLines : []).slice().sort((a, b) => (a.start ?? 0) - (b.start ?? 0) || (a.id ?? 0) - (b.id ?? 0))
+  const nextList = (Array.isArray(nextLines) ? nextLines : []).slice().sort((a, b) => (a.start ?? 0) - (b.start ?? 0) || (a.id ?? 0) - (b.id ?? 0))
+  const diffs = []
+  let i = 0
+  let j = 0
+  while (i < prevList.length || j < nextList.length) {
+    if (i >= prevList.length) {
+      const added = nextList[j++]
+      diffs.push({ index: diffs.length, kind: 'added', anchorLineId: added.id, start: added.start, end: added.end, prevLines: [], nextLines: [added] })
+      continue
+    }
+    if (j >= nextList.length) {
+      const removed = prevList[i++]
+      diffs.push({ index: diffs.length, kind: 'removed', anchorLineId: removed.id, start: removed.start, end: removed.end, prevLines: [removed], nextLines: [] })
+      continue
+    }
+    const p = prevList[i]
+    const n = nextList[j]
+    if (p.start === n.start && p.end === n.end) {
+      const sameText = lineDisplayText(p) === lineDisplayText(n)
+      const sameRole = p.roleId === n.roleId
+      const sameEmotion = (p.emotion ?? 'neutral') === (n.emotion ?? 'neutral')
+      const sameInstruct = (p.instruct ?? '') === (n.instruct ?? '')
+      if (!sameText || !sameRole || !sameEmotion || !sameInstruct) {
+        const kind = !sameRole ? 'role' : (!sameText ? 'text' : 'acting')
+        diffs.push({ index: diffs.length, kind, anchorLineId: n.id, start: n.start, end: n.end, prevLines: [p], nextLines: [n] })
+      }
+      i++; j++
+      continue
+    }
+    if (p.end <= n.start) {
+      diffs.push({ index: diffs.length, kind: 'removed', anchorLineId: p.id, start: p.start, end: p.end, prevLines: [p], nextLines: [] })
+      i++
+      continue
+    }
+    if (n.end <= p.start) {
+      diffs.push({ index: diffs.length, kind: 'added', anchorLineId: n.id, start: n.start, end: n.end, prevLines: [], nextLines: [n] })
+      j++
+      continue
+    }
+    const pGroup = [prevList[i++]]
+    const nGroup = [nextList[j++]]
+    let maxEnd = Math.max(pGroup[0].end ?? 0, nGroup[0].end ?? 0)
+    while (true) {
+      if (i < prevList.length && (prevList[i].start ?? 0) < maxEnd) {
+        const nextP = prevList[i++]
+        pGroup.push(nextP)
+        if ((nextP.end ?? 0) > maxEnd) maxEnd = nextP.end
+        continue
+      }
+      if (j < nextList.length && (nextList[j].start ?? 0) < maxEnd) {
+        const nextN = nextList[j++]
+        nGroup.push(nextN)
+        if ((nextN.end ?? 0) > maxEnd) maxEnd = nextN.end
+        continue
+      }
+      break
+    }
+    const kind = (pGroup.length > 1 || nGroup.length > 1) ? 'split-merged' : 'changed'
+    diffs.push({
+      index: diffs.length,
+      kind,
+      anchorLineId: nGroup[0]?.id ?? pGroup[0]?.id ?? null,
+      start: Math.min(pGroup[0]?.start ?? 0, nGroup[0]?.start ?? 0),
+      end: maxEnd,
+      prevLines: pGroup,
+      nextLines: nGroup,
+    })
+  }
+  return diffs
+}
+
+export function computeEditorialDiffStats(prevLines, nextLines) {
+  const prevList = Array.isArray(prevLines) ? prevLines : []
+  const nextList = Array.isArray(nextLines) ? nextLines : []
+  const diffs = diffScriptLines(prevList, nextList)
+  let added = 0
+  let removed = 0
+  let splitMerged = 0
+  let roleChanged = 0
+  let lockedKept = 0
+  for (const d of diffs) {
+    if (d.kind === 'added') added += d.nextLines.length
+    else if (d.kind === 'removed') removed += d.prevLines.length
+    else if (d.kind === 'split-merged') splitMerged += 1
+    else if (d.kind === 'role') roleChanged += d.nextLines.length
+    else if (d.kind === 'changed') {
+      const pRoles = d.prevLines.map(x => x?.roleId).join(',')
+      const nRoles = d.nextLines.map(x => x?.roleId).join(',')
+      if (pRoles !== nRoles) roleChanged += d.nextLines.length
+    }
+  }
+  const prevLocked = prevList.filter(isLineLocked)
+  for (const lock of prevLocked) {
+    const matched = nextList.find(n => n?.id === lock.id && isLineLocked(n) && n?.start === lock.start && n?.end === lock.end)
+    if (matched) lockedKept += 1
+  }
+  return {
+    added,
+    removed,
+    splitMerged,
+    roleChanged,
+    lockedKept,
+    totalPrev: prevList.length,
+    totalNext: nextList.length,
+    diffCount: diffs.length,
+  }
+}

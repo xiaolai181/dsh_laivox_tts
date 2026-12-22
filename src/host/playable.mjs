@@ -23,10 +23,12 @@ export function choosePlayable({ requested, jobs = [], latestComplete = null, pi
   if (!keepPrevious) return list.find(alive) ?? pinned ?? historical ?? null
   const completeHere = list.find(job => isComplete(job, ready))
   if (completeHere) return completeHere
+  // 完整旧音轨永远优先于当前版本的 partial 残缺音轨，避免部分失败毁掉连续收听。
+  if (isComplete(latestComplete, ready)) return latestComplete
   const partialHere = list.find(job => job.state === 'partial' && hasAnyReady(job, ready))
   if (partialHere) return partialHere
   const current = list.find(alive)
-  if (current) return isComplete(latestComplete, ready) ? latestComplete : current
+  if (current) return current
   return pinned ?? historical ?? null
 }
 

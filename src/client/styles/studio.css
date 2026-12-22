@@ -205,3 +205,8 @@
 .lv-picker-role-brief small { font-size:12px; color:var(--lv-ink-mute); line-height:1.45; }
 .lv-ui .lv-picker-gender-quick { margin-left:auto; min-height:24px; padding:2px 9px; font-size:11.5px; }
 .lv-ui .lv-picker-gender-quick[aria-pressed=true] { border-color:var(--lv-accent-border); background:var(--lv-accent-soft); color:var(--lv-accent); }
+
+.lv-diff-list { display: flex; flex-direction: column; gap: 8px; margin-top: 8px; max-height: 360px; overflow-y: auto; }
+.lv-diff-card { padding: 10px 12px; border: 1px solid var(--lv-border, rgba(128,128,128,0.22)); border-radius: 10px; background: var(--lv-surface, transparent); }
+.lv-diff-card[data-active="true"] { border-color: var(--lv-accent, #4a7cff); background: var(--lv-accent-soft, rgba(74,124,255,0.08)); }
+.lv-diff-card p { margin: 4px 0 0; line-height: 1.5; }

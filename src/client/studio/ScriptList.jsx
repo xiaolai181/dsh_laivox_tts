@@ -8,6 +8,7 @@ import { Overlay } from '../components/Overlay.jsx'
 import { ScriptRowEditor } from './ScriptRowEditor.jsx'
 import { INSTRUCT_PRESETS, presetIntensity } from '../../domain/voice-direction.mjs'
 import { insertScriptLine, mergeScriptLines, omitScriptLine, splitScriptLine } from '../../domain/script-edit.mjs'
+import { resolveScriptAnchor } from '../../domain/script-lines.mjs'
 import { roleColor } from '../stage/roleColor.mjs'
 import { segmentChapter, segmentVersion } from '../../domain/segment.mjs'
 import { explain, formatBytes, get, post, url } from '../api.mjs'
@@ -25,7 +26,7 @@ import { rovingIndex } from './roving.mjs'
 import { pauseActionSpec } from '../workbench/pauseNotice.mjs'
 import { notePackOpened, usePackLink, withPackTab } from '../workbench/packLink.mjs'
 import { hasKnownSynthQuotaBlock } from '../workbench/laivoxCapabilities.mjs'
-import { useEngineDirectories, useVoiceDirectory, VoicePicker } from '../editorial/VoicePicker.jsx'
+import { isRoleVoiceRevisionOutdated, useEngineDirectories, useVoiceDirectory, VoicePicker } from '../editorial/VoicePicker.jsx'
 import { effectiveVoices, narratorDefaultFor } from './voiceLabels.mjs'
 import { resolveRoleVoice, sortEnginesLaiVoxFirst } from '../../domain/role-voice-resolve.mjs'
 
@@ -42,24 +43,28 @@ function spokenLine(part, next, roleIds, mode) {
   const prefix = cleanText.slice(0, mark.offset)
   return <>{prefix ? <span aria-label={t('这个名字不会被朗读')}>{prefix}</span> : null}{mark.text}</>
 }
-export function ScriptList({ chapter, roles, draft, setDraft, restoreDraft, stale, textDirty, notify, busy, player, newRole, options, generate, jobAction, includeRange = null, wakePoll = null, actions, openSettings, openRoles, openVoices = null, openDay, packPage, onPreparePack, focus, onFocusApplied, pendingCount = 0, confirmSave, saveVoice, narratorSetting, keyInfo, packIdentity: propPackIdentity = '', reviewMarks, onToggleMark, onUndo, onRedo, canUndo = false, canRedo = false, onRefreshChapter, wideLayout = false, selectedPartId = null, onSelectPart = null, openLexicon = null, lexiconRules = null, favoriteVoices = [] }) {
+export function ScriptList({ chapter, roles, draft, setDraft, restoreDraft, stale, textDirty, forceReadOnly = false, readOnlyReason = '', viewContext = null, onSaveViewContext = null, notify, busy, player, newRole, options, generate, jobAction, includeRange = null, wakePoll = null, actions, openSettings, openRoles, openVoices = null, openDay, packPage, onPreparePack, focus, onFocusApplied, pendingCount = 0, confirmSave, saveVoice, narratorSetting, keyInfo, packIdentity: propPackIdentity = '', reviewMarks, onToggleMark, onUndo, onRedo, canUndo = false, canRedo = false, onRefreshChapter, wideLayout = false, selectedPartId = null, onSelectPart = null, openLexicon = null, lexiconRules = null, favoriteVoices = [] }) {
   const listRef = useRef(null)
-  const [roleFilter, setRoleFilter] = useState('')
-  const [search, setSearch] = useState('')
-  const [dialogueOnly, setDialogueOnly] = useState(false)
-  const [markedOnly, setMarkedOnly] = useState(false)
-  const [needsWorkOnly, setNeedsWorkOnly] = useState(false)
+  const [roleFilter, setRoleFilter] = useState(() => viewContext?.roleFilter ?? '')
+  const [search, setSearch] = useState(() => viewContext?.search ?? '')
+  const [dialogueOnly, setDialogueOnly] = useState(() => Boolean(viewContext?.dialogueOnly))
+  const [markedOnly, setMarkedOnly] = useState(() => Boolean(viewContext?.markedOnly))
+  const [needsWorkOnly, setNeedsWorkOnly] = useState(() => Boolean(viewContext?.needsWorkOnly))
   const [takeDrawer, setTakeDrawer] = useState(null)
   const [takeBusyId, setTakeBusyId] = useState('')
   const [selection, setSelection] = useState(new Set())
   const [selecting, setSelecting] = useState(false)
   const [showAllRoleFilters, setShowAllRoleFilters] = useState(false)
-  const [page, setPage] = useState(0)
-  const [query, setQuery] = useState('')
+  const [page, setPage] = useState(() => Number.isSafeInteger(viewContext?.page) ? viewContext.page : 0)
+  const [query, setQuery] = useState(() => viewContext?.search ?? '')
+  useEffect(() => {
+    onSaveViewContext?.({ roleFilter, search, dialogueOnly, markedOnly, needsWorkOnly, page })
+  }, [roleFilter, search, dialogueOnly, markedOnly, needsWorkOnly, page])
   const [editing, setEditing] = useState(null)
   const [picking, setPicking] = useState(null)
   const [rowFocus, setRowFocus] = useState(0)
   const [plan, setPlan] = useState(null)
+  const [planStale, setPlanStale] = useState(false)
   const [planTry, setPlanTry] = useState(0)
   const [aiRefine, setAiRefine] = useState(null)
   const [speakerReview, setSpeakerReview] = useState(null)
@@ -72,7 +77,7 @@ export function ScriptList({ chapter, roles, draft, setDraft, restoreDraft, stal
     : (keyInfo?.aiPackPage || '')
   const [pendingPartId, setPendingPartId] = useState(null)
   useEffect(() => { setSpeakerReview(null) }, [chapter.id])
-  const readOnly = stale || textDirty || busy
+  const readOnly = stale || textDirty || busy || forceReadOnly
   const state = (stale ? null : draft) ?? chapter.editorial ?? { removed: [], annotations: {} }
   const version = segmentVersion(chapter.editorial)
   const usingLines = state.version === 3 && Array.isArray(state.lines)
@@ -172,24 +177,52 @@ export function ScriptList({ chapter, roles, draft, setDraft, restoreDraft, stal
   useEffect(() => {
     if (!focus?.token) return undefined
     if (focus.roleId) setRoleFilter(focus.roleId)
-    if (focus.partId != null) {
-      const idx = groups.findIndex(part => part.id === focus.partId || (part.sourceIds ?? []).includes(focus.partId))
+    let resolvedId = focus.partId ?? null
+    if (focus.anchor) {
+      const hit = resolveScriptAnchor(focus.anchor, groups.map(p => ({ ...p, content: p.content ?? p.text ?? p.source ?? '' })))
+      if (hit.match) {
+        resolvedId = hit.match.id
+        if (!hit.exact || hit.ambiguous) {
+          notify?.(deferText(() => t(hit.ambiguous ? '检测到多处相近台词，已定位到最可能的一句，请核对后再修改' : '剧本已更新，已近似定位到相近台词，请核对')))
+        }
+      } else if (resolvedId == null) {
+        notify?.(deferText(() => t('未在新版剧本中找到原台词位置')))
+      }
+    }
+    if (resolvedId != null) {
+      const idx = groups.findIndex(part => part.id === resolvedId || (part.sourceIds ?? []).includes(resolvedId))
       const targetPart = idx >= 0 ? groups[idx] : null
       if (targetPart) onSelectPart?.(targetPart.id)
-      if (focus.openEdit !== false) setEditing(targetPart ? targetPart.id : focus.partId)
+      if (focus.openEdit !== false) setEditing(targetPart ? targetPart.id : resolvedId)
       if (idx >= 0) setPage(Math.floor(idx / 100))
     }
     onFocusApplied?.()
     return undefined
   }, [focus?.token])
+  const customDefaultSig = useMemo(
+    () => (Array.isArray(options?.enginesList) ? options.enginesList.filter(e => e?.isCustom).map(e => `${e.id}:${e.defaultVoice ?? e.extra?.defaultVoice ?? ''}`).join('|') : ''),
+    [options?.enginesList],
+  )
+  const narratorSig = narratorSetting ? `${narratorSetting.account ?? ''}:${narratorSetting.voiceId ?? ''}` : ''
+  const stagedVoiceSig = options?.stagedVoiceSig ?? ''
+  const lexiconSig = options?.lexiconRev ?? ''
+  const trimSilenceSig = options?.trimSilenceSig ?? ''
+  const planConfigKey = [chapter?.id, chapter?.rev, chapter?.rolesRev, chapter?.voiceDirty, chapter?.editorialResultJob, chapter?.playbackJob?.id, chapter?.accepted, chapter?.acceptedPlanSig, chapter?.bookDefaultEngine, chapter?.operation?.id, chapter?.operation?.state, chapter?.operation?.scope, narratorSig, customDefaultSig, engine, mode, stagedVoiceSig, lexiconSig, trimSilenceSig, planTry].join('|')
+  const prevPlanConfigRef = useRef('')
   useEffect(() => {
     if (!chapter?.id) return
+    const configChanged = prevPlanConfigRef.current && prevPlanConfigRef.current !== planConfigKey
+    prevPlanConfigRef.current = planConfigKey
+    if (configChanged) setPlanStale(true)
     const abort = new AbortController()
     get('chapter/audio-plan', { id: chapter.id, engine, mode }, abort.signal).then(value => {
-      if (!abort.signal.aborted) setPlan(value)
-    }).catch(() => { if (!abort.signal.aborted) setPlan(null) })
+      if (!abort.signal.aborted) {
+        setPlan(value)
+        setPlanStale(false)
+      }
+    }).catch(() => { if (!abort.signal.aborted) { setPlan(null); setPlanStale(false) } })
     return () => abort.abort()
-  }, [chapter?.id, chapter?.rev, chapter?.rolesRev, chapter?.editorialResultJob, chapter?.operation?.id, chapter?.operation?.state, chapter?.operation?.scope, engine, mode, planTry])
+  }, [chapter?.id, chapter?.rev, chapter?.rolesRev, chapter?.voiceDirty, chapter?.editorialResultJob, chapter?.playbackJob?.id, chapter?.accepted, chapter?.acceptedPlanSig, chapter?.bookDefaultEngine, chapter?.operation?.id, chapter?.operation?.state, chapter?.operation?.scope, chapter?.operation?.synthesis?.done, narratorSig, customDefaultSig, engine, mode, stagedVoiceSig, lexiconSig, trimSilenceSig, planTry])
   useEffect(() => () => {
     const channel = previewChannel()
     const key = String(channel?.currentKey() ?? '')
@@ -473,17 +506,18 @@ export function ScriptList({ chapter, roles, draft, setDraft, restoreDraft, stal
         return
       }
     }
-    setTakeDrawer({ partId: part.id, key, loading: true, error: '', active: null, takes: [] })
+    setTakeDrawer({ partId: part.id, key, loading: true, error: '', active: null, takes: [], voiceHistory: [] })
     try {
-      const res = await get('chapter/takes', { chapter: chapter.id, key })
-      setTakeDrawer({ partId: part.id, key, loading: false, error: '', active: res?.active ?? null, takes: res?.takes ?? [] })
+      const partIdNum = Number.isSafeInteger(part.sourceIds?.[0]) ? part.sourceIds[0] : (Number.isSafeInteger(part.id) ? part.id : null)
+      const res = await get('chapter/takes', { chapter: chapter.id, key, ...(partIdNum !== null ? { partId: partIdNum } : {}) })
+      setTakeDrawer({ partId: part.id, key, loading: false, error: '', active: res?.active ?? null, takes: res?.takes ?? [], voiceHistory: Array.isArray(res?.voiceHistory) ? res.voiceHistory : [] })
       if (focusInspector) {
         requestAnimationFrame(() => {
           try { document.querySelector('.lv-inspector .lv-take-drawer')?.scrollIntoView({ block: 'nearest' }) } catch {}
         })
       }
     } catch (error) {
-      setTakeDrawer({ partId: part.id, key, loading: false, error: deferText(() => explain(error)), active: null, takes: [] })
+      setTakeDrawer({ partId: part.id, key, loading: false, error: deferText(() => explain(error)), active: null, takes: [], voiceHistory: [] })
     }
   }
   async function previewTake(key, takeId = null) {
@@ -977,6 +1011,43 @@ export function ScriptList({ chapter, roles, draft, setDraft, restoreDraft, stal
     }
     return top
   }, [showAllRoleFilters, split.inChapter, roleFilter])
+  const staleFilteredParts = useMemo(() => {
+    if (plan?.status !== 'ok') return []
+    return groups.filter(part => !isUnspokenRow(part) && rowAudio(part, plan).audio !== 'ready')
+  }, [groups, plan])
+  const staleFilteredCount = staleFilteredParts.length
+  async function resynthFilteredStale() {
+    const targets = filtered.filter(part => !isUnspokenRow(part) && (plan?.status !== 'ok' || rowAudio(part, plan).audio !== 'ready'))
+    const ids = [...new Set(targets.flatMap(part => (Array.isArray(part.sourceIds) && part.sourceIds.length ? part.sourceIds : [part.id])).filter(id => Number.isSafeInteger(id) && id >= 0))]
+    if (!ids.length) return
+    try {
+      await generate?.('generate', false, '', { partIds: ids })
+    } catch (error) {
+      notify(deferText(() => explain(error)))
+    }
+  }
+  function checkHistoryVoiceUsable(entry) {
+    if (!entry?.voiceId || !entry?.engine) return { usable: false, reason: t('音色信息不完整') }
+    const role = activePart ? roleIds.get(activePart.roleId) : null
+    if (role?.voices?.locked) return { usable: false, reason: t('当前角色已锁定音色') }
+    const list = catalogsByEngine?.[entry.engine] ?? (entry.engine === engine ? directory.voices : null)
+    if (Array.isArray(list) && list.length > 0) {
+      const found = list.find(item => item.id === entry.voiceId)
+      if (!found) return { usable: false, reason: t('旧音色已删除或不在当前目录中') }
+      if (found.usable === false) return { usable: false, reason: t('旧音色当前不可用（槽位受限）') }
+    }
+    return { usable: true, reason: '' }
+  }
+  async function switchHistoryVoice(entry) {
+    const roleId = entry?.roleId || activePart?.roleId
+    if (!roleId || !entry?.engine || !entry?.voiceId) return
+    try {
+      await saveVoice?.(roleId, entry.engine, entry.voiceId, { override: { engine: entry.engine, voiceId: entry.voiceId } })
+      setPlanTry(value => value + 1)
+    } catch (error) {
+      notify(deferText(() => explain(error)))
+    }
+  }
   const filtersBar = <div className="lv-script-filters"><div className="lv-chip-row"><button className="lv-chip" aria-pressed={!roleFilter} onClick={()=>setRoleFilter('')}>{t("全部")}</button>{visibleRoleFilters.map(role=>{
     const roleEff = resolveEffective(role)
     return <button className="lv-chip" key={role.id} aria-pressed={roleFilter===role.id} onClick={()=>setRoleFilter(role.id)}><i className="lv-role-dot" style={{'--lv-role-color':roleColor(role.id)}}/>{roleDisplayName(role)} · {groups.filter(part=>part.roleId===role.id).length}{hasMixedFilters && <small className="lv-chip-engine">· {roleEff.engineLabel}</small>}</button>
@@ -984,7 +1055,12 @@ export function ScriptList({ chapter, roles, draft, setDraft, restoreDraft, stal
       <div className="lv-inline">
         <label className="lv-check"><input type="checkbox" checked={dialogueOnly} onChange={e=>setDialogueOnly(e.target.checked)}/>{t("只看对白")}</label>
         <button type="button" className="lv-chip" aria-pressed={markedOnly} onClick={() => setMarkedOnly(!markedOnly)}>{t('只看已标记 ({count})', { count: markedCount })}</button>
-        <button type="button" className="lv-chip" aria-pressed={needsWorkOnly} onClick={() => setNeedsWorkOnly(!needsWorkOnly)}>{t('只看未合成 / 已修改')}</button>
+        <button type="button" className="lv-chip" aria-pressed={needsWorkOnly} onClick={() => setNeedsWorkOnly(!needsWorkOnly)}>{staleFilteredCount > 0 ? t('待更新 ({count} 句)', { count: staleFilteredCount }) : t('只看未合成 / 已修改')}</button>
+        {needsWorkOnly && filtered.length > 0 && staleFilteredCount > 0 && (
+          <button type="button" className="lv-primary" disabled={busy || readOnly} onClick={() => void resynthFilteredStale()}>
+            {t('批量重合成当前筛选的 {count} 句', { count: filtered.filter(p => !isUnspokenRow(p) && rowAudio(p, plan).audio !== 'ready').length || staleFilteredCount })}
+          </button>
+        )}
         {markedCount > 0 && plan?.status === 'ok' && <button type="button" className="lv-primary" disabled={busy || Boolean(retakeBlock && hasAnyRetakeable)} onClick={() => void retakeMarked()}>{t('重做已标记句 ({count})', { count: markedCount })}</button>}
         <input aria-label={t("搜索台词")} value={search} onChange={e=>setSearch(e.target.value)} placeholder={t("搜索台词")}/><button aria-pressed={selecting} onClick={()=>{setSelecting(!selecting);setSelection(new Set())}}>{t("批量选择")}</button>
       </div>
@@ -1038,6 +1114,8 @@ export function ScriptList({ chapter, roles, draft, setDraft, restoreDraft, stal
       onPreviewTake={previewTake}
       onActivateTake={activateTakeChoice}
       onDeleteTake={deleteTakeChoice}
+      onSwitchHistoryVoice={switchHistoryVoice}
+      checkHistoryVoiceUsable={checkHistoryVoiceUsable}
       takeBusyId={takeBusyId}
       onAiRefine={part => openAiRefine(part.sourceIds ?? [part.id])}
       fragments={activeFragments}
@@ -1049,7 +1127,8 @@ export function ScriptList({ chapter, roles, draft, setDraft, restoreDraft, stal
     />
   </div> : <div className="lv-script-center">{filtersBar}{rowsList}</div>
   return <section className="lv-editor" aria-label={t("角色与台词")}>
-    <div className="lv-heading"><small>{(chapter.media?.length || synthGroups(chapter, shownDraft, roles, mode).length)}{" " + t("段 · 按当前模式：")}{mode === 'multi' ? t('多角色演绎') : t('单人朗读')} · {draft ? t('修改尚未保存') : t(wideLayout ? '点击任意一句，在右侧精修' : '点击「调整」编辑配音')}{plan?.status === 'ok' ? t(" · 已合成 {v1} / {v2} 段", { v1: groups.filter(part => !isUnspokenRow(part) && rowAudio(part, plan).audio === 'ready' && !rowChanged(part, usingLines ? state.lines : state.annotations, usingLines ? chapter.editorial?.lines : chapter.editorial?.annotations)).length, v2: groups.filter(part => !isUnspokenRow(part)).length }) : ''}</small>
+    {forceReadOnly && readOnlyReason && <p className="lv-studio-hint" role="status">{readOnlyReason}</p>}
+    <div className="lv-heading"><small>{synthGroups(chapter, shownDraft, roles, mode).length}{" " + t("段 · 按当前模式：")}{mode === 'multi' ? t('多角色演绎') : t('单人朗读')}{chapter.media?.length ? t(" · 当前音轨 {n} 段", { n: chapter.media.length }) : ''} · {draft ? t('修改尚未保存') : t(wideLayout ? '点击任意一句，在右侧精修' : '点击「调整」编辑配音')}{planStale ? t(" · 正在重新核算…") : plan?.status === 'ok' ? t(" · 已合成 {v1} / {v2} 段", { v1: groups.filter(part => !isUnspokenRow(part) && rowAudio(part, plan).audio === 'ready' && !rowChanged(part, usingLines ? state.lines : state.annotations, usingLines ? chapter.editorial?.lines : chapter.editorial?.annotations)).length, v2: groups.filter(part => !isUnspokenRow(part)).length }) : ''}</small>
       {engine === 'edge' && mode === 'multi' && <small>{edgeDeliveryNote('multi')}</small>}
       <div className="lv-inline">
         {mode === 'multi' && usingLines && activeLinesList.length > 0 && (
@@ -1112,6 +1191,7 @@ export function ScriptList({ chapter, roles, draft, setDraft, restoreDraft, stal
         synthQuotaBlocked={hasKnownSynthQuotaBlock(keyInfo)}
         packHref={keyInfo?.capabilities?.features?.pack !== false ? (packPage || keyInfo?.packPage || '') : ''}
         onPreparePack={onPreparePack}
+        voiceRevisionOutdated={isRoleVoiceRevisionOutdated(chapter, picking, targetEff)}
         close={() => setPicking(null)}
         player={player}
         notify={notify}

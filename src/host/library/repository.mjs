@@ -45,7 +45,7 @@ const jobsOrder = `ORDER BY CASE j.state WHEN 'running' THEN 0 WHEN 'paused' THE
   CASE WHEN j.state='queued' THEN j.priority END DESC,
   CASE WHEN j.state='queued' THEN j.created END, CASE WHEN j.state='queued' THEN j.rowid END,
   j.created DESC,j.rowid DESC`
-const header = `SELECT c.id,c.book,c.rev,c.title,c.playback,c.playback_rev playbackRev,b.roles_rev rolesRev,b.voice_rule voiceRule,b.title bookTitle,
+const header = `SELECT c.id,c.book,c.rev,c.title,c.playback,c.playback_rev playbackRev,c.accepted_plan_sig acceptedPlanSig,c.accepted_job_id acceptedJobId,c.voice_dirty voiceDirty,b.roles_rev rolesRev,b.voice_rule voiceRule,b.title bookTitle,
   b.default_engine bookDefaultEngine,b.editorial_provider bookEditorialProvider,
   EXISTS(SELECT 1 FROM chat_readings WHERE book=b.id) isSnippet,
   json_extract(c.editorial,'$.resultJob') editorialResultJob,
@@ -58,17 +58,17 @@ async function backupBeforeMigrate(root) {
   const inspect = new DatabaseSync(dbPath, { readOnly: true })
   try {
     const version = inspect.prepare('PRAGMA user_version').get().user_version
-    if (version > 22) throw new Error('LIBRARY_VERSION_UNSUPPORTED')
-    if (!version || version === 22) return null
+    if (version > 24) throw new Error('LIBRARY_VERSION_UNSUPPORTED')
+    if (!version || version === 24) return null
     const stamp = new Date().toISOString().replace(/[-:]/gu, '').replace(/\.\d+Z$/u, 'Z')
-    const dir = join(root, 'backups', 'pre-migrate', 'v' + version + '-to-v22-' + stamp + '-' + randomUUID())
+    const dir = join(root, 'backups', 'pre-migrate', 'v' + version + '-to-v24-' + stamp + '-' + randomUUID())
     await mkdir(dir, { recursive: true, mode: 0o700 })
     const dest = join(dir, 'library.sqlite')
     await backup(inspect, dest)
     const hash = createHash('sha256')
     for await (const chunk of createReadStream(dest)) hash.update(chunk)
     const manifest = {
-      from: version, to: 22, created: stamp,
+      from: version, to: 24, created: stamp,
       bytes: (await stat(dest)).size, sha256: hash.digest('hex'),
     }
     await writeFile(join(dir, 'manifest.json'), JSON.stringify(manifest, null, 2))
@@ -232,8 +232,24 @@ export async function openLibrary(root, { audioLimit: initialAudioLimit = AUDIO_
       (SELECT coalesce(sum(a.bytes),0) FROM audio a JOIN chapters c ON c.id=a.chapter WHERE c.book=b.id) audioBytes
       FROM books b WHERE NOT EXISTS(SELECT 1 FROM chat_readings WHERE book=b.id)
       AND b.title LIKE ? ESCAPE '\\' ORDER BY created DESC,id LIMIT 40 OFFSET ?`, titlePattern(q), offset),
-    chapters: (book, offset = 0, q = '') => all(`SELECT id,ordinal,title,rev,characters,
+    chapters: async (book, offset = 0, q = '') => {
+      const rows = await all(`SELECT id,ordinal,title,rev,characters,
+      voice_dirty voiceDirty, accepted_plan_sig acceptedPlanSig, accepted_job_id acceptedJobId,
       EXISTS(SELECT 1 FROM audio WHERE chapter=chapters.id) hasAudio,
+      EXISTS(SELECT 1 FROM jobs j WHERE j.chapter=chapters.id AND j.rev=chapters.rev AND j.state='completed' AND json_extract(j.spec,'$.purpose')='generate'
+        AND json_extract(j.spec,'$.only') IS NULL
+        AND coalesce(json_array_length(j.spec,'$.ranges'), 0) = 0
+        AND coalesce(json_array_length(j.spec,'$.partIds'), 0) = 0
+        AND coalesce(json_extract(j.spec,'$.retake'), 0) = 0
+        AND coalesce(json_array_length(j.progress,'$.ranges'), 0) = 0
+        AND coalesce(json_array_length(j.progress,'$.partIds'), 0) = 0) hasCurrentComplete,
+      EXISTS(SELECT 1 FROM jobs j WHERE j.chapter=chapters.id AND j.state='completed' AND json_extract(j.spec,'$.purpose')='generate'
+        AND json_extract(j.spec,'$.only') IS NULL
+        AND coalesce(json_array_length(j.spec,'$.ranges'), 0) = 0
+        AND coalesce(json_array_length(j.spec,'$.partIds'), 0) = 0
+        AND coalesce(json_extract(j.spec,'$.retake'), 0) = 0
+        AND coalesce(json_array_length(j.progress,'$.ranges'), 0) = 0
+        AND coalesce(json_array_length(j.progress,'$.partIds'), 0) = 0) hasAnyComplete,
       (SELECT j.state FROM jobs j WHERE j.chapter=chapters.id AND j.rev=chapters.rev
         ORDER BY CASE j.state WHEN 'running' THEN 0 WHEN 'queued' THEN 1 WHEN 'paused' THEN 2 ELSE 3 END,
           CASE WHEN j.state='queued' THEN j.priority END DESC, j.created DESC,j.rowid DESC LIMIT 1) jobState,
@@ -246,7 +262,24 @@ export async function openLibrary(root, { audioLimit: initialAudioLimit = AUDIO_
       (SELECT json_extract(j.progress,'$.autoResume') FROM jobs j WHERE j.chapter=chapters.id AND j.rev=chapters.rev
         ORDER BY CASE j.state WHEN 'running' THEN 0 WHEN 'queued' THEN 1 WHEN 'paused' THEN 2 ELSE 3 END,
           CASE WHEN j.state='queued' THEN j.priority END DESC, j.created DESC,j.rowid DESC LIMIT 1) jobAutoResume
-      FROM chapters WHERE book=? AND title LIKE ? ESCAPE '\\' ORDER BY ordinal LIMIT 80 OFFSET ?`, book, titlePattern(q), offset),
+      FROM chapters WHERE book=? AND title LIKE ? ESCAPE '\\' ORDER BY ordinal LIMIT 80 OFFSET ?`, book, titlePattern(q), offset)
+      return rows.map(row => {
+        const audioStatus = !row.hasAudio
+          ? 'none'
+          : !row.hasAnyComplete
+            ? 'partial'
+            : (row.hasCurrentComplete && !row.voiceDirty)
+              ? 'ready'
+              : row.acceptedPlanSig
+                ? 'accepted'
+                : 'stale'
+        return {
+          ...row,
+          voiceDirty: Boolean(row.voiceDirty),
+          audioStatus,
+        }
+      })
+    },
     async chapterIds(book) {
       if (typeof book !== 'string' || !book) throw new Error('INVALID_INPUT')
       const [rows, total] = await execute([
@@ -347,10 +380,14 @@ export async function openLibrary(root, { audioLimit: initialAudioLimit = AUDIO_
       return this.chapter(id)
     },
     async saveChapter(id, expected, { title, text, editorial, baseEditorialResultJob }) {
+      const current = await get('SELECT text FROM chapters WHERE id=?', id)
+      const textChanged = Boolean(current && current.text !== text)
       const guard = baseEditorialResultJob === undefined ? '' : " AND json_extract(editorial,'$.resultJob') IS ?"
       const args = [title, text, text, json(editorial), id, expected]
       if (guard) args.push(baseEditorialResultJob)
-      await tx([sql('UPDATE chapters SET rev=rev+1,title=?,text=?,characters=length(?),editorial=? WHERE id=? AND rev=?' + guard, args, 'run', 1)])
+      const stmts = [sql('UPDATE chapters SET rev=rev+1,title=?,text=?,characters=length(?),editorial=? WHERE id=? AND rev=?' + guard, args, 'run', 1)]
+      if (textChanged) stmts.push(sql('DELETE FROM chapter_script_versions WHERE chapter=?', [id]))
+      await tx(stmts)
       return this.chapter(id)
     },
     async publishEditorial(id, rev, editorial, { bumpRev = false, job = null } = {}) {
@@ -384,6 +421,16 @@ export async function openLibrary(root, { audioLimit: initialAudioLimit = AUDIO_
     },
     mergeCloudRoles: (book, characters) => command('mergeCloudRoles', { book, characters }, true),
     mergeRolesPair: (book, sourceId, targetId) => command('mergeRolesPair', { book, sourceId, targetId }, true),
+    saveScriptVersionCandidate: args => command('saveScriptVersionCandidate', args, true),
+    getScriptVersionSlot: args => command('getScriptVersionSlot', args, 'read'),
+    deleteScriptVersionSlot: args => command('deleteScriptVersionSlot', args, true),
+    adoptScriptVersionCandidate: args => command('adoptScriptVersionCandidate', args, true),
+    restorePreviousScriptVersion: args => command('restorePreviousScriptVersion', args, true),
+    pinChapterPlayback: args => command('pinChapterPlayback', args, true),
+    async saveRoleBook(args) {
+      const result = await command('saveRoleBook', args, true, args.receipt)
+      return args.receipt ? result.result : result
+    },
     async job(id) { return unpack(await get('SELECT * FROM jobs WHERE id=?', id)) },
     async jobs(session) {
       return (session ? await all(jobProjection + ' WHERE session=? ORDER BY j.created DESC LIMIT 60', session)
@@ -572,6 +619,20 @@ export async function openLibrary(root, { audioLimit: initialAudioLimit = AUDIO_
       if (state === 'paused' && progress.error === 'AUDIO_LIMIT' && !retake) {
         await tx([sql(update, params),
           sql("UPDATE jobs SET state='paused',progress=json_set(progress,'$.error',?) WHERE state='queued' AND json_extract(spec,'$.purpose')='generate'", [progress.error])])
+      } else if (state === 'completed') {
+        await tx([
+          sql(update, params),
+          sql(`UPDATE chapters SET voice_dirty=0, accepted_plan_sig=NULL, accepted_job_id=NULL
+            WHERE id=(SELECT chapter FROM jobs WHERE id=?
+              AND json_extract(spec,'$.purpose')='generate'
+              AND json_extract(spec,'$.only') IS NULL
+              AND coalesce(json_array_length(spec,'$.ranges'), 0) = 0
+              AND coalesce(json_array_length(spec,'$.partIds'), 0) = 0
+              AND coalesce(json_extract(spec,'$.retake'), 0) = 0
+              AND coalesce(json_array_length(progress,'$.ranges'), 0) = 0
+              AND coalesce(json_array_length(progress,'$.partIds'), 0) = 0)
+            AND rev=(SELECT rev FROM jobs WHERE id=?)`, [id, id]),
+        ])
       } else await run(update, ...params)
     },
     // Writes progress only while the job is still in the state the caller read.
@@ -615,7 +676,13 @@ export async function openLibrary(root, { audioLimit: initialAudioLimit = AUDIO_
     takeAudio: (chapter, takeId) => get('SELECT id,rate,channels,bytes,pcm,codec,frames,trim_start AS trimStart,write_id AS writeId,engine FROM audio_takes WHERE chapter=? AND id=?', chapter, takeId),
     listTakes: ({ chapter, key }) => command('listTakes', { chapter, key }, 'read'),
     takeCounts: chapter => command('takeCounts', { chapter }, 'read'),
-    archiveAndPutAudio: (chapter, rev, key, audio, { writeId = null, maxArchive = 3 } = {}) => command('archiveAndPutAudio', { chapter, rev, key, audio, writeId, maxArchive }, true),
+    listPartAudioHistory: ({ chapter, partId, currentKey = null }) => command('listPartAudioHistory', { chapter, partId, currentKey }, 'read'),
+    setChapterVoiceDirty: args => command('setChapterVoiceDirty', args, true),
+    markRoleRefreshDirty: args => command('markRoleRefreshDirty', args, true),
+    acceptChapterAudio: args => command('acceptChapterAudio', args, true),
+    applyCachedCompletedJob: args => command('applyCachedCompletedJob', args, true),
+    syncLaivoxVoiceRevisions: args => command('syncLaivoxVoiceRevisions', args, true),
+    archiveAndPutAudio: (chapter, rev, key, audio, { writeId = null, maxArchive = 3, partMeta = null } = {}) => command('archiveAndPutAudio', { chapter, rev, key, audio, writeId, maxArchive, partMeta }, true),
     activateTake: ({ chapter, key, takeId, expectedRev }) => command('activateTake', { chapter, key, takeId, expectedRev }, true),
     deleteTake: ({ chapter, key, takeId }) => command('deleteTake', { chapter, key, takeId }, true),
     listQuickTakes: (args = {}) => command('listQuickTakes', args, 'read'),
@@ -659,7 +726,7 @@ export async function openLibrary(root, { audioLimit: initialAudioLimit = AUDIO_
     // removed only when the new one fits the budget and the chapter is unchanged,
     // in the same transaction, so a refused retake keeps the audio the user had.
     // The usage triggers only count inserts and deletes, hence delete + insert.
-    async putAudio(chapter, rev, key, audio, { replace = false, writeId = null } = {}) {
+    async putAudio(chapter, rev, key, audio, { replace = false, writeId = null, partMeta = null } = {}) {
       const codec = audio.codec === 'mp3' || audio.codec === 'wav' ? audio.codec : 'pcm'
       const payload = codec === 'pcm' ? audio.data : (audio.payload ?? audio.data)
       if (!payload?.length || !Number.isInteger(audio.rate) || !Number.isInteger(audio.channels)) throw new Error('INVALID_INPUT')
@@ -685,6 +752,9 @@ export async function openLibrary(root, { audioLimit: initialAudioLimit = AUDIO_
       if (!changes && !(await this.audioInfo(chapter, key))) {
         if ((await this.chapter(chapter)).rev !== rev) throw new Error('VERSION_CONFLICT')
         throw new Error('AUDIO_LIMIT')
+      }
+      if (partMeta && typeof partMeta === 'object') {
+        await command('writePartAudioIndex', { chapter, key, partMeta, engine }, true).catch(() => {})
       }
     },
     async space() { return command('space') },

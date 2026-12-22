@@ -28,6 +28,49 @@ export function decideListen({ chapter, playerJob, start, offset = 0, mode }) {
   return { type: 'steer', id: active.id, n: n >= 0 ? n : null, start, end: n >= 0 ? parts[n].end : null, scope }
 }
 
+// 纯播放寻址决策：只要章节存在任何已就绪音频段，绝不隐式返回 `start` 触发收费制作。
+export function decidePlaybackSeek(chapter, start) {
+  const media = Array.isArray(chapter?.media) ? chapter.media : []
+  const readyIndices = []
+  for (let i = 0; i < media.length; i++) {
+    if (media[i]?.ready) readyIndices.push(i)
+  }
+  if (!readyIndices.length) {
+    const op = chapter?.operation
+    const hasActive = Boolean(op && (op.purpose ?? 'generate') === 'generate' && ACTIVE.includes(op.state))
+    return hasActive ? { type: 'wait_active', start } : { type: 'need_confirm', start }
+  }
+  const direct = media.findIndex(part => Number.isFinite(part?.end) && part.end > start)
+  if (direct >= 0 && media[direct]?.ready) {
+    return { type: 'play', n: direct, exact: true }
+  }
+  // 命中缺口时落到最近的已就绪段，绝不跳去启动制作任务。
+  let best = readyIndices[0]
+  let bestDist = Infinity
+  for (const idx of readyIndices) {
+    const dist = Math.abs((media[idx].start ?? 0) - (start ?? 0))
+    if (dist < bestDist) {
+      bestDist = dist
+      best = idx
+    }
+  }
+  return { type: 'play', n: best, exact: false }
+}
+
+// 制作进度块交互决策：严格绑定指定 operation.id，不被旧音轨截获。
+export function decideLiveBlockAction(operation, block) {
+  if (!operation?.id || !block || block.state === 'removed') return { type: 'noop' }
+  const start = Number.isSafeInteger(block.start) ? block.start : 0
+  const end = start + (Number.isSafeInteger(block.chars) && block.chars > 0 ? block.chars : 1)
+  if (block.state === 'failed' || block.state === 'error') {
+    return { type: 'retry_explicit', operationId: operation.id, start, end }
+  }
+  if (block.state === 'ready') {
+    return { type: 'audition', operationId: operation.id, start, end }
+  }
+  return { type: 'prioritize', operationId: operation.id, start, end }
+}
+
 export async function runFollowListen(ctx, decision, chapterId, start, offset, order) {
   if (!decision || ctx.isStale(order, chapterId)) return
   if (decision.type === 'play') {

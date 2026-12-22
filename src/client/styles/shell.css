@@ -27,7 +27,9 @@
 .lv-rail-list button[aria-current=true] { background:var(--lv-surface-2); font-weight:600; }
 .lv-rail-list button>span:nth-child(2) { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
 .lv-chapter-dot { width:7px; height:7px; border:1.5px solid var(--lv-line-strong); border-radius:50%; }
-.lv-chapter-dot[data-state=可收听] { border-color:var(--lv-ok); background:var(--lv-ok); }
+.lv-chapter-dot[data-state=可收听], .lv-chapter-dot[data-state=已就绪] { border-color:var(--lv-ok); background:var(--lv-ok); }
+.lv-chapter-dot[data-state=待更新] { border-color:var(--lv-warn); background:var(--lv-warn); }
+.lv-chapter-dot[data-state=部分完成] { border-color:var(--lv-warn); background:var(--lv-warn-soft); }
 .lv-chapter-dot[data-state=合成中] { border-color:var(--lv-accent); background:var(--lv-accent); animation:lv-dot-pulse 1.4s ease-in-out infinite; }
 .lv-chapter-dot[data-state=已暂停] { border-color:var(--lv-warn); background:var(--lv-warn-soft); }
 .lv-chapter-dot[data-state=失败] { border-color:var(--lv-danger); background:var(--lv-danger); }

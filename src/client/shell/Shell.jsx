@@ -124,8 +124,12 @@ export function Shell({ player, navigation, memory, isPanelActive, useSessions, 
   const [quickPreset, setQuickPreset] = useState(null)
   const [studioFocus, setStudioFocus] = useState(null)
   const openNotes = target => { setNotesTarget(target); scene.openSheet('notes') }
-  function openLineInStudio(partId) {
-    setStudioFocus({ token: Date.now(), partId })
+  function openLineInStudio(target) {
+    if (target && typeof target === 'object') {
+      setStudioFocus({ token: Date.now(), partId: target.lineId ?? target.partId ?? null, anchor: target })
+    } else {
+      setStudioFocus({ token: Date.now(), partId: target })
+    }
     scene.setStudioTab('script')
     if (scene.scene !== 'studio') scene.setScene('studio', { keepStudioTab: true })
   }
@@ -307,7 +311,8 @@ export function Shell({ player, navigation, memory, isPanelActive, useSessions, 
         if (scene.sheet) closePanel()
         return
       }
-      if (!await guardLeave()) return
+      const sameChapterToggle = ['studio', 'listen'].includes(scene.scene) && ['studio', 'listen'].includes(value) && Boolean(w.chapter?.id)
+      if (!sameChapterToggle && !await guardLeave()) return
       if (scene.sheet || w.panel) {
         const hadSettings = scene.sheet === 'settings' || Boolean(w.panel)
         w.setPanel(null); scene.closeSheet(); setTheme(null); setSkin(null)
@@ -318,6 +323,13 @@ export function Shell({ player, navigation, memory, isPanelActive, useSessions, 
       if (w.dialog?.kind === 'plan') w.answer(null)
       if (value === 'library') exitShelfDetail()
       scene.setScene(value)
+      if (value === 'listen' && w.chapter?.id) {
+        w.wakePoll?.({ fast: true })
+        const snap = player.getSnapshot()
+        if (snap.pendingSwap && !['playing', 'buffering'].includes(snap.phase)) {
+          player.applyPendingSwapNow?.()
+        }
+      }
     })()
   }
   function selectLibraryTab(value) {
@@ -413,7 +425,10 @@ export function Shell({ player, navigation, memory, isPanelActive, useSessions, 
     const snapshot = player.getSnapshot()
     const part = snapshot.segments[n]
     if (!part) return
-    if (!part.ready) { void w.listenFrom(part.start); return }
+    if (!part.ready) {
+      w.flashNotice?.(deferText(() => t('此段尚未合成')))
+      return
+    }
     w.clearListen()
     player.seek(n)
   }
@@ -471,7 +486,7 @@ export function Shell({ player, navigation, memory, isPanelActive, useSessions, 
       selectingAll.current = abort
       void w.selectBook(shelfBookId, abort.signal)
     }} recastSelected={recastSelected}
-    generateBatch={() => void w.generate('generate', true, '', { batchBook: shelfBookId })} disabled={busy}
+    generateBatch={() => void w.generate('generate', true, '', { batchBook: shelfBookId })} generateStaleBatch={w.generateStaleBatch} disabled={busy}
     append={() => nav({ new: true, book: shelfBook.id, bookTitle: shelfBook.title })}
     exportState={w.exportState} exportFormat={w.exportFormat} setExportFormat={w.setExportFormat}
     exportBook={w.exportBook} cancelExport={w.cancelExport} confirmAudioDownload={downloadDisclaimer.requestDownload} openBookNotes={openNotes} openPresets={() => scene.openSheet('presets')} unmappedEngines={unmappedEngines} onArchiveImported={res => { const unmapped = res?.unmappedEngines ?? []; setUnmappedEngines(unmapped); w.refreshShelf?.(); if (res?.firstChapterId && !unmapped.length) void nav({ chapter: res.firstChapterId }) }} openSettings={focus => scene.openSheet('settings', focus)} options={options} engines={w.engines} notify={notify} renameBook={async (id, title) => {
@@ -548,6 +563,70 @@ export function Shell({ player, navigation, memory, isPanelActive, useSessions, 
       <div className="lv-scene-room">
         {w.error && !scene.sheet && scene.sheet !== 'settings' && <div className="lv-inline lv-error" role="alert">{w.error}{w.memory.activeId && !w.creationSaved && <button onClick={()=>w.reloadChapter().then(w.clearError).catch(w.errors)}>{t("重新加载")}</button>}</div>}
         {blockedActions()}
+        {w.voiceImpactPrompt && (
+          <div className="lv-voice-impact-bar" role="status" aria-live="polite">
+            <span className="lv-voice-impact-text">
+              {w.voiceImpactPrompt.currentChapterDone
+                ? t('已开始更新本章 · 本书另有 {others} 章待更新', { others: w.voiceImpactPrompt.otherChaptersCount })
+                : w.voiceImpactPrompt.canInstantSwitch
+                ? t('已更新「{names}」音色 · 本章所需音轨已在缓存中（0 字）', { names: w.voiceImpactPrompt.changedRoleNames.join('、') })
+                : w.voiceImpactPrompt.currentChapterLines != null
+                  ? (w.voiceImpactPrompt.otherChaptersCount > 0
+                    ? t('已更新「{names}」音色 · 影响本章 {lines} 句（其余 {reused} 句复用缓存）及本书其他 {others} 章', {
+                      names: w.voiceImpactPrompt.changedRoleNames.join('、'),
+                      lines: w.voiceImpactPrompt.currentChapterLines,
+                      reused: w.voiceImpactPrompt.currentChapterReused ?? 0,
+                      others: w.voiceImpactPrompt.otherChaptersCount,
+                    })
+                    : t('已更新「{names}」音色 · 影响本章 {lines} 句（其余 {reused} 句复用缓存）', {
+                      names: w.voiceImpactPrompt.changedRoleNames.join('、'),
+                      lines: w.voiceImpactPrompt.currentChapterLines,
+                      reused: w.voiceImpactPrompt.currentChapterReused ?? 0,
+                    }))
+                  : t('已更新「{names}」音色 · 已标记受影响章节待更新', { names: w.voiceImpactPrompt.changedRoleNames.join('、') })}
+            </span>
+            <div className="lv-inline">
+              {!w.voiceImpactPrompt.currentChapterDone && (w.voiceImpactPrompt.audioReadyUnheard ? (
+                <button type="button" className="lv-primary" disabled={busy} onClick={() => void w.switchToReadyVoiceAudio?.(w.voiceImpactPrompt.updatingJobId, { autoplay: true })}>
+                  {t('新版音频已就绪 · 立即收听')}
+                </button>
+              ) : w.voiceImpactPrompt.canInstantSwitch ? (
+                <button type="button" className="lv-primary" disabled={busy} onClick={() => void w.applyCachedPlan?.({
+                  engine: w.voiceImpactPrompt.planEngine,
+                  mode: w.voiceImpactPrompt.planMode,
+                  expectedPlanSig: w.voiceImpactPrompt.planSig,
+                })}>
+                  {t('立即应用已缓存音轨（0 字）')}
+                </button>
+              ) : (w.voiceImpactPrompt.currentChapterLines == null || w.voiceImpactPrompt.currentChapterLines > 0) && (
+                <button type="button" className="lv-primary" disabled={busy || w.voiceImpactPrompt.updating} onClick={() => void w.generate('generate', false, '', {
+                  ...(w.voiceImpactPrompt.planEngine ? { engine: w.voiceImpactPrompt.planEngine } : {}),
+                  ...(w.voiceImpactPrompt.planMode ? { mode: w.voiceImpactPrompt.planMode } : {}),
+                  ...(w.voiceImpactPrompt.planProvider ? { editorialProvider: w.voiceImpactPrompt.planProvider } : {}),
+                  voiceUpdateOnly: true,
+                  ...(w.voiceImpactPrompt.impactSig ? { expectedImpactSig: w.voiceImpactPrompt.impactSig } : {}),
+                  ...(Array.isArray(w.voiceImpactPrompt.missingKeys) ? { expectedMissingKeys: w.voiceImpactPrompt.missingKeys } : {}),
+                  ...(Number.isFinite(w.voiceImpactPrompt.currentChapterLines) ? { expectedMissingCount: w.voiceImpactPrompt.currentChapterLines } : {}),
+                  ...(Number.isFinite(w.voiceImpactPrompt.currentChapterChars) ? { expectedMissingChars: w.voiceImpactPrompt.currentChapterChars } : {}),
+                })}>
+                  {w.voiceImpactPrompt.updating
+                    ? t('正在更新本章…')
+                    : w.voiceImpactPrompt.currentChapterLines != null
+                      ? t('仅更新本章 {count} 句', { count: w.voiceImpactPrompt.currentChapterLines })
+                      : t('更新本章音频')}
+                </button>
+              ))}
+              {w.voiceImpactPrompt.otherChaptersCount > 0 && (
+                <button type="button" disabled={busy} onClick={() => void w.generateStaleBatch?.(w.voiceImpactPrompt.bookId)}>
+                  {t('批量更新全书 {count} 章', { count: w.voiceImpactPrompt.otherChaptersCount })}
+                </button>
+              )}
+              <button type="button" className="lv-subtle" onClick={() => w.dismissVoiceImpact?.()}>
+                {t('忽略')}
+              </button>
+            </div>
+          </div>
+        )}
         <AnnouncementBanner
           announcements={announcements}
           hasOtherBanner={Boolean((w.error && !scene.sheet && scene.sheet !== 'settings') || w.blocked)}
@@ -555,7 +634,7 @@ export function Shell({ player, navigation, memory, isPanelActive, useSessions, 
         />
         {scene.scene==='quick' && <QuickStudioScene w={w} books={books.value} openSettings={focus=>scene.openSheet('settings', focus)} openVoices={()=>chooseScene('voices')} onOpenChapter={id=>nav({chapter:id})} preset={quickPreset} confirmAudioDownload={downloadDisclaimer.requestDownload}/>}
         {scene.scene==='voices' && <VoiceLibraryScene w={w} openSettings={focus=>scene.openSheet('settings', focus)} onTryQuick={openQuickWithVoice}/>}
-        {scene.scene==='listen' && <StageScene w={w} player={player} immersive={scene.immersive} setImmersive={scene.setImmersive} navigate={id=>nav({chapter:id})} listenFrom={w.listenFrom} create={()=>nav({new:true})} openImport={()=>{ if (!uploading) fileInput.current.click() }} books={books.value?.books} openBook={id=>nav({book:id})} openLibrary={()=>chooseScene('library')} openStudio={() => chooseScene('studio')} openGuide={() => scene.openSheet('settings', 'guide')} openNotes={openNotes} openLineInStudio={openLineInStudio} instantConfirm={instantConfirm} uploading={uploading} uploadState={uploadState} cancelUpload={() => importing.current?.abort()} onConfirmInstant={()=>{setInstantConfirm(null);void w.generate('generate',false,'',{mode:'reading',listen:true})}} onInstantEdge={()=>{setInstantConfirm(null);void w.generate('generate',false,'',{engine:'edge',mode:'reading',clean:false,listen:true})}} onConnectLaivox={()=>{setInstantConfirm(null);scene.openSheet('settings','laivox')}} onDismissInstant={()=>setInstantConfirm(null)}/>}
+        {scene.scene==='listen' && <StageScene w={w} player={player} immersive={scene.immersive} setImmersive={scene.setImmersive} navigate={id=>nav({chapter:id})} listenFrom={w.listenFrom} seekPlayback={w.seekPlayback} interactLiveBlock={w.interactLiveBlock} onRetryPart={w.retryFailedPart} auditionOperationId={w.auditionOperationId} onExitAudition={w.exitOperationAudition} create={()=>nav({new:true})} openImport={()=>{ if (!uploading) fileInput.current.click() }} books={books.value?.books} openBook={id=>nav({book:id})} openLibrary={()=>chooseScene('library')} openStudio={() => chooseScene('studio')} hasUnsavedStudioDraft={Boolean(w.scriptDraft || Object.keys(w.draft).length > 0)} openGuide={() => scene.openSheet('settings', 'guide')} openNotes={openNotes} openLineInStudio={openLineInStudio} instantConfirm={instantConfirm} uploading={uploading} uploadState={uploadState} cancelUpload={() => importing.current?.abort()} onConfirmInstant={()=>{setInstantConfirm(null);void w.generate('generate',false,'',{mode:'reading',listen:true})}} onInstantEdge={()=>{setInstantConfirm(null);void w.generate('generate',false,'',{engine:'edge',mode:'reading',clean:false,listen:true})}} onConnectLaivox={()=>{setInstantConfirm(null);scene.openSheet('settings','laivox')}} onDismissInstant={()=>setInstantConfirm(null)}/>}
         {scene.scene==='studio' && <StudioScene w={w} player={player} width={width} openLexicon={() => scene.openSheet('lexicon')} openVoices={() => chooseScene('voices')} lexiconRev={lexiconRev} tab={scene.studioTab} change={scene.setStudioTab} roleData={roleData} staleScript={staleScript} saveCreation={saveCreation} saveCreationAndListen={saveCreationAndListen} cancelCreation={cancelCreation} openQueue={()=>openQueue({chapter:chapter?.id})} externalFocus={studioFocus} onExternalFocusApplied={()=>setStudioFocus(null)}/>}
         {scene.scene==='library' && <LibraryScene create={()=>nav({new:true})} creatingDisabled={busy} importFile={()=>fileInput.current.click()} uploading={uploading}
           tab={page==='import' && w.importEntry ? 'books' : scene.libraryTab} setTab={page==='import' && w.importEntry ? null : selectLibraryTab}
@@ -568,8 +647,8 @@ export function Shell({ player, navigation, memory, isPanelActive, useSessions, 
         </LibraryScene>}
       </div>
     </div>
-    {(scene.scene === 'listen' || scene.scene === 'studio') && !(scene.scene === 'studio' && w.creating) && <SaveBar w={w} save={save}/>}
-    {!(scene.scene === 'listen' && (!chapter || (!chapter.media?.length && !['queued', 'running', 'paused'].includes(chapter.operation?.state))) && !player.getSnapshot().segments.length) && <TransportDock player={player} chapter={chapter} view={view} engines={w.engines} refresh={w.refresh} listenOlder={w.listenOlder} notify={notify} listenFrom={w.listenFrom} clearListen={w.clearListen} jumpBookmark={chapter?.playback?.bookmark?jumpBookmark:null} clearAudio={chapter?.media?.some(part=>part.ready)?()=>w.clearAudio({chapter:chapter.id}):null} openNotes={openNotes} confirmAudioDownload={downloadDisclaimer.requestDownload} hideGapNotice={scene.scene === 'listen' && scene.immersive}/>}
+    {(scene.scene === 'listen' || scene.scene === 'studio') && !(scene.scene === 'studio' && w.creating) && !(scene.scene === 'studio' && ['queued', 'running'].includes(chapter?.operation?.state) && (chapter?.operation?.purpose === 'cast' || ['scripting', 'metadata', 'cleaning'].includes(chapter?.operation?.stage))) && <SaveBar w={w} save={save}/>}
+    {!(scene.scene === 'listen' && (!chapter || (!chapter.media?.length && !['queued', 'running', 'paused'].includes(chapter.operation?.state))) && !player.getSnapshot().segments.length) && <TransportDock player={player} chapter={chapter} view={view} engines={w.engines} refresh={w.refresh} listenOlder={w.listenOlder} unpinPlaybackJob={w.unpinPlaybackJob} notify={notify} listenFrom={w.listenFrom} seekPlayback={w.seekPlayback} onRetryPart={w.retryFailedPart} clearListen={w.clearListen} jumpBookmark={chapter?.playback?.bookmark?jumpBookmark:null} clearAudio={chapter?.media?.some(part=>part.ready)?()=>w.clearAudio({chapter:chapter.id}):null} openNotes={openNotes} confirmAudioDownload={downloadDisclaimer.requestDownload} hideGapNotice={scene.scene === 'listen' && scene.immersive}/>}
     <ToastRegion message={w.notice} onDismiss={w.clearNotice}/>
     {shelfOpen && width<1024 && <Overlay title={t("目录")} variant="shelf" close={()=>setShelfOpen(false)} {...appearance}>{rail}<button onClick={()=>{setShelfOpen(false);chooseScene('library')}}>{t("打开书架")}</button></Overlay>}
     {scene.sheet==='queue' && <Sheet title={t("任务")} close={closePanel}>

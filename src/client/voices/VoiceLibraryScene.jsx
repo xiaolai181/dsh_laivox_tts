@@ -315,7 +315,10 @@ const ageLabel = value => AGE_LABELS[value] ? t(AGE_LABELS[value]) : value
         <button type="button" className="lv-subtle" onClick={() => openSettings?.('custom-engines')}>
           <Icon name="Plus" size={14}/>{" " + t('添加第三方平台')}
         </button>
-        <button type="button" onClick={directory.refresh}><Icon name="RefreshCw"/>{" " + t('刷新目录')}</button>
+        <button type="button" onClick={() => {
+          directory.refresh()
+          if (engine === 'laivox') void w.refreshLaivoxVoices?.({ silent: false })
+        }}><Icon name="RefreshCw"/>{" " + t('刷新目录')}</button>
         {isCustom && (
           <button type="button" className="lv-subtle" onClick={() => openSettings?.('custom-engines')}>
             <Icon name="Settings" size={14}/>{" " + t('去设置')}

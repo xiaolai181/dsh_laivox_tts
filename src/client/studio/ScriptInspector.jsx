@@ -57,6 +57,8 @@ export function ScriptInspector({
   onPreviewTake,
   onActivateTake,
   onDeleteTake,
+  onSwitchHistoryVoice = null,
+  checkHistoryVoiceUsable = null,
   takeBusyId,
   onAiRefine,
   fragments,
@@ -341,6 +343,31 @@ export function ScriptInspector({
               <button type="button" className="lv-subtle" aria-label={t('删除版本')} disabled={Boolean(takeBusyId)} onClick={() => onDeleteTake?.(takeDrawer.key, tk.id)}><Icon name="Trash2"/></button>
             </div>
           </div>)}
+          {Array.isArray(takeDrawer.voiceHistory) && takeDrawer.voiceHistory.some(item => !item.current) && (
+            <div className="lv-take-voice-history" role="region" aria-label={t('跨音色历史录音')}>
+              <strong>{t('跨音色历史录音')}</strong>
+              {takeDrawer.voiceHistory.filter(item => !item.current).map(item => {
+                const check = checkHistoryVoiceUsable ? checkHistoryVoiceUsable(item) : { usable: Boolean(item.voiceId && item.engine), reason: '' }
+                return (
+                  <div key={item.key} className="lv-take-row">
+                    <div className="lv-take-meta">
+                      <span>{item.voiceName || item.voiceId || t('未知音色')}</span>
+                      <small>{item.engine || 'edge'}{item.codec ? ` · ${item.codec}` : ''}{item.bytes ? ` · ${formatBytes(item.bytes)}` : ''}</small>
+                      {!check.usable && check.reason && <small className="lv-muted">{check.reason}</small>}
+                    </div>
+                    <div className="lv-inline">
+                      <button type="button" className="lv-subtle" onClick={() => onPreviewTake?.(item.key)}><Icon name="Play"/>{" " + t('试听')}</button>
+                      {onSwitchHistoryVoice && (
+                        <button type="button" className="lv-subtle" disabled={!check.usable || busy} title={check.usable ? t('切回此音色') : check.reason} onClick={() => void onSwitchHistoryVoice(item)}>
+                          {t('切回此音色')}
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                )
+              })}
+            </div>
+          )}
         </>}
     </div>}
   </aside>

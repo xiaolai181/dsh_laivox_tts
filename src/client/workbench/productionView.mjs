@@ -30,15 +30,23 @@ function audioOf(chapter, engines = []) {
   const ready = parts.filter(part => part.ready).length
   const playback = chapter?.playbackJob
   if (!playback || !ready) return { has: false, complete: false, stale: false, staleReason: null, engine: null, mode: null, label: t('尚未制作'), note: '', mixSummary: [] }
-  const stale = Boolean(chapter.playbackStale)
+  const accepted = Boolean(chapter.accepted || chapter.audioDiff?.accepted)
+  const stale = !accepted && Boolean(chapter.playbackStale)
   const reason = chapter.staleReason ?? null
+  const diff = chapter.audioDiff ?? null
   const note = stale
-    ? (reason === 'text' ? t('正文已修改') : reason === 'edit' ? t('台词或音色已修改') : t('内容已修改'))
-    : ready < parts.length ? t('已生成 {v1} / {v2} 段', { v1: ready, v2: parts.length }) : ''
+    ? (diff?.canInstantSwitch
+      ? t('所需音轨已在缓存中 · 可秒切新版')
+      : Number.isInteger(diff?.missingCount) && diff.missingCount > 0
+        ? t('待重合成 {missing} 句 · {reused} 句复用缓存', { missing: diff.missingCount, reused: diff.reusedCount ?? 0 })
+        : (reason === 'text' ? t('正文已修改') : reason === 'edit' ? t('台词或音色已修改') : t('内容已修改')))
+    : accepted
+      ? t('当前播放已保留的旧音轨 · 随时可更新')
+      : ready < parts.length ? t('已生成 {v1} / {v2} 段', { v1: ready, v2: parts.length }) : ''
   const mode = playback.mode ? t(MODE_NAMES[playback.mode]) : ''
   const mixSummary = computeMixSummary(parts, playback.engine ?? null, engines)
   return {
-    has: true, complete: ready === parts.length && !playback.open, stale, staleReason: stale ? reason : null,
+    has: true, complete: ready === parts.length && !playback.open, stale, accepted, staleReason: stale ? reason : null,
     engine: playback.engine ?? null, mode: playback.mode ?? null, mixSummary,
     label: [mode, engineName(playback.engine, engines)].filter(Boolean).join(' · '), note,
   }
@@ -116,15 +124,25 @@ export function productionView(chapter, options = {}, { keyMissing = false, engi
     warnings.push(t('有角色使用了 LaiVox，请先连接 LaiVox 或为该角色更换音色'))
   }
   const recipeChanged = audio.has && hasRecipeEngineShift(chapter, mode, engine, scopedRoles, engines)
-  const explicitCloudUpgrade = mode === 'multi'
-    && audio.has && audio.mode === 'multi'
+  const targetEditorial = chapter?.bookEditorialProvider === 'laivox-cloud' ? 'laivox-cloud' : 'builtin'
+  const scriptEditorial = chapter?.editorial?.provider === 'laivox-cloud' ? 'laivox-cloud' : 'builtin'
+  const explicitProviderSwitch = mode === 'multi'
     && Boolean(chapter?.editorial?.cast)
-    && chapter?.bookEditorialProvider === 'laivox-cloud'
-    && chapter?.editorial?.provider !== 'laivox-cloud'
+    && Boolean(chapter?.bookEditorialProvider)
+    && targetEditorial !== scriptEditorial
+    ? {
+        from: scriptEditorial,
+        targetProvider: targetEditorial,
+        label: targetEditorial === 'laivox-cloud' ? t('用云端精编重编') : t('改用本地分角重编'),
+        hint: targetEditorial === 'laivox-cloud'
+          ? t('当前为本地分角剧本；重编将生成待确认候选（可先逐处对比）')
+          : t('当前为云端精编剧本；重编将生成本地分角候选（可先逐处对比）'),
+      }
+    : null
   let next
   if (active) next = job.state === 'paused'
     ? { kind: 'resume', label: t('继续制作'), hint: '', warnings }
-    : { kind: 'pause', label: t('暂停'), hint: '', warnings }
+    : { kind: 'pause', label: t('暂停制作'), hint: '', warnings }
   else if (usesLaivox && keyMissing && (engine === 'laivox' || resolvedEngines.every(e => e === 'laivox'))) {
     next = { kind: 'connect', label: t('连接 LaiVox'), hint: t('保存 API Key 后才能用 LaiVox 制作'), warnings }
   }
@@ -136,16 +154,27 @@ export function productionView(chapter, options = {}, { keyMissing = false, engi
     kind: 'start', label: t('改为{v1}', { v1: t(MODE_NAMES[mode]) }),
     hint: t('已有的音频在完成前仍可收听'), warnings,
   }
+  else if (explicitProviderSwitch) next = {
+    kind: 'recast-candidate',
+    label: explicitProviderSwitch.label,
+    hint: explicitProviderSwitch.hint,
+    targetProvider: explicitProviderSwitch.targetProvider,
+    warnings,
+  }
+  else if (audio.stale && chapter?.audioDiff?.canInstantSwitch) next = { kind: 'instant-switch', label: t('秒切新版（0 字）'), hint: t('所需音轨已在缓存中'), warnings }
+  else if (audio.stale) next = {
+    kind: 'start',
+    label: Number.isInteger(chapter?.audioDiff?.missingCount) && chapter.audioDiff.missingCount > 0
+      ? t('仅重合成 {count} 句', { count: chapter.audioDiff.missingCount })
+      : t('更新音频'),
+    hint: t('只重做受影响的段，其余复用'),
+    warnings,
+  }
   else if (recipeChanged) next = {
     kind: 'start', label: t('更新音频'),
     hint: t('仅重新合成变更角色或段落，其余自动复用'), warnings,
   }
-  else if (explicitCloudUpgrade) next = {
-    kind: 'start', label: t('用云端精编重做'),
-    hint: t('当前为本地分角剧本；重做将生成云端人物建档与演播指令'),
-    forceRecast: true, warnings,
-  }
-  else if (audio.stale) next = { kind: 'start', label: t('更新音频'), hint: t('只重做受影响的段，其余复用'), warnings }
+  else if (audio.accepted) next = { kind: 'start', label: t('更新音频'), hint: '', warnings }
   else if (!audio.complete) next = { kind: 'start', label: t('继续制作'), hint: t('只合成缺少的段'), warnings }
   else next = { kind: 'none', label: t('已是最新'), hint: '', warnings }
   const running = Boolean(job && ['queued', 'running'].includes(job.state))

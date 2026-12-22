@@ -176,17 +176,26 @@ export function PlanSheet({ dialog, answer, narratorSetting, account, engines = 
     answer(value)
   }
 
+  const incScope = plan.costPlan?.scope ?? null
+  const incNewChars = Number.isSafeInteger(incScope?.newChars) ? incScope.newChars : null
+  const incNewParts = Number.isSafeInteger(incScope?.newParts) ? incScope.newParts : null
+  const incReusedParts = Number.isSafeInteger(incScope?.reusedParts) ? incScope.reusedParts : null
   const chapterChars = !plan.batch && Number(plan.characters) > 0 ? Number(plan.characters) : 0
-  const chapterEstMins = chapterChars > 0 ? Math.max(1, Math.round(chapterChars / 250)) : 0
+  const quotedChars = incNewChars !== null ? incNewChars : chapterChars
+  const chapterEstMins = quotedChars > 0 ? Math.max(1, Math.round(quotedChars / 250)) : 0
   const scope = plan.batch ? t("{v1} 章 · {v2} 字", { v1: plan.chapters.length, v2: Number(plan.characters || 0).toLocaleString() }) : null
   const effectiveSingleEngine = !plan.batch && plan.cast === 0 && mixSummary?.byEngine?.length === 1
     ? mixSummary.byEngine[0].engine
     : options.engine
-  const synthText = mixSummary?.isMixed
-    ? t('{total} 段（按角色混用：{mix}，将分别按各平台规则计费）', { total: segments, mix: formatMixSummary(mixSummary.byEngine) })
-      + (reusable ? t('。已有音频的段会直接复用') : '')
-    : (plan.batch ? scope : t("{v1} 段", { v1: segments })) + ' · ' + planSynthesisDetail(effectiveSingleEngine, options.mode, orderedEngines.find(e => e.id === effectiveSingleEngine))
-      + (reusable ? t('。已有音频的段会直接复用') : '')
+  const synthText = (incReusedParts !== null && incReusedParts > 0 && incNewParts !== null)
+    ? (incNewParts === 0
+      ? t('缓存复用 {reused} 句 · 全部已缓存，0 字秒切新版', { reused: incReusedParts })
+      : t('缓存复用 {reused} 句 · 本次仅新合成 {next} 句（约 {chars} 字）', { reused: incReusedParts, next: incNewParts, chars: quotedChars.toLocaleString() }))
+    : mixSummary?.isMixed
+      ? t('{total} 段（按角色混用：{mix}，将分别按各平台规则计费）', { total: segments, mix: formatMixSummary(mixSummary.byEngine) })
+        + (reusable ? t('。已有音频的段会直接复用') : '')
+      : (plan.batch ? scope : t("{v1} 段", { v1: segments })) + ' · ' + planSynthesisDetail(effectiveSingleEngine, options.mode, orderedEngines.find(e => e.id === effectiveSingleEngine))
+        + (reusable ? t('。已有音频的段会直接复用') : '')
 
   const steps = []
   if (plan.clean > 0) steps.push({ key: 'clean', title: t('清洗正文'), ai: true,
@@ -202,11 +211,20 @@ export function PlanSheet({ dialog, answer, narratorSetting, account, engines = 
 
   return <div className="lv-plan-sheet" aria-busy={Boolean(dialog.pending)}>
     {dialog.text && <p className="lv-plan-note">{displayText(dialog.text)}</p>}
-    {chapterChars > 0 && plan.purpose === 'generate' && (
-      <p className="lv-plan-note lv-muted">{t('约 {chars} 字 · 预计生成约 {mins} 分钟音频（仅供参考，非最终计费承诺）', {
-        chars: chapterChars.toLocaleString(),
-        mins: chapterEstMins,
-      })}</p>
+    {quotedChars > 0 && plan.purpose === 'generate' && (
+      <p className="lv-plan-note lv-muted">{incReusedParts > 0
+        ? t('本次新合成约 {chars} 字 · 预计生成约 {mins} 分钟音频（其余 {reused} 句直接复用缓存）', {
+          chars: quotedChars.toLocaleString(),
+          mins: chapterEstMins,
+          reused: incReusedParts,
+        })
+        : t('约 {chars} 字 · 预计生成约 {mins} 分钟音频（仅供参考，非最终计费承诺）', {
+          chars: quotedChars.toLocaleString(),
+          mins: chapterEstMins,
+        })}</p>
+    )}
+    {incNewParts === 0 && incReusedParts > 0 && plan.purpose === 'generate' && (
+      <p className="lv-plan-note" role="status">{t('全部 {reused} 句均已命中本地缓存，0 字即可秒切新版音轨。', { reused: incReusedParts })}</p>
     )}
     {narratorChanged && <p className="lv-plan-note" role="status">{t('默认旁白已改为 {name}。请再确认一次后再开始。', { name: voiceName(narratorNow) })}</p>}
     {showEditorialCards && <div className="lv-editorial-pick" role="group" aria-label={t('选择编剧引擎')}>

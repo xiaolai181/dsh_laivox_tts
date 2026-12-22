@@ -14,13 +14,170 @@ import { EDITORIAL_PROVIDER_CLOUD, normalizeEditorialProvider } from '../domain/
 import { createCloudEditorialProvider } from './editorial-providers/laivox-cloud.mjs'
 
 import { NARRATOR, extractRoster, extractWindow, narrationSlice, recoverCastBatch, settleChapterGaps, EMOTIONS } from './cast.mjs'
-import { EXTRACT_SCRIPT, partsFromLines, splitOversized, uncoveredSpeakable } from '../domain/script-lines.mjs'
+import { EXTRACT_SCRIPT, computeEditorialDiffStats, enforceLockedLines, partsFromLines, splitOversized, uncoveredSpeakable, validateScriptLineRanges } from '../domain/script-lines.mjs'
 import { assertModelProviderReady, createStreamGate, MODEL_IDLE_MS, MODEL_TOTAL_MS, readModelStream } from './model-stream.mjs'
 
 export { EMOTIONS, NARRATOR } from './cast.mjs'
 
 function hash(value) {
   return createHash('sha256').update(value).digest('hex')
+}
+
+export function hashChapterText(text) {
+  return createHash('sha256').update(typeof text === 'string' ? text : '').digest('hex')
+}
+
+function sandboxRoleKey(name) {
+  return String(name ?? '').normalize('NFKC').replace(/\s+/gu, '').toLowerCase()
+}
+
+function cloneRole(role) {
+  return {
+    id: role.id,
+    name: role.name,
+    gender: role.gender ?? '',
+    age: role.age ?? '',
+    voices: role.voices ? JSON.parse(JSON.stringify(role.voices)) : {},
+    meta: role.meta ? JSON.parse(JSON.stringify(role.meta)) : null,
+  }
+}
+
+export function createCandidateRoleSandbox(initialRoles = [], savedState = null, onChange = null) {
+  const hasSaved = savedState && typeof savedState === 'object' && Array.isArray(savedState.roles)
+  const roles = (hasSaved ? savedState.roles : initialRoles).filter(Boolean).map(cloneRole)
+  if (!roles.some(r => r.id === NARRATOR.id)) roles.unshift(cloneRole(NARRATOR))
+  const roleOps = hasSaved && Array.isArray(savedState.roleOps) ? savedState.roleOps.map(op => ({ ...op })) : []
+  const tempIdMap = hasSaved && savedState.tempIdMap && typeof savedState.tempIdMap === 'object' ? { ...savedState.tempIdMap } : {}
+  let nextSeq = Number.isSafeInteger(savedState?.nextSeq) && savedState.nextSeq > 0 ? savedState.nextSeq : 1
+
+  const serialize = () => ({
+    roles: roles.map(cloneRole),
+    roleOps: roleOps.map(op => JSON.parse(JSON.stringify(op))),
+    tempIdMap: { ...tempIdMap },
+    nextSeq,
+  })
+  const notify = () => {
+    if (typeof onChange === 'function') onChange(serialize())
+  }
+  const buildLookups = () => {
+    const byCharId = {}
+    const byName = {}
+    for (const r of roles) {
+      if (r.meta?.cloudCharacterId) byCharId[r.meta.cloudCharacterId] = r.id
+      if (r.meta?.character_id) byCharId[r.meta.character_id] = r.id
+      const nk = sandboxRoleKey(r.name)
+      if (nk && !byName[nk]) byName[nk] = r.id
+      for (const alias of (Array.isArray(r.meta?.aliases) ? r.meta.aliases : [])) {
+        const ak = sandboxRoleKey(alias)
+        if (ak && !byName[ak]) byName[ak] = r.id
+      }
+    }
+    return { byCharId, byName }
+  }
+  const recordOp = (op) => {
+    const idx = roleOps.findIndex(item => item.roleId === op.roleId)
+    if (idx >= 0) roleOps[idx] = op
+    else roleOps.push(op)
+  }
+  const ensureRoleId = (rawId, nameKey) => {
+    if (rawId && tempIdMap[rawId]) return tempIdMap[rawId]
+    if (nameKey && tempIdMap['name:' + nameKey]) return tempIdMap['name:' + nameKey]
+    if (typeof rawId === 'string' && rawId.trim() && !rawId.startsWith('cloud:')) return rawId.trim()
+    const id = `cand_${nextSeq++}`
+    if (rawId) tempIdMap[rawId] = id
+    if (nameKey) tempIdMap['name:' + nameKey] = id
+    return id
+  }
+
+  return {
+    snapshot: serialize,
+    roleOps: () => roleOps.map(op => JSON.parse(JSON.stringify(op))),
+    roles: () => roles.map(cloneRole),
+    libraryProxy(realLibrary) {
+      return {
+        ...realLibrary,
+        async roles() {
+          return roles.map(cloneRole)
+        },
+        async addRoles(_book, list = []) {
+          let changed = false
+          for (const raw of Array.isArray(list) ? list : []) {
+            if (!raw || typeof raw !== 'object') continue
+            const rawName = String(raw.name ?? '').normalize('NFKC').trim().slice(0, 48)
+            if (!rawName && !raw.id) continue
+            const nk = sandboxRoleKey(rawName)
+            if (raw.id === NARRATOR.id || nk === sandboxRoleKey(NARRATOR.name)) continue
+            const existing = roles.find(r => (raw.id && r.id === raw.id) || (nk && sandboxRoleKey(r.name) === nk))
+            if (existing) {
+              if (raw.id && raw.id !== existing.id) tempIdMap[raw.id] = existing.id
+              continue
+            }
+            const id = ensureRoleId(raw.id, nk)
+            const created = {
+              id,
+              name: rawName || id,
+              gender: typeof raw.gender === 'string' ? raw.gender : '',
+              age: typeof raw.age === 'string' ? raw.age : '',
+              voices: {},
+              meta: raw.meta && typeof raw.meta === 'object' ? JSON.parse(JSON.stringify(raw.meta)) : null,
+            }
+            roles.push(created)
+            recordOp({ op: 'add', roleId: id, name: created.name, gender: created.gender, age: created.age, meta: created.meta })
+            changed = true
+          }
+          if (changed) notify()
+        },
+        async mergeCloudRoles(_book, characters = []) {
+          let changed = false
+          for (const char of Array.isArray(characters) ? characters : []) {
+            if (!char || typeof char !== 'object') continue
+            const rawName = String(char.name ?? '').normalize('NFKC').trim().slice(0, 48)
+            if (!rawName) continue
+            const nk = sandboxRoleKey(rawName)
+            if (nk === sandboxRoleKey(NARRATOR.name)) continue
+            const charId = typeof char.character_id === 'string' ? char.character_id.trim() : ''
+            const matchedId = typeof char._matchedRoleId === 'string' ? char._matchedRoleId.trim() : ''
+            const existing = roles.find(r =>
+              (matchedId && r.id === matchedId)
+              || (charId && (r.meta?.cloudCharacterId === charId || r.meta?.character_id === charId))
+              || sandboxRoleKey(r.name) === nk
+              || (Array.isArray(r.meta?.aliases) && r.meta.aliases.some(a => sandboxRoleKey(a) === nk)),
+            )
+            if (existing) {
+              const prevMeta = existing.meta && typeof existing.meta === 'object' ? { ...existing.meta } : {}
+              let dirty = false
+              if (charId && !prevMeta.cloudCharacterId) { prevMeta.cloudCharacterId = charId; dirty = true }
+              if (typeof char.personality === 'string' && char.personality.trim() && !prevMeta.personality) { prevMeta.personality = char.personality.trim().slice(0, 200); dirty = true }
+              if (dirty) {
+                existing.meta = prevMeta
+                recordOp({ op: 'update', roleId: existing.id, name: existing.name, gender: existing.gender, age: existing.age, meta: existing.meta })
+                changed = true
+              }
+              if (charId) tempIdMap['cloud:' + charId] = existing.id
+              continue
+            }
+            const id = ensureRoleId(charId ? 'cloud:' + charId : '', nk)
+            const meta = {}
+            if (charId) meta.cloudCharacterId = charId
+            if (typeof char.personality === 'string' && char.personality.trim()) meta.personality = char.personality.trim().slice(0, 200)
+            const created = {
+              id,
+              name: rawName,
+              gender: typeof char.gender === 'string' ? char.gender : '',
+              age: typeof char.age === 'string' ? char.age : '',
+              voices: {},
+              meta: Object.keys(meta).length ? meta : null,
+            }
+            roles.push(created)
+            recordOp({ op: 'add', roleId: id, name: created.name, gender: created.gender, age: created.age, meta: created.meta })
+            changed = true
+          }
+          if (changed) notify()
+          return { roles: roles.map(cloneRole), idMap: buildLookups() }
+        },
+      }
+    },
+  }
 }
 
 // Windows a job used before the batch sizes grew. A checkpoint counts finished
@@ -363,7 +520,7 @@ export function scriptSeed(previous) {
   }
 }
 
-function editorialSignature(value) {
+export function editorialSignature(value) {
   if (!value || typeof value !== 'object') return null
   const provider = normalizeEditorialProvider(value.provider)
   const removed = [...(value.removed ?? [])].filter(id => Number.isInteger(id)).sort((a, b) => a - b)
@@ -723,6 +880,20 @@ export function createEditorialService(llm, library, {
     async prepare(chapter, job, save, signal, { onCastBatch, beforeNext } = {}) {
       const { spec, progress } = job
       const saved = chapter.editorial
+      const isCandidate = Boolean(spec.candidateMode === true && (spec.clean || spec.cast))
+      const lockedSnapshot = spec.cast && spec.unlockLockedLines !== true && Array.isArray(saved?.lines)
+        ? saved.lines.filter(line => line && line.manualLocked === true).map(line => ({ ...line }))
+        : []
+      const initialBookRoles = isCandidate ? await library.roles(chapter.book) : null
+      const roleSandbox = isCandidate
+        ? createCandidateRoleSandbox(initialBookRoles ?? [], progress.candidateRolesState ?? null, state => {
+            progress.candidateRolesState = state
+          })
+        : null
+      if (roleSandbox && !progress.candidateRolesState) {
+        progress.candidateRolesState = roleSandbox.snapshot()
+      }
+      const roleLibrary = roleSandbox ? roleSandbox.libraryProxy(library) : library
       const providerId = normalizeEditorialProvider(spec.editorialProvider)
       const isCloud = providerId === EDITORIAL_PROVIDER_CLOUD
       const cloudProvider = isCloud && typeof gatewayFor === 'function'
@@ -830,8 +1001,8 @@ export function createEditorialService(llm, library, {
         progress.stageStartedAt = Date.now()
         await save()
         signal.throwIfAborted()
-        await library.addRoles(chapter.book, [NARRATOR])
-        await rememberSeed(library, chapter, progress, save)
+        await roleLibrary.addRoles(chapter.book, [NARRATOR])
+        await rememberSeed(roleLibrary, chapter, progress, save)
         if (onCastBatch && progress.cast.length) {
           await onCastBatch(partsFromLines(progress.cast.flat().sort((a, b) => a.start - b.start || a.id - b.id), chapter.text))
         }
@@ -839,7 +1010,7 @@ export function createEditorialService(llm, library, {
           if (beforeNext) await beforeNext()
           signal.throwIfAborted()
           const group = groups[index]
-          const allRoles = await library.roles(chapter.book)
+          const allRoles = await roleLibrary.roles(chapter.book)
           const pinned = new Set()
           for (const batch of progress.cast) for (const item of batch ?? []) if (item?.roleId && item.roleId !== NARRATOR.id) pinned.add(item.roleId)
           const known = [NARRATOR, ...hintRoles(allRoles, chapter.text, pinned)]
@@ -879,7 +1050,7 @@ export function createEditorialService(llm, library, {
           const priorNarration = progress.cast.flat().filter(item => item?.roleId === NARRATOR.id && item.instruct).map(item => item.instruct)
           output.items = alignNarrationInstruct(output.items, priorNarration)
           signal.throwIfAborted()
-          if (output.roles.length) await library.addRoles(chapter.book, output.roles)
+          if (output.roles.length) await roleLibrary.addRoles(chapter.book, output.roles)
           const updatedNames = new Map(names)
           for (const role of output.roles) updatedNames.set(role.id, role.name)
           const noteById = new Map(output.items.map(item => [item.id, item]))
@@ -918,7 +1089,7 @@ export function createEditorialService(llm, library, {
             checkpoint: progress,
           }, {
             llm,
-            library,
+            library: roleLibrary,
             spec,
             progress,
             save,
@@ -937,8 +1108,8 @@ export function createEditorialService(llm, library, {
           progress.stage = 'scripting'
           progress.stageStartedAt = Date.now()
           await save()
-          await library.addRoles(chapter.book, [NARRATOR])
-          const initialRoles = await library.roles(chapter.book)
+          await roleLibrary.addRoles(chapter.book, [NARRATOR])
+          const initialRoles = await roleLibrary.roles(chapter.book)
           const result = await activeScriptwriter.script({
             chapter,
             removed,
@@ -948,7 +1119,7 @@ export function createEditorialService(llm, library, {
             selection: spec.selection,
             checkpoint: progress,
           }, {
-            library,
+            library: roleLibrary,
             save,
             signal,
             beforeNext,
@@ -964,7 +1135,7 @@ export function createEditorialService(llm, library, {
             onAttempt: attempt => noteAttempt(progress, attempt),
           })
           if (!result || result.version !== 3 || !Array.isArray(result.lines)) throw new Error('MODEL_OUTPUT_INVALID')
-          if (!cloudProvider && Array.isArray(result.roles) && result.roles.length) await library.addRoles(chapter.book, result.roles)
+          if (!cloudProvider && Array.isArray(result.roles) && result.roles.length) await roleLibrary.addRoles(chapter.book, result.roles)
           const chapterLines = sourceLines(chapter.text)
           const lineOf = start => chapterLines.find(line => start >= line.start && start < line.start + line.text.length)?.id ?? 0
           scriptLines = [...result.lines]
@@ -994,7 +1165,7 @@ export function createEditorialService(llm, library, {
         progress.stageStartedAt = Date.now()
         await save()
         signal.throwIfAborted()
-        await library.addRoles(chapter.book, [NARRATOR])
+        await roleLibrary.addRoles(chapter.book, [NARRATOR])
         const prefix = done => {
           const covered = groups.slice(0, done).reduce((total, group) => total + group.length, 0)
           const notes = Object.fromEntries(progress.cast.flat().map(item => [item.id, item]))
@@ -1002,13 +1173,13 @@ export function createEditorialService(llm, library, {
             ...segment, roleId: 'narrator', emotion: 'neutral', intensity: 0, ...notes[segment.id], id: segment.id,
           }))
         }
-        await rememberSeed(library, chapter, progress, save)
+        await rememberSeed(roleLibrary, chapter, progress, save)
         if (onCastBatch && progress.cast.length) await onCastBatch(prefix(progress.cast.length))
         for (let index = progress.cast.length; index < groups.length; index++) {
           if (beforeNext) await beforeNext()
           signal.throwIfAborted()
           const group = groups[index]
-          const allRoles = await library.roles(chapter.book)
+          const allRoles = await roleLibrary.roles(chapter.book)
           const pinned = new Set()
           for (const batch of progress.cast) for (const item of batch ?? []) if (item?.roleId && item.roleId !== NARRATOR.id) pinned.add(item.roleId)
           const known = [NARRATOR, ...hintRoles(allRoles, chapter.text, pinned)]
@@ -1050,7 +1221,7 @@ export function createEditorialService(llm, library, {
           const priorNarration = progress.cast.flat().filter(item => item?.roleId === NARRATOR.id && item.instruct).map(item => item.instruct)
           output.items = alignNarrationInstruct(output.items, priorNarration)
           signal.throwIfAborted()
-          await library.addRoles(chapter.book, output.roles)
+          await roleLibrary.addRoles(chapter.book, output.roles)
           progress.cast.push(output.items)
           delete progress.aiDispatch
           await save()
@@ -1079,6 +1250,27 @@ export function createEditorialService(llm, library, {
         }
       }
       signal.throwIfAborted()
+      if (spec.cast && lockedSnapshot.length > 0 && Array.isArray(scriptLines)) {
+        const enforced = enforceLockedLines(lockedSnapshot, scriptLines, chapter.text)
+        scriptLines = enforced.lines
+        const check = validateScriptLineRanges(scriptLines, chapter.text, lockedSnapshot, removed, keptOmitted)
+        if (enforced.conflicts.length > 0 || !check.ok) {
+          const lockGaps = [
+            ...enforced.conflicts.map(c => ({ start: c.start, end: c.end, preview: c.preview || '锁定台词区间冲突', type: c.type })),
+            ...check.overlaps.map(o => ({ start: o.start, end: o.end, preview: '台词区间存在重叠或越界', type: o.type })),
+            ...check.lockViolations.map(v => ({ start: v.start, end: v.end, preview: '锁定台词未完整保留', type: v.type })),
+            ...check.uncovered,
+          ]
+          progress.gaps = lockGaps
+        } else {
+          progress.gaps = []
+        }
+        annotations = Object.fromEntries(scriptLines.map(line => [line.id, {
+          id: line.id, roleId: line.roleId, emotion: line.emotion, intensity: line.intensity,
+          ...(line.instruct ? { instruct: line.instruct } : {}),
+          ...(line.manualLocked ? { manualLocked: true } : {}),
+        }]))
+      }
       const lineCast = scriptLines ? scriptLines.length > 0 && uncoveredSpeakable(chapter.text, scriptLines, removed, keptOmitted).length === 0 && !progress.gaps?.length : null
       if (spec.clean || spec.cast) {
         const effectiveProvider = (spec.cast || spec.clean)
@@ -1098,13 +1290,35 @@ export function createEditorialService(llm, library, {
           cleaned: spec.clean || ((spec.reuse || spec.purpose === 'cast') && Boolean(saved?.cleaned || saved?.removed?.length)),
           resultJob: job.id,
         }
-        const bumpRev = (
-          spec.purpose === 'clean'
-          || spec.purpose === 'cast'
-          || (Boolean(spec.cast) && (isCloud || Boolean(saved?.cast)))
-        ) && editorialSignature(editorial) !== editorialSignature(saved)
-        await library.publishEditorial(chapter.id, job.rev, editorial, { bumpRev, job: bumpRev ? job.id : null })
-        if (bumpRev) job.rev += 1
+        if (isCandidate && roleSandbox && typeof library.saveScriptVersionCandidate === 'function') {
+          if (!progress.gaps?.length) {
+            const candidateEditorial = spec.presetId ? { ...editorial, _pendingPresetId: spec.presetId } : editorial
+            const diffStats = computeEditorialDiffStats(saved?.lines ?? [], scriptLines ?? [])
+            const baseRolesRev = Number.isSafeInteger(chapter.rolesRev) ? chapter.rolesRev : 0
+            await library.saveScriptVersionCandidate({
+              chapter: chapter.id,
+              jobId: job.id,
+              baseRev: job.rev,
+              baseRolesRev,
+              baseEditorialSig: editorialSignature(saved),
+              textSha256: hashChapterText(chapter.text),
+              provider: effectiveProvider,
+              editorial: candidateEditorial,
+              roleOps: roleSandbox.roleOps(),
+              stats: diffStats,
+            })
+            progress.candidateSaved = true
+            await save()
+          }
+        } else {
+          const bumpRev = (
+            spec.purpose === 'clean'
+            || spec.purpose === 'cast'
+            || (Boolean(spec.cast) && (isCloud || Boolean(saved?.cast)))
+          ) && editorialSignature(editorial) !== editorialSignature(saved)
+          await library.publishEditorial(chapter.id, job.rev, editorial, { bumpRev, job: bumpRev ? job.id : null })
+          if (bumpRev) job.rev += 1
+        }
       }
       if (scriptLines) return partsFromLines(scriptLines, chapter.text)
       return segments.map(segment => ({

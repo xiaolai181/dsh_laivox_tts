@@ -42,7 +42,7 @@ try {
   process.exit(0)
 }
 const version = db.prepare('PRAGMA user_version').get().user_version
-if (version > 22) {
+if (version > 24) {
   parentPort.postMessage({ error: 'LIBRARY_VERSION_UNSUPPORTED' })
   process.exit(0)
 }
@@ -356,6 +356,52 @@ if (version < 22) {
   if (!has('review_marks', 'stale')) db.exec('ALTER TABLE review_marks ADD COLUMN stale INTEGER NOT NULL DEFAULT 0')
   db.exec('PRAGMA user_version=22')
 }
+// v23: accepted old audio signatures/job pointer, zero-drift voice_dirty flag,
+// and zero-copy cross-voice part history index cleaned up with `audio`.
+if (version < 23) {
+  const has = (table, name) => db.prepare(`PRAGMA table_info(${table})`).all().some(column => column.name === name)
+  if (!has('chapters', 'accepted_plan_sig')) db.exec('ALTER TABLE chapters ADD COLUMN accepted_plan_sig TEXT')
+  if (!has('chapters', 'accepted_job_id')) db.exec('ALTER TABLE chapters ADD COLUMN accepted_job_id TEXT')
+  if (!has('chapters', 'voice_dirty')) db.exec('ALTER TABLE chapters ADD COLUMN voice_dirty INTEGER NOT NULL DEFAULT 0')
+  db.exec([
+    `CREATE TABLE IF NOT EXISTS part_audio_index(
+      chapter TEXT NOT NULL REFERENCES chapters ON DELETE CASCADE,
+      part_id INTEGER NOT NULL,
+      key TEXT NOT NULL,
+      engine TEXT,
+      voice_id TEXT,
+      voice_name TEXT,
+      role_id TEXT,
+      created INTEGER NOT NULL,
+      PRIMARY KEY(chapter, part_id, key)
+    )`,
+    'CREATE INDEX IF NOT EXISTS part_audio_index_lookup ON part_audio_index(chapter, part_id, created DESC)',
+    'CREATE TRIGGER IF NOT EXISTS part_audio_index_cleanup AFTER DELETE ON audio BEGIN DELETE FROM part_audio_index WHERE chapter=old.chapter AND key=old.key; END',
+    'PRAGMA user_version=23',
+  ].join(';'))
+}
+if (version < 24) {
+  db.exec([
+    `CREATE TABLE IF NOT EXISTS chapter_script_versions(
+      chapter TEXT NOT NULL REFERENCES chapters ON DELETE CASCADE,
+      slot TEXT NOT NULL CHECK(slot IN ('candidate', 'previous')),
+      version_id TEXT NOT NULL,
+      job_id TEXT,
+      base_rev INTEGER NOT NULL,
+      base_roles_rev INTEGER NOT NULL,
+      base_editorial_sig TEXT,
+      text_sha256 TEXT NOT NULL,
+      provider TEXT NOT NULL,
+      editorial_json TEXT NOT NULL,
+      role_ops_json TEXT NOT NULL DEFAULT '[]',
+      stats_json TEXT NOT NULL DEFAULT '{}',
+      audio_job_id TEXT,
+      created INTEGER NOT NULL,
+      PRIMARY KEY(chapter, slot)
+    )`,
+    'PRAGMA user_version=24',
+  ].join(';'))
+}
 // One-time idempotent migration without bumping user_version: enable default
 // loudness normalization for untouched legacy settings while preserving any
 // explicit user customization or later opt-out.
@@ -490,7 +536,19 @@ function recordGrant(grant) {
   return operationGrant({ id: grant.operationId })
 }
 
-function assertIdle(book, chapter) {
+function assertIdle(book, chapter, affectedChapterIds = null) {
+  if (Array.isArray(affectedChapterIds)) {
+    if (!affectedChapterIds.length) return
+    const marks = affectedChapterIds.map(() => '?').join(',')
+    const where = `FROM jobs j JOIN chapters c ON c.id=j.chapter WHERE c.book=? AND c.id IN (${marks}) AND j.state='running'`
+    const { total } = get('SELECT count(*) total ' + where, book, ...affectedChapterIds)
+    if (total) throw fault('TASKS_BLOCK_SAVE', {
+      book, chapter: null, total, jobs: all(`SELECT j.id,j.chapter,j.state,c.title,
+        json_extract(j.spec,'$.engine') engine, json_extract(j.spec,'$.mode') mode, json_extract(j.spec,'$.purpose') purpose `
+        + where + ' ORDER BY j.created DESC,j.rowid DESC LIMIT 10', book, ...affectedChapterIds),
+    })
+    return
+  }
   const column = chapter ? 'c.id' : 'c.book'
   const scope = chapter ?? book
   const where = `FROM jobs j JOIN chapters c ON c.id=j.chapter WHERE ${column}=? AND j.state IN ('queued','running','paused')`
@@ -500,6 +558,47 @@ function assertIdle(book, chapter) {
       json_extract(j.spec,'$.engine') engine, json_extract(j.spec,'$.mode') mode, json_extract(j.spec,'$.purpose') purpose `
       + where + ' ORDER BY j.created DESC,j.rowid DESC LIMIT 10', scope),
   })
+}
+
+function cancelVoicePausedJobs(affectedChapterIds) {
+  if (!Array.isArray(affectedChapterIds) || !affectedChapterIds.length) return 0
+  const marks = affectedChapterIds.map(() => '?').join(',')
+  return run(
+    `UPDATE jobs SET state='cancelled'
+     WHERE chapter IN (${marks})
+       AND state IN ('paused','partial')
+       AND json_extract(progress,'$.error') IN ('LAIVOX_VOICE_CHANGED','LAIVOX_VOICE_UNAVAILABLE')`,
+    ...affectedChapterIds,
+  ).changes
+}
+
+function guardAffectedRoleTasks(book, affectedChapterIds, { allowCancelPaused = false } = {}) {
+  if (!Array.isArray(affectedChapterIds) || !affectedChapterIds.length) return
+  const marks = affectedChapterIds.map(() => '?').join(',')
+  const activeRows = all(`SELECT j.id,j.chapter,j.state,c.title,
+    json_extract(j.spec,'$.engine') engine, json_extract(j.spec,'$.mode') mode, json_extract(j.spec,'$.purpose') purpose
+    FROM jobs j JOIN chapters c ON c.id=j.chapter
+    WHERE c.book=? AND c.id IN (${marks}) AND j.state IN ('running','queued')
+    ORDER BY j.created DESC,j.rowid DESC LIMIT 10`, book, ...affectedChapterIds)
+  if (activeRows.length) {
+    throw fault('TASKS_BLOCK_SAVE', { book, chapter: null, total: activeRows.length, pausedOnly: false, jobs: activeRows })
+  }
+  const pausedRows = all(`SELECT j.id,j.chapter,j.state,c.title,
+    json_extract(j.spec,'$.engine') engine, json_extract(j.spec,'$.mode') mode, json_extract(j.spec,'$.purpose') purpose
+    FROM jobs j JOIN chapters c ON c.id=j.chapter
+    WHERE c.book=? AND c.id IN (${marks})
+      AND (
+        j.state = 'paused'
+        OR (j.state = 'partial' AND json_extract(j.progress,'$.error') IN ('LAIVOX_VOICE_CHANGED','LAIVOX_VOICE_UNAVAILABLE'))
+      )
+    ORDER BY j.created DESC,j.rowid DESC LIMIT 10`, book, ...affectedChapterIds)
+  if (pausedRows.length && !allowCancelPaused) {
+    throw fault('TASKS_BLOCK_SAVE', { book, chapter: null, total: pausedRows.length, pausedOnly: true, jobs: pausedRows })
+  }
+  if (pausedRows.length && allowCancelPaused) {
+    cancelVoicePausedJobs(affectedChapterIds)
+    run(`UPDATE jobs SET state='cancelled' WHERE chapter IN (${marks}) AND state='paused'`, ...affectedChapterIds)
+  }
 }
 
 function activeJobsForBook(book) {
@@ -542,6 +641,9 @@ function setBookPreferences({ book, defaultEngine, editorialProvider } = {}) {
     else throw fault('INVALID_INPUT')
   }
   run('UPDATE books SET default_engine=?, editorial_provider=? WHERE id=?', nextEngine, nextEditorial, bookId)
+  if ((row.default_engine ?? null) !== nextEngine) {
+    run('UPDATE chapters SET voice_dirty=1 WHERE book=? AND EXISTS(SELECT 1 FROM audio WHERE chapter=chapters.id)', bookId)
+  }
   return { book: bookId, defaultEngine: nextEngine, editorialProvider: nextEditorial }
 }
 
@@ -633,6 +735,9 @@ function switchPlaybackMode({ id, mode, expectedRevision, jobId = null, position
     at: now,
     modeSwitchedAt: now,
   }
+  delete nextPlayback.pinnedJob
+  delete nextPlayback.pinnedAt
+  delete nextPlayback.pinMode
   if (Number.isSafeInteger(position?.start)) nextPlayback.start = position.start
   const updated = get('UPDATE chapters SET playback=?,playback_rev=playback_rev+1 WHERE id=? AND playback_rev=? RETURNING playback_rev AS playbackRev',
     json(nextPlayback), id, row.playbackRev)
@@ -640,7 +745,7 @@ function switchPlaybackMode({ id, mode, expectedRevision, jobId = null, position
   return { ok: true, jobId: hit.jobId, mode, engine: hit.engine, rev: hit.rev, playbackRev: updated.playbackRev, n, offset }
 }
 
-function staleAudio({ apply = false, skipBooks = [], onlyBook = null, listBooks = false, includeBreakdown = false } = {}) {
+function staleAudio({ apply = false, skipBooks = [], onlyBook = null, listBooks = false, includeBreakdown = false, purgeHistoryVersions = false } = {}) {
   const skip = new Set(Array.isArray(skipBooks) ? skipBooks : [])
   const books = []
   const touchedChapters = new Set()
@@ -649,11 +754,11 @@ function staleAudio({ apply = false, skipBooks = [], onlyBook = null, listBooks 
   let takesBytes = 0
   let chapters = 0
   let skipped = 0
-  for (const chapter of all('SELECT DISTINCT c.id,c.book,c.rev,c.playback FROM chapters c JOIN audio a ON a.chapter=c.id')) {
+  for (const chapter of all('SELECT DISTINCT c.id,c.book,c.rev,c.playback,c.accepted_job_id AS acceptedJobId FROM chapters c JOIN audio a ON a.chapter=c.id')) {
     if (onlyBook && chapter.book !== onlyBook) continue
     const current = new Set()
     // The revision being produced, the newest finished version at any revision,
-    // and the version the listener pinned or bookmarked.
+    // and the version the listener pinned, bookmarked, or explicitly accepted.
     for (const job of all('SELECT progress FROM jobs WHERE chapter=? AND rev=?', chapter.id, chapter.rev)) {
       for (const key of partKeys(job.progress)) current.add(key)
     }
@@ -669,7 +774,10 @@ function staleAudio({ apply = false, skipBooks = [], onlyBook = null, listBooks 
     )
     for (const key of partKeys(latestPartial?.progress)) current.add(key)
     const playback = parse(chapter.playback)
-    const pinnedJobs = [...new Set([playback?.job, playback?.bookmark?.job].filter(id => typeof id === 'string' && id))]
+    const prevVersionAudio = purgeHistoryVersions
+      ? null
+      : get("SELECT audio_job_id AS audioJobId FROM chapter_script_versions WHERE chapter=? AND slot='previous' AND audio_job_id IS NOT NULL", chapter.id)?.audioJobId
+    const pinnedJobs = [...new Set([playback?.pinnedJob, playback?.job, playback?.bookmark?.job, chapter.acceptedJobId, prevVersionAudio].filter(id => typeof id === 'string' && id))]
     for (const pinned of pinnedJobs) {
       const job = get('SELECT progress FROM jobs WHERE id=? AND chapter=?', pinned, chapter.id)
       for (const key of partKeys(job?.progress)) current.add(key)
@@ -754,7 +862,165 @@ function takeCounts({ chapter } = {}) {
   return counts
 }
 
-function archiveAndPutAudio({ chapter, rev, key, audio, writeId = null, maxArchive = 3 } = {}) {
+function writePartAudioIndex(chapter, key, partMeta, fallbackEngine = null) {
+  if (!partMeta || typeof partMeta !== 'object') return
+  const rawIds = Array.isArray(partMeta.partIds) && partMeta.partIds.length
+    ? partMeta.partIds
+    : (Number.isSafeInteger(partMeta.partId) ? [partMeta.partId] : [])
+  const ids = [...new Set(rawIds.filter(id => Number.isSafeInteger(id) && id >= 0))]
+  if (!ids.length) return
+  const eng = typeof partMeta.engine === 'string' && partMeta.engine ? partMeta.engine : fallbackEngine
+  const voiceId = typeof partMeta.voiceId === 'string' && partMeta.voiceId ? partMeta.voiceId : null
+  const voiceName = typeof partMeta.voiceName === 'string' && partMeta.voiceName ? partMeta.voiceName : null
+  const roleId = typeof partMeta.roleId === 'string' && partMeta.roleId ? partMeta.roleId : null
+  const now = Date.now()
+  for (const partId of ids) {
+    run(`INSERT OR REPLACE INTO part_audio_index(chapter,part_id,key,engine,voice_id,voice_name,role_id,created)
+      VALUES(?,?,?,?,?,?,?,?)`, chapter, partId, key, eng, voiceId, voiceName, roleId, now)
+  }
+}
+
+function listPartAudioHistory({ chapter, partId, currentKey = null } = {}) {
+  if (typeof chapter !== 'string' || !chapter || !Number.isSafeInteger(partId) || partId < 0) {
+    throw fault('INVALID_INPUT')
+  }
+  const rows = all(`SELECT i.key, i.engine, i.voice_id AS voiceId, i.voice_name AS voiceName,
+      i.role_id AS roleId, i.created, a.rate, a.channels, a.bytes, a.codec, a.frames
+    FROM part_audio_index i
+    JOIN audio a ON a.chapter=i.chapter AND a.key=i.key
+    WHERE i.chapter=? AND i.part_id=?
+    ORDER BY i.created DESC, i.rowid DESC`, chapter, partId)
+  return rows.map(row => ({ ...row, current: Boolean(currentKey && row.key === currentKey) }))
+}
+
+function setChapterVoiceDirty({ chapterIds = null, book = null, dirty = true } = {}) {
+  const flag = dirty ? 1 : 0
+  if (Array.isArray(chapterIds) && chapterIds.length) {
+    const ids = [...new Set(chapterIds.filter(id => typeof id === 'string' && id))]
+    if (!ids.length) return { updated: 0 }
+    const marks = ids.map(() => '?').join(',')
+    return { updated: run(`UPDATE chapters SET voice_dirty=? WHERE id IN (${marks})`, flag, ...ids).changes }
+  }
+  if (typeof book === 'string' && book) {
+    return { updated: run('UPDATE chapters SET voice_dirty=? WHERE book=? AND EXISTS(SELECT 1 FROM audio WHERE chapter=chapters.id)', flag, book).changes }
+  }
+  return { updated: 0 }
+}
+
+function markRoleRefreshDirty({ book, roleId } = {}) {
+  if (typeof book !== 'string' || !book || typeof roleId !== 'string' || !roleId) throw fault('INVALID_INPUT')
+  const roleRow = get('SELECT name FROM roles WHERE book=? AND id=?', book, roleId)
+  const roleName = roleRow?.name ?? (roleId === narrator.id ? narrator.name : roleId)
+  const affectedChapterIds = roleId === narrator.id
+    ? all('SELECT id FROM chapters WHERE book=?', book).map(r => r.id)
+    : all("SELECT id FROM chapters WHERE book=? AND instr(ifnull(editorial,''), ?) > 0", book, '"roleId":' + JSON.stringify(roleId)).map(r => r.id)
+  if (affectedChapterIds.length) {
+    const marks = affectedChapterIds.map(() => '?').join(',')
+    run(`UPDATE chapters SET voice_dirty=1 WHERE id IN (${marks})`, ...affectedChapterIds)
+    cancelVoicePausedJobs(affectedChapterIds)
+  }
+  return { affectedChapterIds, roleName }
+}
+
+function acceptChapterAudio({ chapter, planSig = null, playableJobId = null } = {}) {
+  if (typeof chapter !== 'string' || !chapter) throw fault('INVALID_INPUT')
+  const row = get('SELECT id FROM chapters WHERE id=?', chapter)
+  if (!row) throw fault('CHAPTER_NOT_FOUND')
+  const nextSig = typeof planSig === 'string' && planSig.trim() ? planSig.trim() : null
+  const nextJob = nextSig && typeof playableJobId === 'string' && playableJobId.trim() ? playableJobId.trim() : null
+  run('UPDATE chapters SET accepted_plan_sig=?, accepted_job_id=? WHERE id=?', nextSig, nextJob, chapter)
+  return { ok: true, acceptedPlanSig: nextSig, acceptedJobId: nextJob }
+}
+
+function applyCachedCompletedJob({ chapter, rev, jobId, spec, progress } = {}) {
+  if (typeof chapter !== 'string' || !chapter || typeof jobId !== 'string' || !jobId) throw fault('INVALID_INPUT')
+  const chap = get('SELECT rev, playback FROM chapters WHERE id=?', chapter)
+  if (!chap || chap.rev !== rev) throw fault('VERSION_CONFLICT')
+  const prevPlayback = parse(chap.playback)
+  const switchedAt = Number(prevPlayback?.modeSwitchedAt)
+  const now = Math.max(Date.now(), Number.isFinite(switchedAt) ? switchedAt + 1 : 0)
+  run(`INSERT INTO jobs(id,chapter,rev,session,state,spec,progress,created,completed_at,priority)
+    VALUES(?,?,?,NULL,'completed',?,?,?,?,0)`,
+  jobId, chapter, rev, json(spec), json(progress), now, now)
+  run('UPDATE chapters SET voice_dirty=0, accepted_plan_sig=NULL, accepted_job_id=NULL WHERE id=?', chapter)
+  return { ok: true, jobId, rev }
+}
+
+function syncLaivoxVoiceRevisions({ account = 'default', revisions = {} } = {}) {
+  const scope = typeof account === 'string' && account.trim() ? account.trim() : 'default'
+  const metaKey = 'laivox_voice_revisions:' + scope
+  const incoming = {}
+  if (revisions && typeof revisions === 'object') {
+    for (const [id, rev] of Object.entries(revisions)) {
+      if (typeof id === 'string' && id && typeof rev === 'string' && rev) incoming[id] = rev
+    }
+  }
+  const existingRow = get('SELECT value FROM audit_meta WHERE name=?', metaKey)
+  let previous = {}
+  if (existingRow?.value) {
+    try {
+      const parsed = JSON.parse(existingRow.value)
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) previous = parsed
+    } catch { previous = {} }
+  }
+  const changedVoiceIds = []
+  for (const [id, rev] of Object.entries(incoming)) {
+    if (previous[id] && previous[id] !== rev) changedVoiceIds.push(id)
+  }
+  const merged = { ...previous, ...incoming }
+  run('INSERT INTO audit_meta(name,value) VALUES(?,?) ON CONFLICT(name) DO UPDATE SET value=excluded.value',
+    metaKey, json(merged))
+  if (!changedVoiceIds.length) return { changedVoiceIds: [], dirtyChapters: 0 }
+
+  const changedSet = new Set(changedVoiceIds)
+  let dirtyChapters = 0
+  const affectedChapters = new Set()
+  const booksWithAudio = all('SELECT DISTINCT book FROM chapters c WHERE EXISTS(SELECT 1 FROM audio WHERE chapter=c.id)')
+  for (const { book } of booksWithAudio) {
+    const bookRoles = all('SELECT id, voices FROM roles WHERE book=?', book)
+    const hitRoleIds = new Set()
+    for (const role of bookRoles) {
+      const v = parse(role.voices) ?? {}
+      const ovHit = v.override?.engine === 'laivox' && changedSet.has(v.override.voiceId)
+      const legHit = typeof v.laivox === 'string' && changedSet.has(v.laivox)
+      if (ovHit || legHit) hitRoleIds.add(role.id)
+    }
+    if (!hitRoleIds.size) continue
+    if (hitRoleIds.has(narrator.id)) {
+      for (const ch of all('SELECT id FROM chapters WHERE book=? AND EXISTS(SELECT 1 FROM audio WHERE chapter=chapters.id)', book)) {
+        affectedChapters.add(ch.id)
+      }
+      continue
+    }
+    const needles = [...hitRoleIds].map(id => '"roleId":' + JSON.stringify(id))
+    const clause = needles.map(() => "instr(ifnull(editorial,''), ?) > 0").join(' OR ')
+    const matched = all(`SELECT id FROM chapters WHERE book=? AND EXISTS(SELECT 1 FROM audio WHERE chapter=chapters.id) AND (${clause})`,
+      book, ...needles)
+    for (const ch of matched) affectedChapters.add(ch.id)
+  }
+  if (affectedChapters.size) {
+    const ids = [...affectedChapters]
+    const marks = ids.map(() => '?').join(',')
+    dirtyChapters = run(`UPDATE chapters SET voice_dirty=1 WHERE id IN (${marks})`, ...ids).changes
+  }
+  // 同样检查全局默认旁白是否命中已变更的 revision
+  const cfg = settings().values
+  const defaultVoiceId = cfg?.laivoxNarratorDefault?.voiceId
+  if (typeof defaultVoiceId === 'string' && changedSet.has(defaultVoiceId)) {
+    const rows = all(`SELECT c.id FROM chapters c WHERE EXISTS(SELECT 1 FROM audio WHERE chapter=c.id)
+      AND NOT EXISTS(SELECT 1 FROM roles r WHERE r.book=c.book AND r.id='narrator'
+        AND (json_extract(r.voices,'$.override.voiceId') IS NOT NULL OR json_extract(r.voices,'$.laivox') IS NOT NULL))`)
+    for (const row of rows) {
+      if (!affectedChapters.has(row.id)) {
+        affectedChapters.add(row.id)
+        dirtyChapters += run('UPDATE chapters SET voice_dirty=1 WHERE id=?', row.id).changes
+      }
+    }
+  }
+  return { changedVoiceIds, dirtyChapters, affectedChapterIds: [...affectedChapters] }
+}
+
+function archiveAndPutAudio({ chapter, rev, key, audio, writeId = null, maxArchive = 3, partMeta = null } = {}) {
   const chap = get('SELECT rev FROM chapters WHERE id=?', chapter)
   if (!chap || chap.rev !== rev) throw fault('VERSION_CONFLICT')
   const codec = audio?.codec === 'mp3' || audio?.codec === 'wav' ? audio.codec : 'pcm'
@@ -773,6 +1039,7 @@ function archiveAndPutAudio({ chapter, rev, key, audio, writeId = null, maxArchi
     run('INSERT INTO audio(chapter,key,rate,channels,bytes,pcm,codec,frames,trim_start,write_id,engine) VALUES(?,?,?,?,?,?,?,?,?,?,?)',
       chapter, key, audio.rate, audio.channels, payload.length, payload, codec, frames, trimStart, writeId, engine)
     if (newMarks) run('INSERT OR IGNORE INTO audio_marks(chapter,key,marks) VALUES(?,?,?)', chapter, key, newMarks)
+    writePartAudioIndex(chapter, key, partMeta, engine)
     return listTakes({ chapter, key })
   }
 
@@ -798,6 +1065,7 @@ function archiveAndPutAudio({ chapter, rev, key, audio, writeId = null, maxArchi
   run('INSERT INTO audio(chapter,key,rate,channels,bytes,pcm,codec,frames,trim_start,write_id,engine) VALUES(?,?,?,?,?,?,?,?,?,?,?)',
     chapter, key, audio.rate, audio.channels, payload.length, payload, codec, frames, trimStart, writeId, engine)
   if (newMarks) run('INSERT OR IGNORE INTO audio_marks(chapter,key,marks) VALUES(?,?,?)', chapter, key, newMarks)
+  writePartAudioIndex(chapter, key, partMeta, engine)
   return listTakes({ chapter, key })
 }
 
@@ -1243,6 +1511,14 @@ function applyRoles(book, patches) {
   // created: only chapters that quote them go stale. A rename is neither.
   let bookWide = false
   const affected = new Set()
+  const changedRoleNames = []
+  const seenRoleNames = new Set()
+  const noteChangedName = (roleName) => {
+    if (roleName && !seenRoleNames.has(roleName)) {
+      seenRoleNames.add(roleName)
+      changedRoleNames.push(roleName)
+    }
+  }
   const renamed = []
   for (const patch of patches) {
     if (seen.has(patch.id)) throw fault('INVALID_INPUT')
@@ -1297,11 +1573,25 @@ function applyRoles(book, patches) {
       }
       const voicesChanged = json(stripLock(next.voices)) !== json(stripLock(before?.voices))
       const profileChanged = Boolean(before) && (next.gender !== before.gender || next.age !== before.age)
+      const hasUnifiedOverride = Boolean(next.voices?.override?.voiceId)
       if (before && patch.id !== narrator.id && next.name !== before.name && !voicesChanged && !profileChanged) {
         renamed.push({ id: next.id, from: before.name, to: next.name })
       }
-      if (patch.id === narrator.id || profileChanged) bookWide = true
-      else if (created || voicesChanged) affected.add(patch.id)
+      if (patch.id === narrator.id) {
+        if (voicesChanged) {
+          bookWide = true
+          noteChangedName(next.name)
+        }
+      } else if (profileChanged) {
+        // 非旁白改性别/年龄：仅在跨引擎统一显式绑定 override 时不影响有效音色；否则仅标脏引用该角色的章节
+        if (!hasUnifiedOverride) {
+          affected.add(patch.id)
+          noteChangedName(next.name)
+        }
+      } else if (created || voicesChanged) {
+        affected.add(patch.id)
+        if (voicesChanged) noteChangedName(next.name)
+      }
     }
     roles.set(next.id, next)
   }
@@ -1317,10 +1607,10 @@ function applyRoles(book, patches) {
     book, role.id, role.name, role.gender, role.age ?? '', json(role.voices), role.meta == null ? null : json(role.meta))
   }
   const scope = bookWide ? 'book' : affected.size ? { roles: affected } : 'none'
-  return { roles: [...roles.values()], changed: changed.size > 0, scope, renamed }
+  return { roles: [...roles.values()], changed: changed.size > 0, scope, renamed, changedRoleNames }
 }
 
-function saveProduction({ id, book, base, patch, newId, newBookId, legacy, allowUpgrade = false }) {
+function saveProduction({ id, book, base, patch, newId, newBookId, legacy, allowUpgrade = false, allowCancelPaused = false }) {
   if (!id) {
     if (typeof patch.text !== 'string') throw fault('INVALID_INPUT')
     const title = titleOf(patch.title, firstTitle(patch.text))
@@ -1342,8 +1632,7 @@ function saveProduction({ id, book, base, patch, newId, newBookId, legacy, allow
   if ((book && current.book !== book) || current.rev !== base.rev || current.rolesRev !== base.rolesRev ||
       editorialResultJob !== base.editorialResultJob) throw fault('VERSION_CONFLICT', { id, rev: current.rev, rolesRev: current.rolesRev, editorialResultJob })
   const voiceEdit = patch.roles.length > 0
-  assertIdle(current.book, voiceEdit ? null : id)
-  const { roles, changed, scope, renamed } = applyRoles(current.book, patch.roles)
+  const { roles, changed, scope, renamed, changedRoleNames } = applyRoles(current.book, patch.roles)
   const text = patch.text ?? current.text
   const title = titleOf(patch.title, current.title)
   if (text !== current.text && patch.editorial !== undefined && !legacy) throw fault('SCRIPT_TEXT_CONFLICT')
@@ -1351,13 +1640,31 @@ function saveProduction({ id, book, base, patch, newId, newBookId, legacy, allow
     : validateProductionPatch(current, patch.editorial, roles, !legacy, { allowUpgrade })
   const contentChanged = text !== current.text || json(editorial) !== json(current.editorial)
   const chapterChanged = contentChanged || title !== current.title
+  // 先精确算出受音色/属性变更影响的章节集合，仅拦截这些章节上的 running 任务
+  let affectedChapterIds = []
+  if (scope === 'book') {
+    affectedChapterIds = all('SELECT id FROM chapters WHERE book=?', current.book).map(r => r.id)
+  } else if (scope.roles?.size) {
+    const needles = [...scope.roles].map(roleId => '"roleId":' + JSON.stringify(roleId))
+    const roleClause = needles.map(() => "instr(ifnull(editorial,''), ?) > 0").join(' OR ')
+    affectedChapterIds = all(`SELECT id FROM chapters WHERE book=? AND (${roleClause})`, current.book, ...needles).map(r => r.id)
+  }
+  if (voiceEdit) {
+    const runTargets = contentChanged ? [...new Set([id, ...affectedChapterIds])] : affectedChapterIds
+    if (runTargets.length) {
+      guardAffectedRoleTasks(current.book, runTargets, { allowCancelPaused })
+    }
+  } else {
+    assertIdle(current.book, id)
+  }
   if (chapterChanged) {
     run('UPDATE chapters SET title=?,text=?,characters=length(?),editorial=? WHERE id=?',
       title, text, text, editorial === null ? null : json(editorial), id)
+    if (text !== current.text) run('DELETE FROM chapter_script_versions WHERE chapter=?', id)
     remapReviewMarks(id, editorial)
   }
   // 改名只让正文里出现「旧名或新名加冒号」且引用该角色的章节升版本，因为笔录体的朗读文本会变。
-  // 音色变化只升引用该角色的章节。性别、年龄和旁白仍升全书。
+  // 音色变化只升引用该角色的章节，且顺手标脏 voice_dirty。旁白变化仍升全书。
   if (changed) run('UPDATE books SET roles_rev=roles_rev+1 WHERE id=?', current.book)
   const bookWide = changed && (!SCOPED_ROLE_REV || scope === 'book')
   let bumped = false
@@ -1378,8 +1685,18 @@ function saveProduction({ id, book, base, patch, newId, newBookId, legacy, allow
     run(`UPDATE chapters SET rev=rev+1 WHERE book=? AND (${self} OR ${roleClause} OR ${renameClause})`, ...args, ...renameArgs)
     bumped = contentChanged || Boolean(get('SELECT 1 hit FROM chapters WHERE id=? AND rev=?', id, current.rev + 1))
   }
-  return { id, book: current.book, rev: current.rev + Number(bumped),
-    rolesRev: current.rolesRev + Number(changed), editorialResultJob: editorial?.resultJob ?? null }
+  if (changedRoleNames.length && affectedChapterIds.length) {
+    const marks = affectedChapterIds.map(() => '?').join(',')
+    run(`UPDATE chapters SET voice_dirty=1 WHERE id IN (${marks})`, ...affectedChapterIds)
+  }
+  return {
+    id,
+    book: current.book,
+    rev: current.rev + Number(bumped),
+    rolesRev: current.rolesRev + Number(changed),
+    editorialResultJob: editorial?.resultJob ?? null,
+    ...(voiceEdit ? { affectedChapterIds, changedRoleNames } : {}),
+  }
 }
 
 function libraryId() {
@@ -1479,6 +1796,16 @@ function saveSettings({ expected, changes }) {
   if (Object.hasOwn(changes, 'audioLimit') && Number.isSafeInteger(changes.audioLimit)) audioLimit = changes.audioLimit
   if (Boolean(current.values?.audioDsp?.trimSilence) !== Boolean(result.values?.audioDsp?.trimSilence)) {
     run("UPDATE chapters SET rev=rev+1 WHERE id NOT IN (SELECT chapter FROM jobs WHERE state IN ('queued','running','paused'))")
+  }
+  const prevNarrator = json(current.values?.laivoxNarratorDefault ?? null)
+  const nextNarrator = json(result.values?.laivoxNarratorDefault ?? null)
+  const customDefaults = list => (Array.isArray(list) ? list : [])
+    .map(item => [item?.id ?? '', item?.extra?.defaultVoice ?? ''])
+    .sort((a, b) => a[0].localeCompare(b[0]))
+  const prevCustomDefaults = json(customDefaults(current.values?.customEngines))
+  const nextCustomDefaults = json(customDefaults(result.values?.customEngines))
+  if (prevNarrator !== nextNarrator || prevCustomDefaults !== nextCustomDefaults) {
+    run('UPDATE chapters SET voice_dirty=1 WHERE EXISTS(SELECT 1 FROM audio WHERE chapter=chapters.id)')
   }
   return result
 }
@@ -2933,6 +3260,507 @@ function mergeCloudRoles({ book, characters } = {}) {
   return { roles: rows, idMap: { byCharId, byName }, changed }
 }
 
+function hashTextSha256(text) {
+  return createHash('sha256').update(typeof text === 'string' ? text : '').digest('hex')
+}
+
+function scriptVersionRowSummary(row, includeBody = false) {
+  if (!row) return null
+  const base = {
+    chapter: row.chapter,
+    slot: row.slot,
+    versionId: row.version_id,
+    jobId: row.job_id ?? null,
+    baseRev: row.base_rev,
+    baseRolesRev: row.base_roles_rev,
+    baseEditorialSig: row.base_editorial_sig ?? null,
+    textSha256: row.text_sha256,
+    provider: row.provider,
+    stats: parse(row.stats_json) ?? {},
+    audioJobId: row.audio_job_id ?? null,
+    created: row.created,
+  }
+  if (!includeBody) return base
+  return {
+    ...base,
+    editorial: parse(row.editorial_json),
+    roleOps: parse(row.role_ops_json) ?? [],
+  }
+}
+
+function saveScriptVersionCandidate({ chapter, versionId = null, jobId = null, baseRev, baseRolesRev, baseEditorialSig = null, textSha256, provider, editorial, roleOps = [], stats = {}, audioJobId = null } = {}) {
+  if (typeof chapter !== 'string' || !chapter || typeof textSha256 !== 'string' || !editorial || typeof editorial !== 'object') {
+    throw fault('INVALID_INPUT')
+  }
+  const current = get('SELECT id,text FROM chapters WHERE id=?', chapter)
+  if (!current) throw fault('CHAPTER_NOT_FOUND')
+  if (hashTextSha256(current.text) !== textSha256) throw fault('CANDIDATE_STALE')
+  const vid = typeof versionId === 'string' && versionId ? versionId : randomUUID()
+  const now = Date.now()
+  run(`INSERT INTO chapter_script_versions(
+      chapter,slot,version_id,job_id,base_rev,base_roles_rev,base_editorial_sig,
+      text_sha256,provider,editorial_json,role_ops_json,stats_json,audio_job_id,created
+    ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+    ON CONFLICT(chapter,slot) DO UPDATE SET
+      version_id=excluded.version_id,
+      job_id=excluded.job_id,
+      base_rev=excluded.base_rev,
+      base_roles_rev=excluded.base_roles_rev,
+      base_editorial_sig=excluded.base_editorial_sig,
+      text_sha256=excluded.text_sha256,
+      provider=excluded.provider,
+      editorial_json=excluded.editorial_json,
+      role_ops_json=excluded.role_ops_json,
+      stats_json=excluded.stats_json,
+      audio_job_id=excluded.audio_job_id,
+      created=excluded.created`,
+  chapter, 'candidate', vid, jobId ?? null,
+  Number.isSafeInteger(baseRev) ? baseRev : 0,
+  Number.isSafeInteger(baseRolesRev) ? baseRolesRev : 0,
+  baseEditorialSig ?? null,
+  textSha256,
+  typeof provider === 'string' && provider ? provider : 'builtin',
+  json(editorial),
+  json(Array.isArray(roleOps) ? roleOps : []),
+  json(stats && typeof stats === 'object' ? stats : {}),
+  audioJobId ?? null,
+  now)
+  return scriptVersionRowSummary(get("SELECT * FROM chapter_script_versions WHERE chapter=? AND slot='candidate'", chapter), false)
+}
+
+function getScriptVersionSlot({ chapter, slot, includeBody = false } = {}) {
+  if (typeof chapter !== 'string' || !chapter || !['candidate', 'previous'].includes(slot)) throw fault('INVALID_INPUT')
+  const row = get('SELECT * FROM chapter_script_versions WHERE chapter=? AND slot=?', chapter, slot)
+  if (!row) return null
+  const out = scriptVersionRowSummary(row, includeBody)
+  if (slot === 'previous') {
+    const ed = parse(row.editorial_json)
+    out.lineCount = Array.isArray(ed?.lines) ? ed.lines.length : 0
+    if (out.audioJobId) {
+      const job = get('SELECT id,state,spec,progress FROM jobs WHERE id=? AND chapter=?', out.audioJobId, chapter)
+      const complete = Boolean(job && job.state === 'completed' && job.spec && parse(job.spec)?.purpose === 'generate'
+        && parse(job.progress)?.partsOpen !== true
+        && (() => {
+          const parts = parse(job.progress)?.parts ?? []
+          return parts.length > 0 && parts.every(part => Boolean(get('SELECT 1 ok FROM audio WHERE chapter=? AND key=?', chapter, part.key)))
+        })())
+      out.hasCompleteAudio = complete
+    } else {
+      out.hasCompleteAudio = false
+    }
+  }
+  return out
+}
+
+function deleteScriptVersionSlot({ chapter, slot = 'candidate', expectedVersionId = null } = {}) {
+  if (typeof chapter !== 'string' || !chapter || !['candidate', 'previous'].includes(slot)) throw fault('INVALID_INPUT')
+  if (slot === 'candidate' && typeof expectedVersionId === 'string' && expectedVersionId) {
+    const existing = get("SELECT version_id FROM chapter_script_versions WHERE chapter=? AND slot='candidate'", chapter)
+    if (existing && existing.version_id !== expectedVersionId) {
+      throw fault('CANDIDATE_REPLACED', { currentVersionId: existing.version_id })
+    }
+  }
+  const { changes } = run('DELETE FROM chapter_script_versions WHERE chapter=? AND slot=?', chapter, slot)
+  return { ok: true, deleted: changes > 0 }
+}
+
+function findMatchedCompleteAudioJob(chapterId, chapterRev) {
+  const row = get(`SELECT j.* FROM jobs j
+    WHERE j.chapter=? AND j.rev=? AND j.state='completed'
+      AND json_extract(j.spec,'$.purpose')='generate'
+      AND json_extract(j.progress,'$.partsOpen') IS NOT 1
+      AND EXISTS (SELECT 1 FROM json_each(j.progress,'$.parts'))
+      AND NOT EXISTS (
+        SELECT 1 FROM json_each(j.progress,'$.parts') p
+        WHERE NOT EXISTS (SELECT 1 FROM audio a WHERE a.chapter=j.chapter AND a.key=json_extract(p.value,'$.key'))
+      )
+    ORDER BY coalesce(j.completed_at, j.created) DESC, j.created DESC, j.rowid DESC LIMIT 1`, chapterId, chapterRev)
+  return row ? unpack(row) : null
+}
+
+function applyRoleOpsIdempotent(bookId, roleOps = [], editorial = null) {
+  const rows = all('SELECT id,name,gender,age,voices,meta FROM roles WHERE book=? ORDER BY rowid', bookId)
+    .map(r => ({ ...r, voices: parse(r.voices) ?? {}, meta: parse(r.meta) }))
+  const byId = new Map(rows.map(r => [r.id, r]))
+  const byNameKey = new Map()
+  for (const r of rows) {
+    byNameKey.set(roleNameKey(r.name), r)
+    for (const alias of (Array.isArray(r.meta?.aliases) ? r.meta.aliases : [])) {
+      const ak = roleNameKey(alias)
+      if (ak && !byNameKey.has(ak)) byNameKey.set(ak, r)
+    }
+  }
+  const remap = new Map()
+  let rolesChanged = false
+  for (const op of Array.isArray(roleOps) ? roleOps : []) {
+    if (!op || typeof op !== 'object') continue
+    const tempId = op.roleId ?? op.id
+    const rawName = typeof op.name === 'string' ? op.name.trim() : ''
+    if (!tempId || tempId === narrator.id) continue
+    const nameKey = rawName ? roleNameKey(rawName) : ''
+    const existing = byId.get(tempId) ?? (nameKey ? byNameKey.get(nameKey) : null)
+    if (existing) {
+      remap.set(tempId, existing.id)
+      const prevMeta = existing.meta && typeof existing.meta === 'object' ? existing.meta : {}
+      const incomingMeta = op.meta && typeof op.meta === 'object' ? op.meta : {}
+      const nextAliases = mergeAliases(prevMeta.aliases, Array.isArray(incomingMeta.aliases) ? incomingMeta.aliases : [], existing.name)
+      const nextMeta = {
+        ...prevMeta,
+        ...(prevMeta.cloudCharacterId || incomingMeta.cloudCharacterId ? { cloudCharacterId: prevMeta.cloudCharacterId || incomingMeta.cloudCharacterId } : {}),
+        ...(nextAliases.length ? { aliases: nextAliases } : {}),
+        ...(prevMeta.personality || incomingMeta.personality ? { personality: prevMeta.personality || incomingMeta.personality } : {}),
+        ...(prevMeta.stableIdentity || incomingMeta.stableIdentity ? { stableIdentity: prevMeta.stableIdentity || incomingMeta.stableIdentity } : {}),
+        ...(prevMeta.qwenVoiceDesign || incomingMeta.qwenVoiceDesign ? { qwenVoiceDesign: prevMeta.qwenVoiceDesign || incomingMeta.qwenVoiceDesign } : {}),
+        ...(prevMeta.sampleText || incomingMeta.sampleText ? { sampleText: prevMeta.sampleText || incomingMeta.sampleText } : {}),
+      }
+      const nextMetaVal = Object.keys(nextMeta).length ? nextMeta : null
+      const nextGender = existing.gender || normalizeGender(op.gender)
+      const nextAge = existing.age || (ROLE_AGES.includes(op.age) ? op.age : '')
+      if (json({ g: nextGender, a: nextAge, m: nextMetaVal }) !== json({ g: existing.gender, a: existing.age, m: existing.meta })) {
+        run('UPDATE roles SET gender=?,age=?,meta=? WHERE book=? AND id=?',
+          nextGender, nextAge, nextMetaVal == null ? null : json(nextMetaVal), bookId, existing.id)
+        existing.gender = nextGender
+        existing.age = nextAge
+        existing.meta = nextMetaVal
+        rolesChanged = true
+      }
+    } else if (rawName) {
+      const insertId = tempId
+      const metaObj = op.meta && typeof op.meta === 'object' ? op.meta : null
+      const gender = normalizeGender(op.gender)
+      const age = ROLE_AGES.includes(op.age) ? op.age : ''
+      run('INSERT INTO roles(book,id,name,gender,age,voices,meta) VALUES(?,?,?,?,?,?,?) ON CONFLICT(book,id) DO NOTHING',
+        bookId, insertId, rawName, gender, age, '{}', metaObj == null ? null : json(metaObj))
+      const created = { id: insertId, name: rawName, gender, age, voices: {}, meta: metaObj }
+      byId.set(insertId, created)
+      if (nameKey) byNameKey.set(nameKey, created)
+      remap.set(tempId, insertId)
+      rolesChanged = true
+    }
+  }
+  let mappedEditorial = editorial
+  if (editorial && remap.size) {
+    const mapRoleId = id => (remap.has(id) ? remap.get(id) : id)
+    mappedEditorial = { ...editorial }
+    if (Array.isArray(editorial.lines)) {
+      mappedEditorial.lines = editorial.lines.map(line => line?.roleId ? { ...line, roleId: mapRoleId(line.roleId) } : line)
+    }
+    if (editorial.annotations && typeof editorial.annotations === 'object' && !Array.isArray(editorial.annotations)) {
+      const nextAnn = {}
+      for (const [k, v] of Object.entries(editorial.annotations)) {
+        nextAnn[k] = v?.roleId ? { ...v, roleId: mapRoleId(v.roleId) } : v
+      }
+      mappedEditorial.annotations = nextAnn
+    }
+  }
+  return { editorial: mappedEditorial, rolesChanged, roleRemap: Object.fromEntries(remap) }
+}
+
+function collectBookRoleNames(bookId) {
+  const rows = all('SELECT id, name FROM roles WHERE book=?', bookId)
+  const out = { [narrator.id]: narrator.name }
+  for (const r of rows) {
+    if (r?.id && r?.name) out[r.id] = r.name
+  }
+  return out
+}
+
+function adoptScriptVersionCandidate({ chapter, candidateVersionId, baseRev, currentEditorialSig = null, forceOverwriteEdits = false, presetId = null } = {}) {
+  if (typeof chapter !== 'string' || !chapter || typeof candidateVersionId !== 'string' || !candidateVersionId) {
+    throw fault('INVALID_INPUT')
+  }
+  const current = get('SELECT c.*, b.roles_rev AS rolesRev FROM chapters c JOIN books b ON b.id=c.book WHERE c.id=?', chapter)
+  if (!current) throw fault('CHAPTER_NOT_FOUND')
+  if (Number.isSafeInteger(baseRev) && current.rev !== baseRev) {
+    throw fault('VERSION_CONFLICT', { id: chapter, rev: current.rev, rolesRev: current.rolesRev })
+  }
+  const cand = get("SELECT * FROM chapter_script_versions WHERE chapter=? AND slot='candidate'", chapter)
+  if (!cand) throw fault('CANDIDATE_NOT_FOUND')
+  if (cand.version_id !== candidateVersionId) {
+    throw fault('CANDIDATE_REPLACED', { currentVersionId: cand.version_id })
+  }
+  if (hashTextSha256(current.text) !== cand.text_sha256) {
+    throw fault('CANDIDATE_STALE')
+  }
+  if (!forceOverwriteEdits && cand.base_editorial_sig && currentEditorialSig !== null && cand.base_editorial_sig !== currentEditorialSig) {
+    throw fault('CANDIDATE_BASE_MODIFIED', { candidateVersionId: cand.version_id })
+  }
+  assertIdle(current.book, chapter)
+  const prevEditorial = parse(current.editorial)
+  if (prevEditorial) {
+    const matchedAudio = findMatchedCompleteAudioJob(chapter, current.rev)
+    const prevWithNames = { ...prevEditorial, roleNames: { ...collectBookRoleNames(current.book), ...(prevEditorial.roleNames ?? {}) } }
+    run(`INSERT INTO chapter_script_versions(
+        chapter,slot,version_id,job_id,base_rev,base_roles_rev,base_editorial_sig,
+        text_sha256,provider,editorial_json,role_ops_json,stats_json,audio_job_id,created
+      ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+      ON CONFLICT(chapter,slot) DO UPDATE SET
+        version_id=excluded.version_id,
+        job_id=excluded.job_id,
+        base_rev=excluded.base_rev,
+        base_roles_rev=excluded.base_roles_rev,
+        base_editorial_sig=excluded.base_editorial_sig,
+        text_sha256=excluded.text_sha256,
+        provider=excluded.provider,
+        editorial_json=excluded.editorial_json,
+        role_ops_json=excluded.role_ops_json,
+        stats_json=excluded.stats_json,
+        audio_job_id=excluded.audio_job_id,
+        created=excluded.created`,
+    chapter, 'previous', randomUUID(), prevEditorial.resultJob ?? null,
+    current.rev, current.rolesRev, currentEditorialSig ?? null,
+    cand.text_sha256, prevEditorial.provider ?? 'builtin',
+    json(prevWithNames), '[]', '{}',
+    matchedAudio?.id ?? null, Date.now())
+  }
+  const candEditorial = parse(cand.editorial_json)
+  const roleOps = parse(cand.role_ops_json) ?? []
+  const applied = applyRoleOpsIdempotent(current.book, roleOps, candEditorial)
+  const nextEditorial = {
+    ...applied.editorial,
+    resultJob: cand.job_id ?? applied.editorial?.resultJob ?? null,
+  }
+  const effectivePreset = presetId || candEditorial?._pendingPresetId || null
+  delete nextEditorial._pendingPresetId
+  delete nextEditorial.roleNames
+  if (applied.rolesChanged) run('UPDATE books SET roles_rev=roles_rev+1 WHERE id=?', current.book)
+  run('UPDATE chapters SET rev=rev+1, editorial=? WHERE id=? AND rev=?', json(nextEditorial), chapter, current.rev)
+  if (effectivePreset && typeof applyPresetRolesForActiveJob === 'function') {
+    applyPresetRolesForActiveJob({ presetId: effectivePreset, book: current.book })
+  }
+  remapReviewMarks(chapter, nextEditorial)
+  run("DELETE FROM chapter_script_versions WHERE chapter=? AND slot='candidate'", chapter)
+  return {
+    ok: true,
+    chapter,
+    rev: current.rev + 1,
+    rolesRev: get('SELECT roles_rev FROM books WHERE id=?', current.book)?.roles_rev ?? current.rolesRev,
+    editorialResultJob: nextEditorial.resultJob ?? null,
+    roleRemap: applied.roleRemap,
+    rolesChanged: applied.rolesChanged,
+  }
+}
+
+function pinChapterPlayback({ chapter, jobId = null, expectedPlaybackRev = null, position = null, unpin = false } = {}) {
+  if (typeof chapter !== 'string' || !chapter) throw fault('INVALID_INPUT')
+  if (!unpin && (typeof jobId !== 'string' || !jobId)) throw fault('INVALID_INPUT')
+  const row = get('SELECT playback, playback_rev AS playbackRev FROM chapters WHERE id=?', chapter)
+  if (!row) throw fault('CHAPTER_NOT_FOUND')
+  if (Number.isSafeInteger(expectedPlaybackRev) && row.playbackRev !== expectedPlaybackRev) {
+    throw fault('PLAYBACK_CONFLICT', { playbackRev: row.playbackRev })
+  }
+  if (typeof jobId === 'string' && jobId) {
+    const job = get('SELECT id FROM jobs WHERE id=? AND chapter=?', jobId, chapter)
+    if (!job) throw fault('JOB_NOT_FOUND')
+  }
+  const prev = parse(row.playback) ?? {}
+  const now = Date.now()
+  if (unpin) {
+    const hasStart = Number.isSafeInteger(position?.start) && position.start >= 0
+    const nextPlayback = {
+      ...prev,
+      ...(typeof jobId === 'string' && jobId ? { job: jobId } : {}),
+      at: now,
+      ...(hasStart
+        ? { start: position.start }
+        : {
+            ...(Number.isSafeInteger(position?.n) && position.n >= 0 ? { n: position.n } : {}),
+            ...(Number.isFinite(position?.offset) && position.offset >= 0 ? { offset: position.offset } : {}),
+          }),
+    }
+    if (hasStart) {
+      delete nextPlayback.n
+      delete nextPlayback.offset
+    }
+    delete nextPlayback.pinnedJob
+    delete nextPlayback.pinnedAt
+    delete nextPlayback.pinMode
+    const updated = get('UPDATE chapters SET playback=?,playback_rev=playback_rev+1 WHERE id=? AND playback_rev=? RETURNING playback_rev AS playbackRev',
+      json(nextPlayback), chapter, row.playbackRev)
+    if (!updated) throw fault('PLAYBACK_CONFLICT')
+    return { ok: true, jobId: nextPlayback.job ?? null, playbackRev: updated.playbackRev, unpinned: true }
+  }
+  const hasStart = Number.isSafeInteger(position?.start) && position.start >= 0
+  const hasN = Number.isSafeInteger(position?.n) && position.n >= 0
+  const nextPlayback = {
+    ...prev,
+    job: jobId,
+    pinnedJob: jobId,
+    pinnedAt: now,
+    pinMode: 'explicit',
+    at: now,
+    ...(hasStart ? { start: position.start } : {}),
+    ...(hasN ? { n: position.n } : {}),
+    ...(Number.isFinite(position?.offset) && position.offset >= 0 ? { offset: position.offset } : {}),
+  }
+  if (hasStart && !hasN) {
+    delete nextPlayback.n
+    delete nextPlayback.offset
+  }
+  const updated = get('UPDATE chapters SET playback=?,playback_rev=playback_rev+1 WHERE id=? AND playback_rev=? RETURNING playback_rev AS playbackRev',
+    json(nextPlayback), chapter, row.playbackRev)
+  if (!updated) throw fault('PLAYBACK_CONFLICT')
+  return { ok: true, jobId, pinnedJob: jobId, playbackRev: updated.playbackRev, pinnedAt: now, pinMode: 'explicit' }
+}
+
+function restorePreviousScriptVersion({ chapter, baseRev, missingRoleAction = null } = {}) {
+  if (typeof chapter !== 'string' || !chapter) throw fault('INVALID_INPUT')
+  const current = get('SELECT c.*, b.roles_rev AS rolesRev FROM chapters c JOIN books b ON b.id=c.book WHERE c.id=?', chapter)
+  if (!current) throw fault('CHAPTER_NOT_FOUND')
+  if (Number.isSafeInteger(baseRev) && current.rev !== baseRev) {
+    throw fault('VERSION_CONFLICT', { id: chapter, rev: current.rev, rolesRev: current.rolesRev })
+  }
+  const prevRow = get("SELECT * FROM chapter_script_versions WHERE chapter=? AND slot='previous'", chapter)
+  if (!prevRow) throw fault('PREVIOUS_SCRIPT_NOT_FOUND')
+  if (hashTextSha256(current.text) !== prevRow.text_sha256) throw fault('CANDIDATE_STALE')
+  assertIdle(current.book, chapter)
+
+  const prevEditorial = parse(prevRow.editorial_json)
+  const bookRoles = all('SELECT id,name,meta FROM roles WHERE book=?', current.book)
+    .map(r => ({ ...r, meta: parse(r.meta) }))
+  const existingRoleIds = new Set([narrator.id, ...bookRoles.map(r => r.id)])
+  const referencedIds = new Set()
+  for (const line of (Array.isArray(prevEditorial?.lines) ? prevEditorial.lines : [])) {
+    if (line?.roleId && line.roleId !== narrator.id) referencedIds.add(line.roleId)
+  }
+  for (const ann of Object.values(prevEditorial?.annotations ?? {})) {
+    if (ann?.roleId && ann.roleId !== narrator.id) referencedIds.add(ann.roleId)
+  }
+  const mergedMap = new Map()
+  const deletedRoleIds = []
+  for (const rid of referencedIds) {
+    if (existingRoleIds.has(rid)) continue
+    const byHint = bookRoles.find(r => r.meta?.mergedFrom?.includes?.(rid))
+    if (byHint) mergedMap.set(rid, byHint.id)
+    else deletedRoleIds.push(rid)
+  }
+  if (deletedRoleIds.length > 0 && !['recreate', 'narrator'].includes(missingRoleAction)) {
+    return {
+      ok: false,
+      needsRoleResolution: true,
+      missingRoles: deletedRoleIds.map(id => ({ id, name: prevEditorial?.roleNames?.[id] || id })),
+    }
+  }
+  let rolesChanged = false
+  const roleRemap = new Map(mergedMap)
+  if (deletedRoleIds.length > 0 && missingRoleAction === 'recreate') {
+    for (const rid of deletedRoleIds) {
+      const name = prevEditorial?.roleNames?.[rid] || ('角色-' + rid.slice(0, 6))
+      run('INSERT INTO roles(book,id,name,gender,age,voices,meta) VALUES(?,?,?,?,?,?,NULL) ON CONFLICT(book,id) DO NOTHING',
+        current.book, rid, name, '', '', '{}')
+      rolesChanged = true
+    }
+  } else if (deletedRoleIds.length > 0 && missingRoleAction === 'narrator') {
+    for (const rid of deletedRoleIds) roleRemap.set(rid, narrator.id)
+  }
+  const remapId = id => (roleRemap.has(id) ? roleRemap.get(id) : id)
+  const restoredEditorial = { ...prevEditorial }
+  delete restoredEditorial.roleNames
+  if (Array.isArray(prevEditorial?.lines)) {
+    restoredEditorial.lines = prevEditorial.lines.map(line => line?.roleId ? { ...line, roleId: remapId(line.roleId) } : line)
+  }
+  if (prevEditorial?.annotations && typeof prevEditorial.annotations === 'object') {
+    restoredEditorial.annotations = Object.fromEntries(
+      Object.entries(prevEditorial.annotations).map(([k, v]) => [k, v?.roleId ? { ...v, roleId: remapId(v.roleId) } : v]),
+    )
+  }
+  const curEditorial = parse(current.editorial)
+  if (curEditorial) {
+    const matchedCurAudio = findMatchedCompleteAudioJob(chapter, current.rev)
+    const curWithNames = { ...curEditorial, roleNames: { ...collectBookRoleNames(current.book), ...(curEditorial.roleNames ?? {}) } }
+    run(`UPDATE chapter_script_versions SET
+        version_id=?, job_id=?, base_rev=?, base_roles_rev=?, text_sha256=?,
+        provider=?, editorial_json=?, audio_job_id=?, created=?
+      WHERE chapter=? AND slot='previous'`,
+    randomUUID(), curEditorial.resultJob ?? null, current.rev, current.rolesRev, prevRow.text_sha256,
+    curEditorial.provider ?? 'builtin', json(curWithNames), matchedCurAudio?.id ?? null, Date.now(), chapter)
+  } else {
+    run("DELETE FROM chapter_script_versions WHERE chapter=? AND slot='previous'", chapter)
+  }
+  if (rolesChanged) run('UPDATE books SET roles_rev=roles_rev+1 WHERE id=?', current.book)
+  run('UPDATE chapters SET rev=rev+1, editorial=? WHERE id=? AND rev=?', json(restoredEditorial), chapter, current.rev)
+  remapReviewMarks(chapter, restoredEditorial)
+
+  let audioRestored = false
+  let playbackRev = current.playback_rev
+  if (prevRow.audio_job_id) {
+    const audioJob = get('SELECT id,state,spec,progress FROM jobs WHERE id=? AND chapter=?', prevRow.audio_job_id, chapter)
+    const parts = audioJob ? (parse(audioJob.progress)?.parts ?? []) : []
+    const complete = Boolean(audioJob && audioJob.state === 'completed' && parse(audioJob.spec)?.purpose === 'generate'
+      && parse(audioJob.progress)?.partsOpen !== true && parts.length > 0
+      && parts.every(part => Boolean(get('SELECT 1 ok FROM audio WHERE chapter=? AND key=?', chapter, part.key))))
+    if (complete) {
+      const pinned = pinChapterPlayback({ chapter, jobId: prevRow.audio_job_id, expectedPlaybackRev: current.playback_rev })
+      audioRestored = true
+      playbackRev = pinned.playbackRev
+    }
+  }
+  return {
+    ok: true,
+    chapter,
+    rev: current.rev + 1,
+    rolesRev: get('SELECT roles_rev FROM books WHERE id=?', current.book)?.roles_rev ?? current.rolesRev,
+    editorialResultJob: restoredEditorial.resultJob ?? null,
+    audioRestored,
+    audioJobId: audioRestored ? prevRow.audio_job_id : null,
+    playbackRev,
+    mergedRoleRemap: Object.fromEntries(mergedMap),
+  }
+}
+
+function saveRoleBook({ book, baseRolesRev, roles: rolePatches = [], seq = null, allowCancelPaused = false } = {}) {
+  if (typeof book !== 'string' || !book || !Array.isArray(rolePatches) || !rolePatches.length) {
+    throw fault('INVALID_INPUT')
+  }
+  const bookRow = get('SELECT id, roles_rev AS rolesRev FROM books WHERE id=?', book)
+  if (!bookRow) throw fault('BOOK_NOT_FOUND')
+  if (Number.isSafeInteger(baseRolesRev) && bookRow.rolesRev !== baseRolesRev) {
+    const latestRoles = all('SELECT id, name, voices FROM roles WHERE book=?', book).map(r => ({
+      id: r.id,
+      name: r.name,
+      voices: parse(r.voices) ?? {},
+    }))
+    throw fault('VERSION_CONFLICT', { book, rolesRev: bookRow.rolesRev, roles: latestRoles })
+  }
+  const { roles, changed, scope, renamed, changedRoleNames } = applyRoles(book, rolePatches)
+  let affectedChapterIds = []
+  if (scope === 'book') {
+    affectedChapterIds = all('SELECT id FROM chapters WHERE book=?', book).map(r => r.id)
+  } else if (scope.roles?.size) {
+    const needles = [...scope.roles].map(roleId => '"roleId":' + JSON.stringify(roleId))
+    const roleClause = needles.map(() => "instr(ifnull(editorial,''), ?) > 0").join(' OR ')
+    affectedChapterIds = all(`SELECT id FROM chapters WHERE book=? AND (${roleClause})`, book, ...needles).map(r => r.id)
+  }
+  if (affectedChapterIds.length) {
+    guardAffectedRoleTasks(book, affectedChapterIds, { allowCancelPaused })
+  }
+  if (changed) run('UPDATE books SET roles_rev=roles_rev+1 WHERE id=?', book)
+  const bookWide = changed && (!SCOPED_ROLE_REV || scope === 'book')
+  if (bookWide) {
+    run('UPDATE chapters SET rev=rev+1 WHERE book=?', book)
+  } else if (scope.roles?.size || renamed.length) {
+    const needles = scope.roles ? [...scope.roles].map(roleId => '"roleId":' + JSON.stringify(roleId)) : []
+    const roleClause = needles.length ? needles.map(() => "instr(ifnull(editorial,''), ?) > 0").join(' OR ') : '0'
+    const renameClause = renamed.length
+      ? renamed.map(() => "(instr(ifnull(editorial,''), ?) > 0 AND (instr(text, ?) > 0 OR instr(text, ?) > 0 OR instr(text, ?) > 0 OR instr(text, ?) > 0))").join(' OR ')
+      : '0'
+    const renameArgs = renamed.flatMap(item => ['"roleId":' + JSON.stringify(item.id), item.from + ':', item.from + '：', item.to + ':', item.to + '：'])
+    run(`UPDATE chapters SET rev=rev+1 WHERE book=? AND (${roleClause} OR ${renameClause})`, book, ...needles, ...renameArgs)
+  }
+  if (changedRoleNames.length && affectedChapterIds.length) {
+    const marks = affectedChapterIds.map(() => '?').join(',')
+    run(`UPDATE chapters SET voice_dirty=1 WHERE id IN (${marks})`, ...affectedChapterIds)
+  }
+  return {
+    book,
+    roles,
+    rolesRev: bookRow.rolesRev + Number(changed),
+    affectedChapterIds,
+    changedRoleNames,
+    ...(seq !== null ? { seq } : {}),
+  }
+}
+
 function mergeRolesPair({ book, sourceId, targetId } = {}) {
   if (typeof book !== 'string' || !book.trim() || typeof sourceId !== 'string' || typeof targetId !== 'string') throw fault('INVALID_INPUT')
   const bookId = book.trim()
@@ -2952,11 +3780,13 @@ function mergeRolesPair({ book, sourceId, targetId } = {}) {
   }
   const srcMeta = parse(src.meta) ?? {}
   const dstMeta = parse(dst.meta) ?? {}
-  const nextAliases = mergeAliases(dstMeta.aliases, [src.name, ...(Array.isArray(srcMeta.aliases) ? srcMeta.aliases : [])], dst.name)
+  const mergedAliases = mergeAliases(dstMeta.aliases, [src.name, ...(Array.isArray(srcMeta.aliases) ? srcMeta.aliases : [])], dst.name)
+  const mergedFrom = [...new Set([...(Array.isArray(dstMeta.mergedFrom) ? dstMeta.mergedFrom : []), sourceId, ...(Array.isArray(srcMeta.mergedFrom) ? srcMeta.mergedFrom : [])])]
   const nextMeta = {
     ...dstMeta,
+    mergedFrom,
     ...(dstMeta.cloudCharacterId || srcMeta.cloudCharacterId ? { cloudCharacterId: dstMeta.cloudCharacterId || srcMeta.cloudCharacterId } : {}),
-    ...(nextAliases.length ? { aliases: nextAliases } : {}),
+    ...(mergedAliases.length ? { aliases: mergedAliases } : {}),
     ...(dstMeta.personality || srcMeta.personality ? { personality: dstMeta.personality || srcMeta.personality } : {}),
     ...(dstMeta.stableIdentity || srcMeta.stableIdentity ? { stableIdentity: dstMeta.stableIdentity || srcMeta.stableIdentity } : {}),
     ...(dstMeta.qwenVoiceDesign || srcMeta.qwenVoiceDesign ? { qwenVoiceDesign: dstMeta.qwenVoiceDesign || srcMeta.qwenVoiceDesign } : {}),
@@ -3084,6 +3914,13 @@ parentPort.on('message', ({ id, statements, transaction, close, command, args, r
     else if (command === 'saveNote') value = saveNote(args)
     else if (command === 'deleteNote') value = deleteNote(args)
     else if (command === 'archiveAndPutAudio') value = archiveAndPutAudio(args)
+    else if (command === 'writePartAudioIndex') { writePartAudioIndex(args.chapter, args.key, args.partMeta, args.engine ?? null); value = { ok: true } }
+    else if (command === 'listPartAudioHistory') value = listPartAudioHistory(args)
+    else if (command === 'setChapterVoiceDirty') value = setChapterVoiceDirty(args)
+    else if (command === 'markRoleRefreshDirty') value = markRoleRefreshDirty(args)
+    else if (command === 'acceptChapterAudio') value = acceptChapterAudio(args)
+    else if (command === 'applyCachedCompletedJob') value = applyCachedCompletedJob(args)
+    else if (command === 'syncLaivoxVoiceRevisions') value = syncLaivoxVoiceRevisions(args)
     else if (command === 'listTakes') value = listTakes(args)
     else if (command === 'takeCounts') value = takeCounts(args)
     else if (command === 'activateTake') value = activateTake(args)
@@ -3121,13 +3958,20 @@ parentPort.on('message', ({ id, statements, transaction, close, command, args, r
     else if (command === 'switchPlaybackMode') value = switchPlaybackMode(args)
     else if (command === 'mergeCloudRoles') value = mergeCloudRoles(args)
     else if (command === 'mergeRolesPair') value = mergeRolesPair(args)
+    else if (command === 'saveScriptVersionCandidate') value = saveScriptVersionCandidate(args)
+    else if (command === 'getScriptVersionSlot') value = getScriptVersionSlot(args)
+    else if (command === 'deleteScriptVersionSlot') value = deleteScriptVersionSlot(args)
+    else if (command === 'adoptScriptVersionCandidate') value = adoptScriptVersionCandidate(args)
+    else if (command === 'restorePreviousScriptVersion') value = restorePreviousScriptVersion(args)
+    else if (command === 'pinChapterPlayback') value = pinChapterPlayback(args)
+    else if (command === 'saveRoleBook') value = saveRoleBook(args)
     else value = statements.map(({ sql, args, mode, expect }) => {
       const result = db.prepare(sql)[mode](...args)
       if (expect !== undefined && result.changes !== expect) throw new Error('VERSION_CONFLICT')
       return result
     })
     if (receipt && !previous) {
-      const result = command === 'saveProduction' ? value : value.slice(-args.count).map(row => row.id)
+      const result = (command === 'saveProduction' || command === 'saveRoleBook') ? value : value.slice(-args.count).map(row => row.id)
       record(receipt, result)
       if (args?.grant) writeOperationGrant({ ...args.grant, operationId: args.grant.operationId ?? receipt.id }, result)
       if (batchParent) {

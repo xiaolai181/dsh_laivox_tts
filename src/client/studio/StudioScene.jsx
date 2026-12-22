@@ -24,23 +24,56 @@ function cloneEditorial(editorial) {
 // The step cards navigate the chapter. Starting and stopping work stays on the
 // production bar, including the link into this chapter's task list.
 export function StudioScene({ w, player, width = 1024, openLexicon, openVoices, lexiconRev = 0, tab, change, roleData, staleScript, saveCreation, saveCreationAndListen, cancelCreation, openQueue, externalFocus, onExternalFocusApplied }) {
+  const chapter = w.chapter
   const [newRole, setNewRole] = useState(null)
   const [focus, setFocus] = useState(null)
   const [, bumpUndo] = useState(0)
   const [autoCast, setAutoCast] = useState(null)
-  const [selectedPartId, setSelectedPartId] = useState(null)
+  const savedStudioCtx = chapter?.id ? w.getStudioView?.(chapter.id) : null
+  const [selectedPartId, setSelectedPartId] = useState(() => savedStudioCtx?.selectedPartId ?? null)
   const [lexiconRules, setLexiconRules] = useState([])
+  const [previewingCandidate, setPreviewingCandidate] = useState(false)
+  const [onlyDiffs, setOnlyDiffs] = useState(false)
+  const [diffCursor, setDiffCursor] = useState(0)
+  const [versionBusy, setVersionBusy] = useState(false)
+  const [pendingVersionConfirm, setPendingVersionConfirm] = useState(null)
+  const [baseModifiedModal, setBaseModifiedModal] = useState(null)
+  const [missingRolesModal, setMissingRolesModal] = useState(null)
   const adoptRef = useRef(null)
   const undoRef = useRef({ key: '', stack: null })
-  const chapter = w.chapter
   const stackKey = chapter ? `${chapter.id}:${chapter.rev}:${chapter.editorialResultJob ?? ''}` : ''
+  const candidate = chapter?.editorialCandidate ?? null
+  const candidateSummary = chapter?.editorialCandidateSummary ?? null
+  const hasCandidate = Boolean(candidate || candidateSummary)
+  const candidateDiffs = Array.isArray(candidate?.diffs) ? candidate.diffs : []
+  const op = chapter?.operation
+  const chapterOpActive = Boolean(op && ['queued', 'running', 'paused'].includes(op.state))
+  const castingActive = Boolean(op && ['queued', 'running'].includes(op.state) && (op.purpose === 'cast' || op.stage === 'scripting' || op.stage === 'metadata' || op.stage === 'cleaning'))
+  const scriptLocked = Boolean(castingActive || previewingCandidate)
+  const scriptLockReason = castingActive
+    ? t('后台正在重新编剧，当前剧本暂为只读；完成后可先对比再决定是否采用。')
+    : previewingCandidate
+      ? t('正在预览候选剧本对比，退出预览或采用后可继续编辑。')
+      : ''
 
   useEffect(() => {
     adoptRef.current = null
     setNewRole(null)
     setAutoCast(null)
     setSelectedPartId(null)
+    setPreviewingCandidate(false)
+    setOnlyDiffs(false)
+    setDiffCursor(0)
+    setPendingVersionConfirm(null)
+    setMissingRolesModal(null)
   }, [chapter?.id])
+
+  useEffect(() => {
+    if (!hasCandidate && previewingCandidate) {
+      setPreviewingCandidate(false)
+      setOnlyDiffs(false)
+    }
+  }, [hasCandidate, previewingCandidate])
 
   useEffect(() => {
     if (!chapter?.book) { setLexiconRules([]); return }
@@ -108,7 +141,7 @@ export function StudioScene({ w, player, width = 1024, openLexicon, openVoices, 
   }
 
   useEffect(() => {
-    if (tab !== 'script' || !chapter || staleScript || w.busy) return undefined
+    if (tab !== 'script' || !chapter || staleScript || w.busy || scriptLocked) return undefined
     function onStudioKey(event) {
       if (!(event.ctrlKey || event.metaKey) || event.altKey || event.defaultPrevented) return
       if (event.target?.closest?.('input,textarea,select,[contenteditable="true"],dialog,[popover]')) return
@@ -125,7 +158,7 @@ export function StudioScene({ w, player, width = 1024, openLexicon, openVoices, 
     }
     window.addEventListener('keydown', onStudioKey)
     return () => window.removeEventListener('keydown', onStudioKey)
-  }, [tab, chapter?.id, staleScript, w.busy])
+  }, [tab, chapter?.id, staleScript, w.busy, scriptLocked])
 
   async function openAutoCastPreview() {
     if (!chapter) return
@@ -158,6 +191,23 @@ export function StudioScene({ w, player, width = 1024, openLexicon, openVoices, 
     }
   }
 
+  const roleNameMap = useMemo(() => {
+    const map = new Map([['narrator', t('旁白')]])
+    for (const r of roleData.roles ?? []) if (r?.id && r?.name) map.set(r.id, r.name)
+    for (const opItem of candidate?.roleOps ?? []) if (opItem?.roleId && opItem?.name && !map.has(opItem.roleId)) map.set(opItem.roleId, opItem.name)
+    return map
+  }, [roleData.roles, candidate?.roleOps])
+
+  const stagedForBook = useMemo(
+    () => (w.stagedVoices ?? []).filter(item => item.bookId === chapter?.book),
+    [w.stagedVoices, chapter?.book],
+  )
+  const stagedVoiceSig = useMemo(
+    () => stagedForBook.map(item => `${item.roleId}:${item.seq}:${JSON.stringify(item.voicePatch)}`).join('|'),
+    [stagedForBook],
+  )
+  const trimSilenceSig = String(Boolean(w.settings?.values?.audioDsp?.trimSilence))
+
   if (!chapter && w.booting) return <section className="lv-studio" role="status">{t("正在打开章节…")}</section>
   if (w.creating) return <section className="lv-studio">
     <h1>{w.appendBook ? t('添加章节') : t('新建书籍')}</h1>
@@ -186,10 +236,101 @@ export function StudioScene({ w, player, width = 1024, openLexicon, openVoices, 
     setFocus({ token: Date.now(), roleId: id, partId: part.id })
     change('script')
   }
+  async function runVersionAction(action, extra = {}) {
+    if (!chapter || versionBusy || typeof w.candidateAction !== 'function') return
+    if ((action === 'adopt' || action === 'restore-previous') && !extra.skipDraftConfirm && w.scriptDraft) {
+      setPendingVersionConfirm({ action, extra })
+      return
+    }
+    setVersionBusy(true)
+    try {
+      const res = await w.candidateAction(action, extra)
+      if (res?.baseModified) {
+        setBaseModifiedModal({ extra })
+        return
+      }
+      if (res?.needsRoleResolution) {
+        setMissingRolesModal({ missingRoles: res.missingRoles ?? [], extra })
+        return
+      }
+      if (res?.ok && action === 'adopt') {
+        setPreviewingCandidate(false)
+        setOnlyDiffs(false)
+        w.flashNotice(deferText(() => t('已采用候选剧本')))
+      } else if (res?.ok && action === 'restore-previous') {
+        setPreviewingCandidate(false)
+        setOnlyDiffs(false)
+        w.flashNotice(deferText(() => res.audioRestored ? t('已恢复上一版剧本及对应音轨') : t('已恢复上一版剧本')))
+      } else if ((res?.ok || res?.deleted) && action === 'discard') {
+        setPreviewingCandidate(false)
+        setOnlyDiffs(false)
+        w.flashNotice(deferText(() => t('已放弃候选剧本，现行剧本与角色未受影响')))
+      }
+    } finally {
+      setVersionBusy(false)
+    }
+  }
+
+  function jumpDiff(step) {
+    if (!candidateDiffs.length) return
+    const nextIdx = (diffCursor + step + candidateDiffs.length) % candidateDiffs.length
+    setDiffCursor(nextIdx)
+    const item = candidateDiffs[nextIdx]
+    const targetId = item?.prevLines?.[0]?.id ?? item?.anchorLineId
+    if (targetId != null) {
+      setFocus({ token: Date.now(), partId: targetId, openEdit: false })
+    }
+  }
+
   const activeFocus = focus ?? externalFocus
   const wideStudio = width >= 1024
-  return <section className="lv-studio" data-wide={wideStudio || undefined}><header className="lv-heading"><h1>{chapter.title}</h1><div className="lv-inline">{openLexicon && <button type="button" className="lv-subtle" onClick={openLexicon}><Icon name="BookText"/>{" " + t('发音词典')}</button>}<button disabled={!chapter.previousId || w.busy} onClick={()=>w.navigate({chapter:chapter.previousId,keepScene:true})}>{t("上一章")}</button><button disabled={!chapter.nextId || w.busy} onClick={()=>w.navigate({chapter:chapter.nextId,keepScene:true})}>{t("下一章")}</button></div></header>
+  const candStats = candidate?.stats ?? candidateSummary?.stats ?? {}
+  const candVersionId = candidate?.versionId ?? candidateSummary?.versionId ?? null
+  const activeTaskTitle = chapterOpActive ? t('本章有进行中或暂停的制作任务，请先完成或停止后再切换剧本版本') : undefined
+  const diffKindLabel = kind => ({ added: t('新增'), removed: t('删除'), 'split-merged': t('拆分/合并'), role: t('角色变更'), text: t('台词变更'), acting: t('演绎变更'), changed: t('变更') }[kind] || t('变更'))
+  return <section className="lv-studio" data-wide={wideStudio || undefined}><header className="lv-heading"><h1>{chapter.title}</h1><div className="lv-inline">{chapter.hasPreviousEditorial && <button type="button" className="lv-subtle" disabled={w.busy || versionBusy || chapterOpActive} title={activeTaskTitle} onClick={() => void runVersionAction('restore-previous')}>{t('恢复上一版剧本')}</button>}{openLexicon && <button type="button" className="lv-subtle" onClick={openLexicon}><Icon name="BookText"/>{" " + t('发音词典')}</button>}<button disabled={!chapter.previousId || w.busy} onClick={()=>w.navigate({chapter:chapter.previousId,keepScene:true})}>{t("上一章")}</button><button disabled={!chapter.nextId || w.busy} onClick={()=>w.navigate({chapter:chapter.nextId,keepScene:true})}>{t("下一章")}</button></div></header>
     <ProductionBar w={w} openQueue={() => openQueue()}/>
+    {hasCandidate && <div className="lv-studio-hint" role="region" aria-label={t('候选剧本确认')}>
+      <div>
+        <strong>{t('新编剧候选已就绪（采用前不影响现行剧本与收听）')}</strong>
+        <small className="lv-muted">
+          {t('新增 {added} · 删除 {removed} · 拆分/合并 {split} · 改派角色 {role} · 保留锁定 {locked}', {
+            added: candStats.added ?? 0,
+            removed: candStats.removed ?? 0,
+            split: candStats.splitMerged ?? 0,
+            role: candStats.roleChanged ?? 0,
+            locked: candStats.lockedKept ?? 0,
+          })}
+        </small>
+      </div>
+      <div className="lv-inline">
+        <button type="button" disabled={versionBusy} onClick={() => {
+          setPreviewingCandidate(v => {
+            const next = !v
+            setOnlyDiffs(next)
+            return next
+          })
+          change('script')
+        }}>{previewingCandidate ? t('退出预览') : t('查看差异')}</button>
+        <button type="button" disabled={versionBusy} onClick={() => void runVersionAction('discard', candVersionId ? { versionId: candVersionId } : {})}>{t('放弃候选')}</button>
+        <button type="button" className="lv-primary" disabled={versionBusy || chapterOpActive} title={activeTaskTitle} onClick={() => void runVersionAction('adopt', { versionId: candVersionId })}>{t('采用新版')}</button>
+      </div>
+    </div>}
+    {previewingCandidate && hasCandidate && tab === 'script' && <div className="lv-panel-content" role="region" aria-label={t('候选剧本差异对比')}>
+      <div className="lv-inline">
+        <button type="button" disabled={!candidateDiffs.length} onClick={() => jumpDiff(-1)}>{t('上一处差异')}</button>
+        <button type="button" disabled={!candidateDiffs.length} onClick={() => jumpDiff(1)}>{t('下一处差异')}</button>
+        <label className="lv-check"><input type="checkbox" checked={onlyDiffs} onChange={e => setOnlyDiffs(e.target.checked)}/>{t('只看差异句')}</label>
+        <small className="lv-muted">{candidateDiffs.length ? t('第 {cur} / {total} 处差异', { cur: Math.min(diffCursor + 1, candidateDiffs.length), total: candidateDiffs.length }) : t('未检测到台词差异')}</small>
+      </div>
+      {onlyDiffs && candidateDiffs.length > 0 && <div className="lv-diff-list">
+        {candidateDiffs.map((diff, idx) => <article key={`${diff.index}-${diff.start}-${diff.end}`} className="lv-diff-card" data-active={idx === diffCursor || undefined}>
+          <div className="lv-inline"><strong>{diffKindLabel(diff.kind)}</strong>{diff.nextLines?.some(l => l?.manualLocked) && <span className="lv-chip">{t('锁定保留')}</span>}</div>
+          {diff.prevLines?.length > 0 && <p className="lv-muted"><small>{t('原版')}：</small>{diff.prevLines.map(l => `${roleNameMap.get(l.roleId) ?? t('历史角色')}：${l.content ?? l.source ?? ''}`).join(' / ')}</p>}
+          {diff.nextLines?.length > 0 && <p><small>{t('候选')}：</small>{diff.nextLines.map(l => `${roleNameMap.get(l.roleId) ?? t('历史角色')}：${l.content ?? l.source ?? ''}`).join(' / ')}</p>}
+        </article>)}
+      </div>}
+    </div>}
     <PipelineHeader w={w} tab={tab} change={change} shownEngine={shownEngine}/>
     {tab==='text' && <>
       <TextStep w={w} staleScript={Boolean(staleScript)} onAutoCast={() => void openAutoCastPreview()}/>
@@ -200,14 +341,37 @@ export function StudioScene({ w, player, width = 1024, openLexicon, openVoices, 
     </>}
     {tab==='script' && <>
       {needsScript && <div className="lv-studio-hint"><div><span>{t("还没有台词。可以先让 AI 编剧，检查后再合成，也可对结构化剧本按格式自动分角。")}</span><small className="lv-muted">{t('推荐使用「LaiVox 云端精编」实现跨章人物建档与精细演播指令，也可选用「本地基础分角」快速出初稿。')}</small></div><div className="lv-inline"><button type="button" className="lv-primary" disabled={w.busy || productionView(chapter, w.options).active} title={productionView(chapter, w.options).active ? t('本章制作进行中') : undefined} onClick={async () => { if (chapter?.book && typeof w.saveBookPreferences === 'function') await w.saveBookPreferences(chapter.book, { editorialProvider: 'laivox-cloud' }); void w.generate('cast', false, '', { editorialProvider: 'laivox-cloud' }) }}>{t('LaiVox 云端精编')}</button><button type="button" disabled={w.busy || productionView(chapter, w.options).active} title={productionView(chapter, w.options).active ? t('本章制作进行中') : undefined} onClick={async () => { if (chapter?.book && typeof w.saveBookPreferences === 'function') await w.saveBookPreferences(chapter.book, { editorialProvider: 'builtin' }); void w.generate('cast', false, '', { editorialProvider: 'builtin' }) }}>{t('本地基础分角')}</button><button type="button" disabled={w.busy || productionView(chapter, w.options).active} title={t('适用于自带「角色：台词」格式的文本')} onClick={() => void openAutoCastPreview()}>{t("按格式自动分角（不耗 AI）")}</button></div></div>}
-      <ScriptList key={chapter.id} chapter={chapter} roles={roleData.roles} draft={w.scriptDraft} setDraft={pushScriptDraft} restoreDraft={w.restoreScript} stale={Boolean(staleScript)} textDirty={w.draft.text!==undefined && w.draft.text!==chapter.text} notify={w.flashNotice} busy={w.busy} player={player} options={{ ...w.options, enginesList: w.engines }} generate={w.generate} jobAction={w.jobAction} includeRange={w.includeRange} wakePoll={w.wakePoll} actions={w.actions} openSettings={focus => w.setPanel(focus || 'production')} openRoles={() => change('roles')} openVoices={openVoices} openDay={() => void w.openUsageDayAction()} packPage={w.packLink || w.keyInfo?.packPage} onPreparePack={() => void w.preparePackLink?.()} focus={activeFocus} onFocusApplied={() => { if (focus) setFocus(null); if (externalFocus) onExternalFocusApplied?.() }} pendingCount={draftChanges(w).count} confirmSave={w.decide} saveVoice={w.saveRoleVoice} narratorSetting={w.settings.values.laivoxNarratorDefault} keyInfo={w.keyInfo} packIdentity={w.packIdentity} reviewMarks={w.reviewMarks} onToggleMark={w.toggleReviewMark} onUndo={undoScript} onRedo={redoScript} canUndo={Boolean(undoRef.current.stack?.canUndo)} canRedo={Boolean(undoRef.current.stack?.canRedo)} onRefreshChapter={() => w.refresh(undefined, undefined, true)} wideLayout={wideStudio} selectedPartId={selectedPartId} onSelectPart={setSelectedPartId} openLexicon={openLexicon} lexiconRules={lexiconRules} favoriteVoices={w.favoriteVoices} newRole={part=>{adoptRef.current=part;setNewRole({token:Date.now(),chapterId:chapter.id});change('roles')}}/>
+      <ScriptList key={chapter.id} chapter={chapter} roles={roleData.roles} draft={w.scriptDraft} setDraft={pushScriptDraft} restoreDraft={w.restoreScript} stale={Boolean(staleScript)} textDirty={w.draft.text!==undefined && w.draft.text!==chapter.text} forceReadOnly={scriptLocked} readOnlyReason={scriptLockReason} notify={w.flashNotice} busy={w.busy} player={player} options={{ ...w.options, enginesList: w.engines, stagedVoiceSig, lexiconRev, trimSilenceSig }} viewContext={savedStudioCtx} onSaveViewContext={patch => chapter?.id && w.saveStudioView?.(chapter.id, patch)} generate={w.generate} jobAction={w.jobAction} includeRange={w.includeRange} wakePoll={w.wakePoll} actions={w.actions} openSettings={focus => w.setPanel(focus || 'production')} openRoles={() => change('roles')} openVoices={openVoices} openDay={() => void w.openUsageDayAction()} packPage={w.packLink || w.keyInfo?.packPage} onPreparePack={() => void w.preparePackLink?.()} focus={activeFocus} onFocusApplied={() => { if (focus) setFocus(null); if (externalFocus) onExternalFocusApplied?.() }} pendingCount={draftChanges(w).count} confirmSave={w.decide} saveVoice={w.saveRoleVoice} narratorSetting={w.settings.values.laivoxNarratorDefault} keyInfo={w.keyInfo} packIdentity={w.packIdentity} reviewMarks={w.reviewMarks} onToggleMark={w.toggleReviewMark} onUndo={undoScript} onRedo={redoScript} canUndo={!scriptLocked && Boolean(undoRef.current.stack?.canUndo)} canRedo={!scriptLocked && Boolean(undoRef.current.stack?.canRedo)} onRefreshChapter={() => w.refresh(undefined, undefined, true)} wideLayout={wideStudio} selectedPartId={selectedPartId} onSelectPart={id => { setSelectedPartId(id); if (chapter?.id) w.saveStudioView?.(chapter.id, { selectedPartId: id }) }} openLexicon={openLexicon} lexiconRules={lexiconRules} favoriteVoices={w.favoriteVoices} newRole={part=>{adoptRef.current=part;setNewRole({token:Date.now(),chapterId:chapter.id});change('roles')}}/>
       {w.options.mode === 'multi' && <div className="lv-studio-next">
         <small>{t('台词确认后，可集中调整全章各角色的配音音色。')}</small>
         <button type="button" className="lv-subtle" onClick={() => change('roles')}>{t('下一步：核对角色音色')}</button>
       </div>}
       {wideStudio && timelineGroups.length > 0 && <MultiTrackTimeline groups={timelineGroups} roles={roleData.roles} player={player} chapter={chapter} selectedPartId={selectedPartId} onSelectPart={part => { setSelectedPartId(part.id); setFocus({ token: Date.now(), partId: part.id, openEdit: false }) }} audioDsp={w.settings?.values?.audioDsp} clearListen={w.clearListen}/>}
     </>}
-    {tab==='roles' && <RoleBoard keyInfo={w.keyInfo} packHref={w.packLink || w.keyInfo?.packPage || ''} onPreparePack={() => void w.preparePackLink?.()} narratorSetting={w.settings.values.laivoxNarratorDefault} shownEngine={shownEngine} openSettings={focus => w.setPanel(focus || 'production')} openVoices={openVoices} onRefreshChapter={() => w.refresh(undefined, undefined, true)} onUpgradeCloudCast={async () => { if (w.keyInfo?.configured === false) { w.setPanel('laivox'); return } if (chapter?.book && typeof w.saveBookPreferences === 'function') await w.saveBookPreferences(chapter.book, { editorialProvider: 'laivox-cloud' }); void w.generate('cast', false, '', { editorialProvider: 'laivox-cloud' }) }} requestNew={newRole} onConsumeNewRole={() => setNewRole(null)} onCancelNewRole={() => { adoptRef.current = null; setNewRole(null) }} openScript={roleId => { setFocus({ token: Date.now(), roleId, partId: null }); change('script') }} onCreated={created} onBlankCreate={() => { adoptRef.current = null }} saveProfile={w.saveRoleProfile} {...roleData} chapter={chapter} roleDraft={w.roleDraft} scriptDraft={w.scriptDraft} edit={w.editRole} saveVoice={w.saveRoleVoice} savingRoleIds={w.savingRoleIds} upgradeRule={w.upgradeVoiceRule} decide={w.decide} resolve={w.chooseRoleConflict} discard={w.discardRoles} options={{ ...w.options, enginesList: w.engines }} favoriteVoices={w.favoriteVoices} player={player} notify={w.flashNotice} busy={w.busy}/>}
+    {tab==='roles' && <>
+      {stagedForBook.length > 0 && <div className="lv-studio-hint" role="status">
+        <div>
+          <strong>{stagedForBook.some(i => i.conflict)
+            ? t('预选音色与并发修改冲突，请确认是否覆盖')
+            : stagedForBook.some(i => i.needsPausedConfirm)
+              ? t('存在受影响的已暂停任务，确认后才会取消暂停并应用预选音色')
+              : t('已预选 {count} 个待应用音色（当前制作任务完成后自动生效）', { count: stagedForBook.length })}</strong>
+          <small className="lv-muted">{stagedForBook.map(item => item.roleName || item.roleId).join('、')}</small>
+        </div>
+        <div className="lv-inline">
+          {stagedForBook.some(i => i.needsPausedConfirm) && <button type="button" className="lv-primary" onClick={() => void w.flushStagedVoices?.({ allowPaused: true, targetBookId: chapter.book })}>
+            {t('确认取消暂停并应用')}
+          </button>}
+          {stagedForBook.some(i => i.conflict) && <button type="button" className="lv-primary" onClick={() => void w.flushStagedVoices?.({ forceConflict: true, targetBookId: chapter.book })}>
+            {t('仍以此预选覆盖')}
+          </button>}
+          {stagedForBook.map(item => <button key={`${item.bookId}-${item.roleId}`} type="button" className="lv-subtle" onClick={() => w.cancelStagedVoice?.(item.bookId, item.roleId)}>
+            {t('取消预选：{name}', { name: item.roleName || item.roleId })}
+          </button>)}
+        </div>
+      </div>}
+      <RoleBoard keyInfo={w.keyInfo} packHref={w.packLink || w.keyInfo?.packPage || ''} onPreparePack={() => void w.preparePackLink?.()} narratorSetting={w.settings.values.laivoxNarratorDefault} shownEngine={shownEngine} openSettings={focus => w.setPanel(focus || 'production')} openVoices={openVoices} onRefreshVoices={w.refreshLaivoxVoices} refreshingVoices={w.refreshingVoices} onRefreshChapter={() => w.refresh(undefined, undefined, true)} onUpgradeCloudCast={async () => { if (w.keyInfo?.configured === false) { w.setPanel('laivox'); return } if (chapter?.book && typeof w.saveBookPreferences === 'function') await w.saveBookPreferences(chapter.book, { editorialProvider: 'laivox-cloud' }); void w.generate('cast', false, '', { editorialProvider: 'laivox-cloud' }) }} requestNew={newRole} onConsumeNewRole={() => setNewRole(null)} onCancelNewRole={() => { adoptRef.current = null; setNewRole(null) }} openScript={roleId => { setFocus({ token: Date.now(), roleId, partId: null }); change('script') }} onCreated={created} onBlankCreate={() => { adoptRef.current = null }} saveProfile={w.saveRoleProfile} {...roleData} chapter={chapter} roleDraft={w.roleDraft} scriptDraft={w.scriptDraft} edit={w.editRole} saveVoice={w.saveRoleVoice} saveRolesBatch={w.saveRolesBatch} savingRoleIds={w.savingRoleIds} upgradeRule={w.upgradeVoiceRule} decide={w.decide} resolve={w.chooseRoleConflict} discard={w.discardRoles} options={{ ...w.options, enginesList: w.engines }} favoriteVoices={w.favoriteVoices} player={player} notify={w.flashNotice} busy={w.busy}/>
+    </>}
     {autoCast && <Overlay title={t('按格式自动分角预览')} close={() => !autoCast.applying && setAutoCast(null)}>
       <div className="lv-panel-content">
         {autoCast.loading ? <p role="status">{t('正在解析结构化剧本…')}</p> : <>
@@ -227,6 +391,53 @@ export function StudioScene({ w, player, width = 1024, openLexicon, openVoices, 
             </button>
           </div>
         </>}
+      </div>
+    </Overlay>}
+    {pendingVersionConfirm && <Overlay title={t('当前有未保存修改')} close={() => !versionBusy && setPendingVersionConfirm(null)}>
+      <div className="lv-panel-content">
+        <p>{t('切换或采用剧本版本将放弃当前未保存的剧本草稿，是否继续？')}</p>
+        <div className="lv-inline lv-dialog-actions">
+          <button type="button" disabled={versionBusy} onClick={() => setPendingVersionConfirm(null)}>{t('取消')}</button>
+          <button type="button" className="lv-primary" disabled={versionBusy} onClick={() => {
+            const next = pendingVersionConfirm
+            setPendingVersionConfirm(null)
+            void runVersionAction(next.action, { ...next.extra, skipDraftConfirm: true })
+          }}>{t('放弃草稿并继续')}</button>
+        </div>
+      </div>
+    </Overlay>}
+    {baseModifiedModal && <Overlay title={t('现行剧本已被修改')} close={() => !versionBusy && setBaseModifiedModal(null)}>
+      <div className="lv-panel-content">
+        <p>{t('生成候选期间现行剧本已被修改，是否以候选剧本覆盖现行剧本？')}</p>
+        <div className="lv-inline lv-dialog-actions">
+          <button type="button" disabled={versionBusy} onClick={() => setBaseModifiedModal(null)}>{t('取消')}</button>
+          <button type="button" className="lv-primary" disabled={versionBusy} onClick={() => {
+            const extra = baseModifiedModal.extra
+            setBaseModifiedModal(null)
+            void runVersionAction('adopt', { ...extra, skipDraftConfirm: true, forceOverwriteEdits: true })
+          }}>{t('覆盖并采用')}</button>
+        </div>
+      </div>
+    </Overlay>}
+    {missingRolesModal && <Overlay title={t('上一版包含已删除的角色')} close={() => !versionBusy && setMissingRolesModal(null)}>
+      <div className="lv-panel-content">
+        <p>{t('以下角色已从本书角色库中删除，请选择恢复方式：')}</p>
+        <div className="lv-chip-row">
+          {missingRolesModal.missingRoles.map(r => <span key={r.id} className="lv-chip">{r.name}</span>)}
+        </div>
+        <div className="lv-inline lv-dialog-actions">
+          <button type="button" disabled={versionBusy} onClick={() => setMissingRolesModal(null)}>{t('取消')}</button>
+          <button type="button" disabled={versionBusy} onClick={() => {
+            const extra = missingRolesModal.extra
+            setMissingRolesModal(null)
+            void runVersionAction('restore-previous', { ...extra, skipDraftConfirm: true, missingRoleAction: 'narrator' })
+          }}>{t('改派给旁白')}</button>
+          <button type="button" className="lv-primary" disabled={versionBusy} onClick={() => {
+            const extra = missingRolesModal.extra
+            setMissingRolesModal(null)
+            void runVersionAction('restore-previous', { ...extra, skipDraftConfirm: true, missingRoleAction: 'recreate' })
+          }}>{t('按原名重建角色')}</button>
+        </div>
       </div>
     </Overlay>}
   </section>

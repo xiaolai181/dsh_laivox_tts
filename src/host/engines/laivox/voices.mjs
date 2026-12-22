@@ -12,12 +12,23 @@ export async function laivoxBundledPreview(voice, signal) {
   return readFile(new URL(item.file, assets), { signal })
 }
 
-// The voice catalogue per account, kept as long as the account check. "My voices"
-// (uploaded in the browser extension) are asked for only when the gateway offers
-// them, and never take part in automatic assignment: only the presets do, so the
-// voices and audio keys of existing books stay as they were.
-export const CATALOG_TTL_MS = 10 * 60_000
+// The voice catalogue per account, kept for 60s with single-flight dedup and
+// epoch guard so stale responses never overwrite newer reference revisions.
+export const CATALOG_TTL_MS = 60_000
 const catalogs = new Map()
+const catalogInflight = new Map()
+let catalogEpoch = 0
+const revisionListeners = new Set()
+
+export function getCatalogEpoch() {
+  return catalogEpoch
+}
+
+export function onVoiceRevisionChange(cb) {
+  if (typeof cb !== 'function') return () => {}
+  revisionListeners.add(cb)
+  return () => { revisionListeners.delete(cb) }
+}
 
 function shape(list) {
   return (Array.isArray(list) ? list : []).filter(item => item && typeof item.id === 'string').map(item => {
@@ -26,18 +37,67 @@ function shape(list) {
   })
 }
 
-export async function laivoxCatalog(gateway, signal, { refresh = false, now = Date.now } = {}) {
+function revisionMapOf(voices) {
+  const map = {}
+  for (const item of voices ?? []) {
+    if (item?.id && typeof item.revision === 'string' && item.revision) map[item.id] = item.revision
+  }
+  return map
+}
+
+function diffRevisions(prevVoices, nextVoices) {
+  if (!Array.isArray(prevVoices) || !prevVoices.length) return []
+  const prev = new Map(prevVoices.map(item => [item.id, item.revision ?? '']))
+  const changed = []
+  for (const item of nextVoices) {
+    const oldRev = prev.get(item.id)
+    if (oldRev && item.revision && oldRev !== item.revision) changed.push(item.id)
+  }
+  return changed
+}
+
+export async function laivoxCatalog(gateway, signal, { refresh = false, maxAgeMs = null, now = Date.now } = {}) {
   const includeMine = gateway?.status?.features?.own_voices === true
-  const cacheKey = (gateway?.account ?? '') + (includeMine ? ':mine' : '')
+  const account = gateway?.account ?? ''
+  const cacheKey = account + (includeMine ? ':mine' : '')
   const cached = catalogs.get(cacheKey)
-  if (!refresh && cached && now() - cached.at < CATALOG_TTL_MS) return cached.voices
-  const voices = shape(await gateway.client.voices(signal, { includeMine }))
-  catalogs.set(cacheKey, { at: now(), voices })
-  return voices
+  const ttl = Number.isFinite(maxAgeMs) && maxAgeMs >= 0 ? maxAgeMs : CATALOG_TTL_MS
+  if (!refresh && cached && now() - cached.at < ttl) return cached.voices
+
+  const epochAtStart = catalogEpoch
+  const inflightKey = `${epochAtStart}\u0000${cacheKey}\u0000${refresh ? 1 : 0}`
+  const existing = catalogInflight.get(inflightKey)
+  if (existing) return existing
+
+  const promise = (async () => {
+    const voices = shape(await gateway.client.voices(signal, { includeMine }))
+    if (epochAtStart === catalogEpoch) {
+      const changedVoiceIds = diffRevisions(cached?.voices, voices)
+      if (changedVoiceIds.length) catalogEpoch += 1
+      catalogs.set(cacheKey, { at: now(), voices })
+      const revisions = revisionMapOf(voices)
+      for (const listener of [...revisionListeners]) {
+        try {
+          await listener({ account, voices, revisions, changedVoiceIds })
+        } catch {
+          // Listener errors must never block catalog callers.
+        }
+      }
+    }
+    return voices
+  })()
+
+  catalogInflight.set(inflightKey, promise)
+  try {
+    return await promise
+  } finally {
+    if (catalogInflight.get(inflightKey) === promise) catalogInflight.delete(inflightKey)
+  }
 }
 
 export function forgetCatalogs() {
   catalogs.clear()
+  catalogEpoch += 1
   previews.clear()
   previewBytes = 0
 }

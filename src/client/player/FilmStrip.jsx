@@ -12,7 +12,7 @@ function isPartRetaking(part, op) {
   return (op.ranges ?? []).some(range => part.start < range[1] && part.end > range[0])
     || (Array.isArray(op.partIds) && ownIds.some(pid => op.partIds.includes(pid)))
 }
-export function FilmStrip({ player, chapter, listenFrom, clearListen }) {
+export function FilmStrip({ player, chapter, listenFrom, onSelectMissing, clearListen }) {
   const s = useSyncExternalStore(player.subscribe, player.getSnapshot)
   const root = useRef(null)
   const id=useId()
@@ -81,7 +81,11 @@ export function FilmStrip({ player, chapter, listenFrom, clearListen }) {
   function seek(n, fraction=0) {
     const part=s.segments[n]
     if(!part)return
-    if(!part.ready){if(listenFrom)void listenFrom(part.start);return}
+    if(!part.ready){
+      if (onSelectMissing) void onSelectMissing(part)
+      else if (listenFrom) void listenFrom(part.start)
+      return
+    }
     clearListen?.()
     player.seek(n,fraction>0&&part.seconds?Math.min(part.seconds-.05,fraction*part.seconds):0)
   }

@@ -1,4 +1,5 @@
 import { translate as t } from '../i18n/locale.mjs'
+import { isPreviewReady, isReplacementReady } from '../../domain/version-states.mjs'
 import { post, url } from '../api.mjs'
 import { DEFAULT_LOUDNESS_TARGET } from '../../domain/production.mjs'
 
@@ -46,7 +47,7 @@ export function createPlayerController({
   let active = audio ?? new Audio()
   let standby = useSingleBlob ? null : (spare !== undefined ? spare : (audio ? null : new Audio()))
   const elements = [active, standby].filter(Boolean)
-  let state = { chapter: null, title: '', bookTitle: '', job: null, nextId: null, segments: [], roleNames: {}, n: 0, offset: 0, rate: 1, volume: storedVolume(storage), phase: 'idle', sleep: null, swapped: '', autoResuming: false, partialJob: false, skippedParts: 0, blockedPart: null }
+  let state = { chapter: null, title: '', bookTitle: '', job: null, nextId: null, segments: [], roleNames: {}, n: 0, offset: 0, rate: 1, volume: storedVolume(storage), phase: 'idle', sleep: null, swapped: '', pendingSwap: false, autoResuming: false, partialJob: false, skippedParts: 0, blockedPart: null }
   const rolesRecord = (roles, fallback) => Array.isArray(roles)
     ? Object.fromEntries(roles.filter(r => r?.id).map(r => [r.id, r.name ?? '']))
     : (fallback ?? {})
@@ -68,6 +69,7 @@ export function createPlayerController({
   // synthesis overlap): the player waits past the end instead of ending.
   let overrun = false
   let pendingSwap = null
+  let swappedTimer = null
   let pauseTimer = null
   let sleepTimer = null
   let fadeTimer = null
@@ -76,8 +78,27 @@ export function createPlayerController({
   const listeners = new Set()
   const endedListeners = new Set()
 
+  function clearSwappedTimer() {
+    if (swappedTimer !== null) {
+      clearTimeout(swappedTimer)
+      swappedTimer = null
+    }
+  }
+
+  function scheduleSwappedClear() {
+    clearSwappedTimer()
+    swappedTimer = setTimeout(() => {
+      swappedTimer = null
+      if (state.swapped) publish({ swapped: '' })
+    }, 4000)
+  }
+
   function publish(update) {
     state = { ...state, ...update }
+    if (Object.hasOwn(update, 'swapped')) {
+      if (update.swapped) scheduleSwappedClear()
+      else clearSwappedTimer()
+    }
     if (update.phase !== undefined) {
       sessionCall(session => {
         session.playbackState = state.phase === 'playing' || state.phase === 'buffering' ? 'playing' : state.phase === 'paused' ? 'paused' : 'none'
@@ -164,13 +185,9 @@ export function createPlayerController({
     return Math.max(0, media.length - 1)
   }
   const partIndex = (media, start) => nearestPartIndex(media, start)
-  function playbackReady(chapter) {
-    const media = chapter?.media ?? []
-    const job = chapter?.playbackJob
-    const ready = job?.state === 'partial'
-      ? media.some(part => part.ready)
-      : media.length > 0 && media.every(part => part.ready)
-    return ready && job?.state !== 'running' && job?.state !== 'queued' && !job?.open
+  function playbackReady(chapter, allowPartial = false) {
+    if (allowPartial) return isPreviewReady(chapter) && chapter?.playbackJob?.state !== 'running' && chapter?.playbackJob?.state !== 'queued' && !chapter?.playbackJob?.open
+    return isReplacementReady(chapter)
   }
   function countMixEngines(chapter) {
     const media = chapter?.media ?? []
@@ -184,25 +201,32 @@ export function createPlayerController({
   }
   function keptSegments(media, chapterId) {
     if (state.chapter !== chapterId || !Array.isArray(media)) return media
-    const previous = new Map()
-    for (const part of state.segments ?? []) {
-      if (part?.id != null && (part.text !== undefined || part.source !== undefined || part.engine !== undefined)) {
-        previous.set(part.id, part)
+    const byK = new Map()
+    const byInstance = new Map()
+    ;(state.segments ?? []).forEach((part, n) => {
+      if (!part) return
+      if (part.k && typeof part.text === 'string') byK.set(part.k, part.text)
+      if (part.text !== undefined || part.source !== undefined || part.engine !== undefined || part.roleId !== undefined) {
+        byInstance.set(`${n}:${part.id ?? ''}:${part.k ?? ''}`, part)
       }
-    }
-    return media.map(part => {
-      const saved = part?.id != null ? previous.get(part.id) : undefined
-      if (!saved) return part
-      const sameKey = !part?.k || !saved.k || part.k === saved.k
+    })
+    return media.map((part, n) => {
+      const savedInst = part ? byInstance.get(`${n}:${part.id ?? ''}:${part.k ?? ''}`) : undefined
+      const savedText = part?.text === undefined && part?.k && byK.has(part.k) ? byK.get(part.k) : savedInst?.text
+      const source = part?.source === undefined ? savedInst?.source : part.source
+      const engine = part?.engine === undefined ? savedInst?.engine : part.engine
+      const roleId = part?.roleId === undefined ? savedInst?.roleId : part.roleId
+      if (savedText === part?.text && source === part?.source && engine === part?.engine && roleId === part?.roleId) return part
       return {
         ...part,
-        ...(part?.text === undefined && saved.text !== undefined ? { text: saved.text } : {}),
-        ...(part?.source === undefined && saved.source !== undefined ? { source: saved.source } : {}),
-        ...(sameKey && part?.engine === undefined && saved.engine !== undefined ? { engine: saved.engine } : {}),
+        ...(part?.text === undefined && savedText !== undefined ? { text: savedText } : {}),
+        ...(part?.source === undefined && source !== undefined ? { source } : {}),
+        ...(part?.engine === undefined && engine !== undefined ? { engine } : {}),
+        ...(part?.roleId === undefined && roleId !== undefined ? { roleId } : {}),
       }
     })
   }
-  function swapTo(chapter, at, wasPlaying, { smoothOffset = false, invalidate = false } = {}) {
+  function swapTo(chapter, at, wasPlaying, { smoothOffset = false, invalidate = false, pausedPhase = false, targetOffset = null } = {}) {
     pendingSwap = null
     if (invalidate) audioEpoch++
     const job = chapter.playbackJob?.id ?? null
@@ -213,9 +237,13 @@ export function createPlayerController({
     clearStandby()
     revokeActiveBlob()
     const nextN = finished ? Math.max(0, (chapter.media?.length ?? 1) - 1) : nearestPartIndex(chapter.media, at)
+    const seg = chapter.media?.[nextN]
     let nextOffset = 0
-    if (smoothOffset && !finished && Number.isSafeInteger(at)) {
-      const seg = chapter.media?.[nextN]
+    if (!finished && Number.isFinite(targetOffset) && targetOffset > 0 && seg) {
+      nextOffset = seg.seconds > 0
+        ? Math.min(targetOffset, Math.max(0, seg.seconds - 0.05))
+        : targetOffset
+    } else if (smoothOffset && !finished && Number.isSafeInteger(at)) {
       if (seg && seg.seconds > 0 && Number.isSafeInteger(seg.start) && Number.isSafeInteger(seg.end) && seg.end > seg.start && at > seg.start && at < seg.end) {
         nextOffset = Math.min(Math.max(0, seg.seconds - 0.1), ((at - seg.start) / (seg.end - seg.start)) * seg.seconds)
       }
@@ -224,12 +252,12 @@ export function createPlayerController({
     publish({
       chapter: chapter.id, title: chapter.title ?? '', bookTitle: chapter.bookTitle ?? '', job, nextId: chapter.nextId ?? null,
       segments: keptSegments(chapter.media, chapter.id), roleNames: rolesRecord(chapter.roles, state.roleNames),
-      n: nextN, offset: nextOffset, phase: finished ? 'ended' : 'idle',
+      n: nextN, offset: nextOffset, phase: finished ? 'ended' : (pausedPhase && !wasPlaying ? 'paused' : 'idle'),
       settled: jobState !== 'running' && jobState !== 'queued',
       partialJob: jobState === 'partial',
       generationStopped: jobState === 'paused' || jobState === 'cancelled' || jobState === 'partial',
       autoResuming: jobState === 'paused' && Number.isFinite(chapter.playbackJob?.autoResume?.at),
-      growing: false, stale: chapter.playbackStale, blockedPart: null, skippedParts: 0,
+      growing: false, stale: chapter.playbackStale, blockedPart: null, skippedParts: 0, pendingSwap: false,
       swapped: chapter.playbackStale ? '' : { engine: chapter.playbackJob?.engine ?? '', mode: chapter.playbackJob?.mode ?? '', ...(mixedCount > 1 ? { mixedCount } : {}) },
     })
     persist()
@@ -239,6 +267,16 @@ export function createPlayerController({
       return
     }
     if (wasPlaying) { intent = true; start() }
+  }
+  function currentCharPosition() {
+    const from = state.segments[state.n]
+    let at = Number.isSafeInteger(from?.start) ? from.start : 0
+    if (pauseTimer === null && from && Number.isSafeInteger(from.start) && Number.isSafeInteger(from.end) && from.end > from.start) {
+      const dur = from.seconds || (Number.isFinite(active.duration) ? active.duration : 0)
+      const frac = dur > 0 ? Math.max(0, Math.min(1, (state.offset || 0) / dur)) : 0
+      at = from.start + Math.floor((from.end - from.start) * frac)
+    }
+    return at
   }
   function takeSwap() {
     const next = pendingSwap
@@ -600,6 +638,9 @@ export function createPlayerController({
   // A chapter saved at its very end would play for a moment and immediately
   // continue with the next chapter. Reopening it starts it over instead.
   function resumePoint(saved, media) {
+    if (saved && !Number.isSafeInteger(saved.n) && Number.isSafeInteger(saved.start) && Array.isArray(media) && media.length) {
+      return { n: partIndex(media, saved.start), offset: 0 }
+    }
     const n = Math.min(saved?.n ?? 0, Math.max(0, media.length - 1))
     const offset = saved?.offset ?? 0
     const seconds = media[n]?.seconds || 0
@@ -619,18 +660,23 @@ export function createPlayerController({
       const autoResuming = jobState === 'paused' && Number.isFinite(chapter.playbackJob?.autoResume?.at)
       // The job is still planning more parts (it scripts and synthesizes at once).
       const growing = chapter.playbackJob?.open === true
-      if (state.chapter === chapter.id && state.job && job && state.job !== job && !takeFocus && playbackReady(chapter)) {
+      if (state.chapter === chapter.id && state.job && job && state.job !== job && !takeFocus && playbackReady(chapter, immediateSwap && invalidate)) {
         const from = state.segments[state.n]
         if (immediateSwap || !intent) {
           let at = Number.isSafeInteger(from?.start) ? from.start : 0
-          if (intent && pauseTimer === null && from && Number.isSafeInteger(from.start) && Number.isSafeInteger(from.end) && from.end > from.start) {
+          if (from && Number.isSafeInteger(from.start) && Number.isSafeInteger(from.end) && from.end > from.start && state.offset > 0) {
             const dur = from.seconds || (Number.isFinite(active.duration) ? active.duration : 0)
             const frac = dur > 0 ? Math.max(0, Math.min(1, (state.offset || 0) / dur)) : 0
             at = from.start + Math.floor((from.end - from.start) * frac)
           }
-          swapTo(chapter, at, intent, { smoothOffset: immediateSwap && intent, invalidate })
+          swapTo(chapter, at, intent, { smoothOffset: Boolean(immediateSwap || (!intent && state.offset > 0)), invalidate, pausedPhase: !intent && state.phase === 'paused' })
         } else {
-          pendingSwap = { chapter, at: Number.isSafeInteger(from?.end) ? from.end : from?.start, invalidate }
+          pendingSwap = {
+            chapter,
+            at: Number.isSafeInteger(from?.end) ? from.end : from?.start,
+            invalidate: Boolean(pendingSwap?.invalidate || invalidate),
+          }
+          if (!state.pendingSwap) publish({ pendingSwap: true })
         }
         return
       }
@@ -671,6 +717,7 @@ export function createPlayerController({
       if (!takeFocus) return
       if (invalidate) audioEpoch++
       pendingSwap = null
+      clearSwappedTimer()
       loopRange = null
       if (state.chapter) persist()
       previewStop?.()
@@ -704,7 +751,7 @@ export function createPlayerController({
         roleNames: rolesRecord(chapter.roles, {}),
         ...placed,
         rate: saved?.rate ?? state.rate, volume: state.volume, phase: 'idle',
-        settled, partialJob, generationStopped, autoResuming, growing, stale: chapter.playbackStale, swapped: '', skippedParts: 0, blockedPart: null, saveMessage: '', saveFailed: Boolean(record?.failed),
+        settled, partialJob, generationStopped, autoResuming, growing, stale: chapter.playbackStale, swapped: '', pendingSwap: false, skippedParts: 0, blockedPart: null, saveMessage: '', saveFailed: Boolean(record?.failed),
       })
       overrun = false
       sessionCall(session => {
@@ -713,9 +760,27 @@ export function createPlayerController({
         }
       })
     },
+    applyPendingSwapNow() {
+      if (!pendingSwap) return false
+      const next = pendingSwap
+      const wasPlaying = intent
+      swapTo(next.chapter, currentCharPosition(), wasPlaying, {
+        smoothOffset: wasPlaying,
+        pausedPhase: !wasPlaying,
+        invalidate: Boolean(next.invalidate),
+      })
+      return true
+    },
     toggle() {
       if (intent) {
-        pendingSwap = null
+        if (pendingSwap) {
+          const next = pendingSwap
+          swapTo(next.chapter, currentCharPosition(), false, {
+            pausedPhase: true,
+            invalidate: Boolean(next.invalidate),
+          })
+          return
+        }
         suspend()
         publish({ phase: 'paused' })
         persist()
@@ -738,7 +803,14 @@ export function createPlayerController({
       return () => { endedListeners.delete(callback) }
     },
     pause() {
-      pendingSwap = null
+      if (pendingSwap) {
+        const next = pendingSwap
+        swapTo(next.chapter, currentCharPosition(), false, {
+          pausedPhase: true,
+          invalidate: Boolean(next.invalidate),
+        })
+        return
+      }
       if (!intent) return
       suspend()
       publish({ phase: 'paused' })
@@ -759,7 +831,18 @@ export function createPlayerController({
       drain(record)
     },
     seek(n, offset = 0) {
-      pendingSwap = null
+      if (pendingSwap) {
+        const next = pendingSwap
+        const targetStart = Number.isSafeInteger(state.segments[n]?.start)
+          ? state.segments[n].start
+          : state.segments[state.n]?.start
+        swapTo(next.chapter, Number.isSafeInteger(targetStart) ? targetStart : 0, intent, {
+          pausedPhase: !intent,
+          targetOffset: offset > 0 ? offset : null,
+          invalidate: Boolean(next.invalidate),
+        })
+        return
+      }
       const seg = state.segments[n]
       if (!seg) return
       manualSeek = !seg.ready
@@ -914,6 +997,7 @@ export function createPlayerController({
       clearStandby()
       revokeActiveBlob()
       clearSleep()
+      clearSwappedTimer()
       loopRange = null
       endedListeners.clear()
       for (const element of elements) {

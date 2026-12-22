@@ -62,12 +62,33 @@ export function useEngineDirectories(engineIds = [], skipEngines = []) {
   }, [Array.isArray(engineIds) ? engineIds.join('|') : '', skipSet])
 
   const [dirs, setDirs] = useState({})
+  const [refreshSeq, setRefreshSeq] = useState(0)
   const inFlightRef = useRef(new Set())
   const cacheRef = useRef({})
 
   useEffect(() => {
     cacheRef.current = dirs
   }, [dirs])
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return
+    const onRefreshed = event => {
+      const targetEngine = event?.detail?.engine || 'laivox'
+      if (!normalizedIds.includes(targetEngine)) return
+      const nextCache = { ...cacheRef.current }
+      delete nextCache[targetEngine]
+      cacheRef.current = nextCache
+      setDirs(prev => {
+        if (!Object.hasOwn(prev, targetEngine)) return prev
+        const next = { ...prev }
+        delete next[targetEngine]
+        return next
+      })
+      setRefreshSeq(n => n + 1)
+    }
+    window.addEventListener('laivox-voices-refreshed', onRefreshed)
+    return () => window.removeEventListener('laivox-voices-refreshed', onRefreshed)
+  }, [normalizedIds.join('|')])
 
   useEffect(() => {
     const controllers = []
@@ -102,7 +123,7 @@ export function useEngineDirectories(engineIds = [], skipEngines = []) {
     return () => {
       for (const abort of controllers) abort.abort()
     }
-  }, [normalizedIds.join('|')])
+  }, [normalizedIds.join('|'), refreshSeq])
 
   return dirs
 }
@@ -146,6 +167,23 @@ function toChannelState(dir) {
   return null
 }
 
+export function isRoleVoiceRevisionOutdated(chapter, roleId, eff) {
+  if (!chapter || !roleId || eff?.engine !== 'laivox') return false
+  const pause = chapter.operation?.laivoxPause
+  if (pause?.voiceChanged && (!pause.roleId || pause.roleId === roleId)) return true
+  const faults = chapter.operation?.channelFaults
+  if (Array.isArray(faults) && faults.some(f => f?.engine === 'laivox'
+    && (f.code === 'LAIVOX_VOICE_CHANGED' || f.laivoxPause?.voiceChanged)
+    && (!Array.isArray(f.affectedRoleIds) || !f.affectedRoleIds.length || f.affectedRoleIds.includes(roleId)))) {
+    return true
+  }
+  if (chapter.voiceDirty && Array.isArray(chapter.audioDiff?.affectedRoleIds)
+    && chapter.audioDiff.affectedRoleIds.includes(roleId)) {
+    return true
+  }
+  return false
+}
+
 // choose(voice, extra) saves the voice and may reject; the panel stays open to show why.
 // draftOnly: the role exists only in the unsaved draft, so the voice joins the draft.
 export function VoicePicker({
@@ -175,6 +213,11 @@ export function VoicePicker({
   synthQuotaBlocked = false,
   packHref = '',
   onPreparePack = null,
+  voiceRevisionOutdated = false,
+  roleOrder = [],
+  currentRoleId = '',
+  onSwitchRole = null,
+  sampleLines = [],
 }) {
   const orderedEngines = useMemo(() => {
     const base = Array.isArray(engines) && engines.length
@@ -397,6 +440,8 @@ export function VoicePicker({
   }
 
   const isPinnedChoice = Boolean(selection && selectionEngine)
+  const sameChoice = (isPinnedChoice ? `${selectionEngine}:${selection}` : '') === (voice ? `${initialChannel}:${voice}` : '')
+  const applyingRevision = Boolean(sameChoice && voiceRevisionOutdated)
   const submitHandler = onChooseSource ?? choose
 
   async function confirm() {
@@ -408,6 +453,7 @@ export function VoicePicker({
       ? {
           override: { engine: selectionEngine, voiceId: selection },
           clearLegacyEngines: legacyList,
+          ...(applyingRevision ? { forceRefresh: true } : {}),
           ...(tasks != null ? { confirmedCount: tasks } : {}),
         }
       : {
@@ -461,7 +507,8 @@ export function VoicePicker({
     || selectedIsLoading
     || Boolean(selectedDir?.voices?.some(item => item.id === selection && item.usable !== false))
   const unchanged = !draftOnly
-    && ((isPinnedChoice ? `${selectionEngine}:${selection}` : '') === (voice ? `${initialChannel}:${voice}` : ''))
+    && !applyingRevision
+    && sameChoice
 
   // 跨平台「收藏与本书已用」快捷芯片，不并发唤醒沉睡平台：未缓存目录时直接用 ID + 友好平台名展示。
   const quickChips = useMemo(() => {
@@ -558,7 +605,11 @@ export function VoicePicker({
   const profileAgeLabels = { child: '儿童', teen: '少年', young: '青年', middle: '中年', elder: '老年' }
   const profileAgeText = profileAgeLabels[roleProfile?.age] ? t(profileAgeLabels[roleProfile.age]) : ''
   const profileTip = [roleProfile?.meta?.personality, roleProfile?.meta?.qwenVoiceDesign].filter(Boolean).join(' · ')
-  const showRoleBrief = Boolean(roleProfile && !narrator && (profileGender || profileAgeText || profileTip))
+  const showRoleBrief = Boolean(
+    (roleProfile && !narrator && (profileGender || profileAgeText || profileTip))
+    || (Array.isArray(sampleLines) && sampleLines.length > 0)
+    || (Array.isArray(roleOrder) && roleOrder.length > 1 && typeof onSwitchRole === 'function'),
+  )
 
   return <Overlay title={t("选择音色")} close={close}>
     <div className="lv-panel-content">
@@ -596,6 +647,17 @@ export function VoicePicker({
       {showRoleBrief && <div className="lv-picker-role-brief" role="region" aria-label={t('当前角色画像')}>
         <div className="lv-picker-role-brief-head">
           <strong>{roleName || roleProfile.name}</strong>
+          {Array.isArray(roleOrder) && roleOrder.length > 1 && typeof onSwitchRole === 'function' && (() => {
+            const idx = roleOrder.findIndex(r => r?.id === currentRoleId)
+            const prevRole = idx > 0 ? roleOrder[idx - 1] : null
+            const nextRole = idx >= 0 && idx < roleOrder.length - 1 ? roleOrder[idx + 1] : null
+            return (
+              <span className="lv-inline lv-picker-role-nav">
+                <button type="button" className="lv-subtle" disabled={!prevRole} onClick={() => prevRole && onSwitchRole(prevRole.id)}>{t('上一个角色')}</button>
+                <button type="button" className="lv-subtle" disabled={!nextRole} onClick={() => nextRole && onSwitchRole(nextRole.id)}>{t('下一个角色')}</button>
+              </span>
+            )
+          })()}
           {profileGender && <span className={'lv-attr-chip lv-attr-chip--' + profileGender}>
             {profileGender === 'male' ? '♂ ' + t('男') : '♀ ' + t('女')}
           </span>}
@@ -609,6 +671,13 @@ export function VoicePicker({
           </button>}
         </div>
         {profileTip && <small>{profileTip}</small>}
+        {Array.isArray(sampleLines) && sampleLines.length > 0 && (
+          <div className="lv-picker-sample-lines" aria-label={t('代表台词')}>
+            {sampleLines.slice(0, 2).map((line, idx) => (
+              <small key={idx} className="lv-muted">“{String(line).slice(0, 60)}{String(line).length > 60 ? '…' : ''}”</small>
+            ))}
+          </div>
+        )}
       </div>}
 
       <label className="lv-choice lv-voice-auto">
@@ -716,7 +785,7 @@ export function VoicePicker({
         {saveProblem && <small role="alert" className="lv-error">{displayText(saveProblem)}</small>}
         <div className="lv-inline lv-dialog-actions"><button type="button" onClick={close}>{t("取消")}</button>
           <button type="button" className="lv-primary" disabled={unchanged || !usable || saving || (!submitHandler)} onClick={() => void confirm()}>
-            {saving ? t('正在保存…') : draftOnly ? t('加入草稿') : t('使用此音色')}</button></div>
+            {saving ? t('正在保存…') : draftOnly ? t('加入草稿') : applyingRevision ? t('应用新版参考音') : t('使用此音色')}</button></div>
       </div>
     </div>
   </Overlay>

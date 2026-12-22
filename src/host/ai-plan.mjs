@@ -56,6 +56,9 @@ export function optionSnapshot(input) {
     ...(input?.reuse !== undefined ? { reuse: input.reuse === true } : {}),
     ...(input?.forceRecast !== undefined ? { forceRecast: input.forceRecast === true } : {}),
     ...(input?.unlockLockedLines !== undefined ? { unlockLockedLines: input.unlockLockedLines === true } : {}),
+    ...(input?.voiceUpdateOnly !== undefined ? { voiceUpdateOnly: input.voiceUpdateOnly === true } : {}),
+    ...(input?.autoAdoptEditorial !== undefined ? { autoAdoptEditorial: input.autoAdoptEditorial === true } : {}),
+    ...(typeof input?.expectedImpactSig === 'string' && input.expectedImpactSig ? { expectedImpactSig: input.expectedImpactSig } : {}),
     ...(input?.editorialProvider !== undefined ? { editorialProvider: normalizeEditorialProvider(input.editorialProvider) } : {}),
   }
 }

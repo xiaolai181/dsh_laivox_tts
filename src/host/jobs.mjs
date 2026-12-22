@@ -13,8 +13,10 @@ import { setTimeout as delay } from 'node:timers/promises'
 import { edgeVoices } from './edge.mjs'
 import { scriptVariant } from './text.mjs'
 import { SEGMENT_VERSION_CAST } from '../domain/segment.mjs'
-import { chooseVoices, reopenGappedWindows, resolvePluginModel } from './editorial.mjs'
-import { allowedPartIds, allowedRanges, mergeRanges, partCovered, planComplete, speechParts } from './plan.mjs'
+import { chooseVoices, plainSegments, reopenGappedWindows, resolvePluginModel } from './editorial.mjs'
+import { allowedPartIds, allowedRanges, chapterRolesInScope, effectiveEnginesForChapter, mergeRanges, partCovered, planComplete, resolveMixedCatalogs, speechParts, toSynthesisParts } from './plan.mjs'
+import { invalidateAudioDiffCache } from './audio-diff-cache.mjs'
+import { checkExpectedImpact, diffChapterAudio } from './audio-plan.mjs'
 import { coversChapter, keepAccepted, planPrefix } from './cast-pipeline.mjs'
 import { synthesizePart } from './synthesis.mjs'
 import { prepareStoredAudio } from './stored-audio.mjs'
@@ -105,41 +107,6 @@ function retakeWriteId(job, part) {
 
 function retakeStored(row, part) {
   return Boolean(row) && part.retake === true && row.writeId && row.writeId === part.localWriteId
-}
-
-function chapterRolesInScope(roles, chapter) {
-  const list = Array.isArray(roles) ? roles : []
-  if (chapter?.editorial?.version === 3 && Array.isArray(chapter.editorial.lines) && chapter.editorial.lines.length > 0) {
-    const usedIds = new Set(['narrator'])
-    for (const line of chapter.editorial.lines) {
-      if (line?.roleId) usedIds.add(line.roleId)
-    }
-    return list.filter(role => role && usedIds.has(role.id))
-  }
-  return list
-}
-
-function effectiveEnginesForChapter(roles, mainEngine, mode, { hasUncast = false } = {}) {
-  const list = Array.isArray(roles) ? roles : []
-  if (mode === 'reading') {
-    const narratorRole = list.find(r => r?.id === 'narrator')
-    const eff = narratorRole?.voices?.override?.engine
-      || (mainEngine && typeof narratorRole?.voices?.[mainEngine] === 'string' && narratorRole.voices[mainEngine].trim() ? mainEngine : null)
-      || mainEngine
-    return new Set([eff].filter(Boolean))
-  }
-  const engines = new Set()
-  const narratorRole = list.find(r => r?.id === 'narrator')
-  const navEng = narratorRole?.voices?.override?.engine || mainEngine
-  if (navEng) engines.add(navEng)
-  for (const role of list) {
-    if (!role || role.id === 'narrator') continue
-    const eng = role.voices?.override?.engine || mainEngine
-    if (eng) engines.add(eng)
-  }
-  if (hasUncast && mainEngine) engines.add(mainEngine)
-  if (!engines.size && mainEngine) engines.add(mainEngine)
-  return engines
 }
 
 function hasMixedEngineSetup(roles, mainEngine, mode, opts = {}) {
@@ -446,7 +413,8 @@ export function createJobQueue({ library, editorial, llm, gatewayFor, errorCode,
       }
     }
     if ((progress.script === 'extract-v1' || progress.script === 'segment-id-v4') && progress.gaps?.length) progress.partsOpen = true
-    if (CAST_SYNTHESIS_OVERLAP && normalizeEditorialProvider(spec.editorialProvider) !== EDITORIAL_PROVIDER_CLOUD
+    const hasLockedToKeep = spec.unlockLockedLines !== true && Array.isArray(chapter.editorial?.lines) && chapter.editorial.lines.some(line => line?.manualLocked === true)
+    if (CAST_SYNTHESIS_OVERLAP && !hasLockedToKeep && normalizeEditorialProvider(spec.editorialProvider) !== EDITORIAL_PROVIDER_CLOUD
       && spec.purpose === 'generate' && spec.cast && spec.engine === 'laivox' && gateway && !mixedEarly
       && !spec.only && !spec.ranges?.length && !spec.partIds?.length && !progress.ranges?.length && !progress.partIds?.length && !progress.fill && !planComplete(progress)) {
       await overlapCastAndSynthesis({ job, chapter, gateway, narratorDefault, save, signal })
@@ -457,7 +425,7 @@ export function createJobQueue({ library, editorial, llm, gatewayFor, errorCode,
       const prepared = await editorial.prepare(chapter, job, save, signal, { beforeNext: () => beforeNextModel(job, signal) })
       signal.throwIfAborted()
       if (spec.purpose !== 'generate') {
-        if (spec.presetId && library.applyPresetRolesForActiveJob) {
+        if (!spec.candidateMode && spec.presetId && library.applyPresetRolesForActiveJob) {
           await library.applyPresetRolesForActiveJob({ presetId: spec.presetId, book: chapter.book })
         }
         if (progress.gaps?.length) {
@@ -470,7 +438,7 @@ export function createJobQueue({ library, editorial, llm, gatewayFor, errorCode,
         delete progress.partsOpen
         return
       }
-      if (spec.presetId && library.applyPresetRolesForActiveJob) {
+      if (!spec.candidateMode && spec.presetId && library.applyPresetRolesForActiveJob) {
         await library.applyPresetRolesForActiveJob({ presetId: spec.presetId, book: chapter.book })
       }
       if (progress.gaps?.length) {
@@ -500,24 +468,22 @@ export function createJobQueue({ library, editorial, llm, gatewayFor, errorCode,
           ? (gateway ? await laivoxCatalog(gateway, signal) : FALLBACK_LAIVOX_CATALOG)
           : await registry.resolveCatalog(planEngine, { settings, roles: bookRoles, signal })
       const manifests = registry.manifestMap(settings)
-      const usedAfter = effectiveEnginesForChapter(chapterRolesInScope(bookRoles, { ...chapter, editorial: { ...(chapter.editorial ?? {}), lines: prepared } }), planEngine, spec.mode)
-      const catalogs = {}
-      if (planEngine !== 'edge' && usedAfter.has('edge')) catalogs.edge = edgeVoices
-      if (planEngine !== 'laivox' && usedAfter.has('laivox')) {
-        catalogs.laivox = gateway && !brokenEngines.has('laivox')
-          ? await laivoxCatalog(gateway, signal)
-          : FALLBACK_LAIVOX_CATALOG
-      }
-      for (const eng of usedAfter) {
-        if (eng === planEngine || !isCustomEngineId(eng)) continue
-        try {
-          catalogs[eng] = await registry.resolveCatalog(eng, { settings, roles: bookRoles, signal })
-        } catch {
-          // Leave catalog null; voice resolution preserves override ID and reports faults if synthesis fails.
-        }
-      }
-      const hasExtraCatalogs = Object.keys(catalogs).length > 0
-      if (hasExtraCatalogs) catalogs[planEngine] = catalog
+      const mixed = await resolveMixedCatalogs({
+        engine: planEngine,
+        mode: spec.mode,
+        roles: bookRoles,
+        chapter,
+        prepared,
+        settings,
+        registry,
+        gateway: brokenEngines.has('laivox') ? null : gateway,
+        primaryCatalog: catalog,
+        signal,
+        brokenEngines,
+        fallbackLaivoxCatalog: FALLBACK_LAIVOX_CATALOG,
+        loadLaivoxCatalog: laivoxCatalog,
+      })
+      const catalogs = mixed.catalogs
       const lexiconRules = (await library.listEffectiveLexicon?.(chapter.book)) ?? []
       const ready = new Set((await library.audioKeys(chapter.id)).map(item => item.key))
       // A partial plan from an overlapped run (finished here because the user chose
@@ -532,7 +498,13 @@ export function createJobQueue({ library, editorial, llm, gatewayFor, errorCode,
             : role)
         : bookRoles
       progress.parts = keepAccepted(chooseVoices(shaped.parts, chooseRoles, catalog, planEngine, variant,
-        { version: progress.segmentVersion, rule: chapter.voiceRule, narratorDefault, manifests, catalogs: hasExtraCatalogs ? catalogs : null, lexiconRules, trimSilence: Boolean(settings?.audioDsp?.trimSilence) }), [...inherited, ...(progress.parts ?? [])])
+        { version: progress.segmentVersion, rule: chapter.voiceRule, narratorDefault, manifests, catalogs, lexiconRules, trimSilence: Boolean(settings?.audioDsp?.trimSilence) }), [...inherited, ...(progress.parts ?? [])])
+      // 冻结本音轨规划时的角色名称快照，确保后续改名或删除角色不篡改历史音轨显示。
+      progress.roleNames = Object.fromEntries(
+        [...new Set(progress.parts.map(p => p?.roleId).filter(Boolean))]
+          .map(rid => [rid, rid === 'narrator' ? '旁白' : (bookRoles.find(r => r.id === rid)?.name ?? '')])
+          .filter(([, name]) => Boolean(name)),
+      )
       if (progress.gaps?.length) progress.partsOpen = true
       else delete progress.partsOpen
       if (edgePlan && spec.engine !== 'edge') {
@@ -551,8 +523,18 @@ export function createJobQueue({ library, editorial, llm, gatewayFor, errorCode,
       progress.retakeTotal = progress.parts.filter(part => partCovered(part, spec, progress)).length
       if (!Array.isArray(progress.retaken)) progress.retaken = []
     }
-    await save()
     const ready = new Set((await library.audioKeys(chapter.id)).map(item => item.key))
+    if (!spec.retake) {
+      const scopedAll = Boolean(spec.only || spec.ranges?.length || spec.partIds?.length)
+        ? progress.parts.filter(part => partCovered(part, spec, progress))
+        : progress.parts
+      const reusedHere = scopedAll.filter(part => ready.has(part.key)).length
+      if (!Number.isInteger(progress.reusedCount)) {
+        progress.reusedCount = reusedHere
+        progress.newTotal = Math.max(0, scopedAll.length - reusedHere)
+      }
+    }
+    await save()
     // A retake redoes the parts of its range that have audio too, each once: a
     // resumed retake skips the parts it already replaced. LaiVox is asked for a
     // new take (is_retry) under a new request id, so it is a new synthesis.
@@ -566,6 +548,21 @@ export function createJobQueue({ library, editorial, llm, gatewayFor, errorCode,
     })
     for (const [part] of pending) delete part.error
     if (spec.retake) for (const [part] of pending) part.retake = true
+    // 防缓存淘汰超额扣费硬闸门：核验待新合成付费字符数 <= approvedNewChars
+    const approvedNewChars = (await authorizedFor(job.id))?.approvedNewChars
+    if (Number.isSafeInteger(approvedNewChars)) {
+      const pendingPaidChars = pending.reduce((sum, [part]) => {
+        const eng = part.engine ?? spec.engine
+        if (eng === 'edge' || part.taskId) return sum
+        return sum + [...String(part.text ?? '')].length
+      }, 0)
+      if (pendingPaidChars > approvedNewChars) {
+        progress.error = 'MODEL_PLAN_STALE'
+        progress.errorDetail = `待合成付费字数 (${pendingPaidChars}) 超出已确认增量 (${approvedNewChars})，请重新确认制作单。`
+        await save()
+        throw new Error('MODEL_PLAN_STALE')
+      }
+    }
     await synthesizeParts({ job, chapter, gateway, save, signal, ready, pending, brokenEngines, earlyEngineErrors, retryTarget })
     if (progress.gaps?.length) {
       progress.partsOpen = true
@@ -1125,9 +1122,19 @@ export function createJobQueue({ library, editorial, llm, gatewayFor, errorCode,
         else if (!stored.engine) stored.engine = engine
         timing(part).synthesized = Date.now()
         try {
+          const partIds = Array.isArray(part?.sourceIds) && part.sourceIds.length
+            ? part.sourceIds
+            : (Number.isSafeInteger(part?.id) ? [part.id] : [])
+          const partMeta = partIds.length ? {
+            partIds,
+            voiceId: part?.voiceId ?? null,
+            voiceName: part?.voiceName ?? null,
+            roleId: part?.roleId ?? null,
+            engine,
+          } : null
           const saveAudio = () => (part.retake === true
-            ? library.archiveAndPutAudio(chapter.id, job.rev, part.key, stored, { writeId: part.localWriteId })
-            : library.putAudio(chapter.id, job.rev, part.key, stored, { replace: false, writeId: null }))
+            ? library.archiveAndPutAudio(chapter.id, job.rev, part.key, stored, { writeId: part.localWriteId, partMeta })
+            : library.putAudio(chapter.id, job.rev, part.key, stored, { replace: false, writeId: null, partMeta }))
           if (part.retake) await guardBookExport(chapter.book, saveAudio)
           else await saveAudio()
         } catch (error) {
@@ -1381,6 +1388,7 @@ export function createJobQueue({ library, editorial, llm, gatewayFor, errorCode,
     for (let attempt = 0; attempt < 3; attempt++) {
       try {
         await library.checkpoint(job.id, state, job.progress, { retake: job.spec?.retake === true })
+        if (state === 'completed' || state === 'partial') invalidateAudioDiffCache(job.chapter)
         return state
       } catch (error) {
         failure = error
@@ -1712,10 +1720,130 @@ export function createJobQueue({ library, editorial, llm, gatewayFor, errorCode,
     })
   }
 
+  async function computeIncrementalQuote(rows, input, settings, signal) {
+    // 含 clean/cast、preset 覆写或自动分角 fallback 的批量保持保守全章报价
+    if (input?.presetId || input?.batchIntent?.autoCastFallback) return null
+    if (!Array.isArray(rows) || !rows.length) return null
+    if (rows.some(row => row.spec?.purpose !== 'generate' || row.spec?.clean || row.spec?.cast)) return null
+    let totalNewParts = 0
+    let totalReusedParts = 0
+    let totalNewChars = 0
+    let canInstantSwitchAll = rows.length === 1
+    let lastImpactSig = null
+    let lastMissingKeys = []
+    let lastMeta = null
+    const catalogsCache = new Map()
+    const manifests = registry.manifestMap(settings)
+    for (const row of rows) {
+      const ch = await library.chapter?.(row.id)
+      if (!ch) return null
+      // 无任何缓存音频时必然零复用，直接跳过云端目录查询避免无谓联网
+      const readyRows = await library.audioKeys?.(ch.id)
+      if (!Array.isArray(readyRows) || !readyRows.length) return null
+      const roles = (await library.roles?.(ch.book)) ?? []
+      const plain = plainSegments(ch, row.spec)
+      if (!plain) return null
+      const engine = row.spec.engine
+      const mode = row.spec.mode
+      let catalog = edgeVoices
+      let sessionAccount
+      if (engine === 'laivox') {
+        if (!catalogsCache.has('laivox')) {
+          try {
+            const session = await gatewayFor?.(undefined, signal)
+            sessionAccount = session?.account
+            catalogsCache.set('laivox', await laivoxCatalog(session, signal, { refresh: input?.refreshCatalog === true }))
+            catalogsCache.set('laivox:account', sessionAccount)
+          } catch { return null }
+        } else {
+          sessionAccount = catalogsCache.get('laivox:account')
+        }
+        catalog = catalogsCache.get('laivox')
+      } else if (isCustomEngineId(engine)) {
+        if (!catalogsCache.has(engine)) {
+          try { catalogsCache.set(engine, await registry.resolveCatalog(engine, { settings, roles, signal, refresh: input?.refreshCatalog === true })) }
+          catch { return null }
+        }
+        catalog = catalogsCache.get(engine)
+      }
+      const narratorDefault = narratorDefaultFor(engine, sessionAccount, catalog, settings?.laivoxNarratorDefault)
+      const mixed = await resolveMixedCatalogs({
+        engine,
+        mode,
+        roles,
+        chapter: ch,
+        settings,
+        registry,
+        gatewayFor,
+        primaryCatalog: catalog,
+        signal,
+        refresh: input?.refreshCatalog === true,
+        catalogsCache,
+        loadLaivoxCatalog: laivoxCatalog,
+      })
+      if (mixed.freshnessStatus !== 'verified') return null
+      const catalogs = mixed.catalogs
+      const lexiconRules = (await library.listEffectiveLexicon?.(ch.book)) ?? []
+      let planned
+      try {
+        planned = toSynthesisParts(plain.segments, narratorDefault ? { ...row.spec, laivoxNarratorDefault: narratorDefault } : row.spec, plain.version, roles, catalog, scriptVariant(ch.text), ch.voiceRule, {
+          speakText: plain.version === 3 ? 'extract-v1' : 'role-prefix-v1',
+          roles, manifests, catalogs, lexiconRules,
+          trimSilence: Boolean(settings?.audioDsp?.trimSilence),
+        })
+      } catch { return null }
+      const readySet = new Set(readyRows.map(item => item.key))
+      const jobsList = (await library.chapterJobs?.(ch.id, ch.rev)) ?? []
+      const playable = jobsList.find(j => j.spec?.purpose === 'generate' && j.state === 'completed' && planComplete(j.progress) && (j.progress.parts ?? []).every(p => readySet.has(p.key))) ?? null
+      const diff = diffChapterAudio({
+        mode,
+        plannedParts: planned.parts,
+        existingKeys: readySet,
+        playableJobId: playable?.id ?? null,
+        playableParts: playable?.progress?.parts ?? [],
+        chapterRev: ch.rev,
+        rolesRev: ch.rolesRev,
+        engine,
+        provider: ch.editorial?.provider ?? 'builtin',
+        voiceUpdateOnly: input?.voiceUpdateOnly === true,
+        only: input?.only ?? null,
+        ranges: input?.ranges ?? null,
+        partIds: input?.partIds ?? null,
+      })
+      if (input?.retake === true) {
+        const targetParts = diff.totalParts > 0
+          ? planned.parts.filter(p => partCovered(p, input))
+          : planned.parts
+        totalNewParts += targetParts.length
+        totalNewChars += targetParts.reduce((s, p) => s + [...String(p.text ?? '')].length, 0)
+        canInstantSwitchAll = false
+      } else {
+        totalNewParts += diff.missingCount
+        totalReusedParts += diff.reusedCount
+        totalNewChars += diff.missingChars
+        lastImpactSig = diff.impactSig ?? null
+        lastMissingKeys = Array.isArray(diff.missingParts) ? [...new Set(diff.missingParts.map(p => p?.key).filter(Boolean))] : []
+        lastMeta = { mode, engine, provider: ch.editorial?.provider ?? 'builtin' }
+        if (!diff.canInstantSwitch) canInstantSwitchAll = false
+      }
+    }
+    return {
+      newParts: totalNewParts,
+      reusedParts: totalReusedParts,
+      newChars: totalNewChars,
+      impactSig: rows.length === 1 ? lastImpactSig : null,
+      missingKeys: rows.length === 1 ? lastMissingKeys : [],
+      ...(rows.length === 1 && lastMeta ? lastMeta : {}),
+      canInstantSwitch: canInstantSwitchAll && totalNewParts === 0,
+    }
+  }
+
   async function attachCostPlan(result, input, planSubject, signal) {
     const settings = (await library.settings?.())?.values ?? {}
     const preset = input?.presetId && library.getPreset ? await library.getPreset(input.presetId) : null
     const engines = await costEngines(result.rows, input, settings, signal, preset)
+    const incQuote = result.incrementalQuote ?? null
+    const quotedChars = incQuote ? incQuote.newChars : (result.characters ?? 0)
     // Cloud AI uses a separate entitlement from narration, but must bind the
     // very same verified account/key at preview and dispatch.
     let cloudIdentity = null
@@ -1746,10 +1874,16 @@ export function createJobQueue({ library, editorial, llm, gatewayFor, errorCode,
         batchIntent: input?.batchIntent ?? null,
         editorialProviders: (result.rows ?? []).map(row => row.spec?.editorialProvider ?? null),
         cloudIdentity,
+        ...(incQuote ? {
+          newChars: incQuote.newChars,
+          newParts: incQuote.newParts,
+          reusedParts: incQuote.reusedParts,
+          approvedNewChars: incQuote.newChars,
+        } : {}),
       },
       engines,
-      segments: (result.rows ?? []).length,
-      chars: result.characters ?? 0,
+      segments: incQuote ? incQuote.newParts : (result.rows ?? []).length,
+      chars: quotedChars,
       modelRequests: result.aiPlan?.requests ?? 0,
       provisional: result.aiPlan?.provisional === true,
     })
@@ -1767,9 +1901,13 @@ export function createJobQueue({ library, editorial, llm, gatewayFor, errorCode,
   async function prepareCore(ids, input, signal, planSubject) {
     if (!Array.isArray(ids) || !ids.length || ids.length > 500 || ids.some(id => typeof id !== 'string')) throw new Error('INVALID_INPUT')
     const rows = await library.prepareBatch([...new Set(ids)], input)
+    const settings = (await library.settings?.())?.values ?? {}
+    // 无论 estimateAi 真假，非 clean/cast 且无 preset/autoCastFallback 均统一走确定性增量报价
+    const incrementalQuote = await computeIncrementalQuote(rows, input, settings, signal)
     const summarize = list => ({ rows: list, characters: list.reduce((total, row) => total + row.characters, 0),
       clean: list.filter(row => row.spec.clean).length, cast: list.filter(row => row.spec.cast).length,
-      needsModel: list.some(row => row.spec.clean || row.spec.cast) })
+      needsModel: list.some(row => row.spec.clean || row.spec.cast),
+      ...(incrementalQuote ? { incrementalQuote } : {}) })
     if (input?.estimateAi !== true) return summarize(rows)
     signal?.throwIfAborted()
     if (input.retake === true) {
@@ -1878,6 +2016,36 @@ export function createJobQueue({ library, editorial, llm, gatewayFor, errorCode,
     }
     const priority = Number.isSafeInteger(options.priority) ? options.priority : await library.reserveJobPriority()
     const prepared = await prepare(ids, { ...input, estimateAi: input.estimateAi === true || Boolean(input.confirmation) }, signal, options.planSubject)
+    if (typeof input.expectedImpactSig === 'string' && input.expectedImpactSig) {
+      if (!prepared.incrementalQuote) {
+        const err = new Error('PLAN_SIGNATURE_MISMATCH')
+        err.status = 409
+        err.details = { latest: null, reason: 'incremental_quote_unavailable' }
+        throw err
+      }
+      const check = checkExpectedImpact({
+        expectedImpactSig: input.expectedImpactSig,
+        currentDiff: {
+          impactSig: prepared.incrementalQuote.impactSig,
+          missingCount: prepared.incrementalQuote.newParts,
+          missingChars: prepared.incrementalQuote.newChars,
+          missingKeys: prepared.incrementalQuote.missingKeys ?? [],
+        },
+        previousMissingKeys: Array.isArray(input.expectedMissingKeys) ? input.expectedMissingKeys : null,
+        expectedMode: input.mode ?? null,
+        expectedEngine: input.engine ?? null,
+        expectedProvider: input.editorialProvider ?? null,
+        currentMode: prepared.incrementalQuote.mode ?? null,
+        currentEngine: prepared.incrementalQuote.engine ?? null,
+        currentProvider: prepared.incrementalQuote.provider ?? null,
+      })
+      if (!check.ok) {
+        const err = new Error('PLAN_SIGNATURE_MISMATCH')
+        err.status = 409
+        err.details = { latest: prepared.incrementalQuote }
+        throw err
+      }
+    }
     const { rows } = prepared
     if (!Array.isArray(input.bases) || input.bases.length !== rows.length) throw new Error('INVALID_INPUT')
     if (prepared.costPlan?.requiresConfirmation) {
@@ -1926,6 +2094,10 @@ export function createJobQueue({ library, editorial, llm, gatewayFor, errorCode,
       const frozen = freezeNarrator({
         ...(base.clean || base.cast ? { ...base, selection } : base),
         ...(typeof input.presetId === 'string' && input.presetId.trim() ? { presetId: input.presetId.trim() } : {}),
+        ...(input.candidateMode === true ? { candidateMode: true } : {}),
+        ...(input.autoAdoptEditorial === true ? { autoAdoptEditorial: true } : {}),
+        ...(input.unlockLockedLines === true ? { unlockLockedLines: true } : {}),
+        ...(input.voiceUpdateOnly === true ? { voiceUpdateOnly: true } : {}),
       }, narrator)
       const readingKey = await readingKeyFor(id, frozen)
       return {
@@ -2094,6 +2266,13 @@ export function createJobQueue({ library, editorial, llm, gatewayFor, errorCode,
       && engines.every(req => currentAuth.authorizedEngines.some(item => samePlan(item, req)))
     )
     if (authOk) return
+    // ensureJobGrant 恢复暂停/重试时按剩余未完成段字数报价
+    const readyForGrant = Array.isArray(progress.parts) && progress.parts.length
+      ? new Set((await library.audioKeys(job.chapter)).map(item => item.key))
+      : null
+    const pendingChars = readyForGrant
+      ? progress.parts.reduce((sum, part) => (readyForGrant.has(part.key) ? sum : sum + [...String(part.text ?? '')].length), 0)
+      : [...String(chapter.text ?? '')].length
     const costPlan = buildCostPlan({
       operationId: extra.operationId || extra.costConfirmation?.snapshot?.operationId || randomUUID(),
       libraryId: await library.libraryId(),
@@ -2103,9 +2282,10 @@ export function createJobQueue({ library, editorial, llm, gatewayFor, errorCode,
         jobId: job.id,
         rev: job.rev,
         ...(cloudIdentity ? { cloudIdentity } : {}),
+        ...(readyForGrant ? { approvedNewChars: pendingChars } : {}),
       },
       engines,
-      chars: [...String(chapter.text ?? '')].length,
+      chars: pendingChars,
       segments: (progress.parts ?? []).length || 1,
     })
     if (!extra.costConfirmation) throw confirmationRequiredError(costPlan)
@@ -2247,7 +2427,99 @@ export function createJobQueue({ library, editorial, llm, gatewayFor, errorCode,
     return { state: row.state, revision: row.rev, operationId: extra.operationId ?? null, missingParts: [] }
   }
 
+  async function refreshVoiceAndRetry(id, batchPriority, signal) {
+    forgetAutoResume(id)
+    const priority = batchPriority ?? await library.reserveJobPriority()
+    const job = await library.job(id)
+    if (!job) throw new Error('JOB_NOT_FOUND')
+    if (job.spec?.purpose !== 'generate') throw new Error('INVALID_INPUT')
+    if (!['paused', 'partial'].includes(job.state)) throw new Error('JOB_STATE_CHANGED')
+    const gateway = await gatewayFor?.(job.progress?.account ?? job.spec?.laivoxNarratorDefault?.account, signal)
+    if (!gateway) throw new Error('LAIVOX_KEY_REQUIRED')
+    const catalog = await laivoxCatalog(gateway, signal, { refresh: true })
+    const byId = new Map(catalog.map(item => [item.id, item]))
+    const p = { ...(job.progress ?? {}) }
+    const ready = new Set((await library.audioKeys(job.chapter)).map(item => item.key))
+    const chapter = await library.chapter(job.chapter)
+    const roles = await library.roles(chapter.book)
+    const settings = (await library.settings?.())?.values ?? null
+    const manifests = registry.manifestMap(settings)
+    const lexiconRules = (await library.listEffectiveLexicon?.(chapter.book)) ?? []
+    let updatedParts = 0
+    let unavailableRoleId = null
+    if (Array.isArray(p.parts) && p.parts.length) {
+      const nextParts = p.parts.map(part => {
+        const partEng = part?.engine ?? job.spec?.engine
+        if (partEng !== 'laivox' || ready.has(part.key)) return part
+        const item = byId.get(part.voiceId)
+        if (!item || item.usable === false) {
+          unavailableRoleId ??= part.roleId ?? null
+          return part
+        }
+        if (item.revision && item.revision !== part.voiceRevision) {
+          const roleId = part.roleId ?? 'narrator'
+          const hasRole = roles.some(r => r.id === roleId)
+          const patchedRoles = hasRole
+            ? roles.map(r => r.id === roleId ? { ...r, voices: { ...(r.voices ?? {}), override: { engine: 'laivox', voiceId: part.voiceId } } } : r)
+            : [...roles, { id: roleId, name: roleId, gender: '', age: '', voices: { override: { engine: 'laivox', voiceId: part.voiceId } } }]
+          const [replanned] = chooseVoices(
+            [{ ...part, roleId, voiceRevision: undefined }],
+            patchedRoles,
+            catalog,
+            'laivox',
+            part.variant ?? scriptVariant(chapter.text),
+            { version: p.segmentVersion, rule: chapter.voiceRule, narratorDefault: job.spec?.laivoxNarratorDefault ?? null, manifests, lexiconRules, trimSilence: Boolean(settings?.audioDsp?.trimSilence) },
+          )
+          updatedParts += 1
+          const next = { ...replanned, voiceRevision: item.revision }
+          delete next.error
+          delete next.taskId
+          delete next.downloaded
+          next.requestId = randomUUID()
+          return next
+        }
+        if (part.error === 'LAIVOX_VOICE_CHANGED') {
+          const next = { ...part }
+          delete next.error
+          return next
+        }
+        return part
+      })
+      p.parts = nextParts
+    }
+    if (unavailableRoleId) {
+      p.laivoxPause = { kind: 'voice', roleId: unavailableRoleId }
+      p.error = 'LAIVOX_VOICE_UNAVAILABLE'
+      await library.checkpointIf(id, job.state, p)
+      if (job.state === 'partial') await library.transition(id, 'partial', 'paused')
+      throw Object.assign(new Error('LAIVOX_VOICE_UNAVAILABLE'), { roleId: unavailableRoleId })
+    }
+    if (p.engineErrors?.laivox?.code === 'LAIVOX_VOICE_CHANGED' || p.engineErrors?.laivox === 'LAIVOX_VOICE_CHANGED') {
+      delete p.engineErrors.laivox
+      if (!Object.keys(p.engineErrors).length) delete p.engineErrors
+    }
+    if (Array.isArray(p.channelFaults)) {
+      p.channelFaults = p.channelFaults.filter(item => !(item?.engine === 'laivox' && (item?.code === 'LAIVOX_VOICE_CHANGED' || item?.laivoxPause?.voiceChanged)))
+      if (!p.channelFaults.length) delete p.channelFaults
+    }
+    delete p.laivoxPause
+    delete p.partial
+    delete p.partialMissing
+    p.error = null
+    p.errorDetail = null
+    p.errorPart = null
+    const saved = await library.checkpointIf(id, job.state, p)
+    if (!saved) throw new Error('JOB_STATE_CHANGED')
+    const row = await library.transition(id, job.state, 'queued', priority)
+    if (batchPriority === undefined) await prefer(row.priority)
+    return { ...row, updatedParts }
+  }
+
   async function performAction(id, action, start, batchPriority, extra = {}, signal) {
+    if (action === 'refresh-voice-retry') {
+      if (start !== undefined) throw new Error('INVALID_INPUT')
+      return refreshVoiceAndRetry(id, batchPriority, signal)
+    }
     if (action === 'retry-engine') {
       if (start !== undefined) throw new Error('INVALID_INPUT')
       return retryEngineJob(id, extra?.engine, batchPriority, extra, signal)

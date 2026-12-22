@@ -2,8 +2,9 @@ import { createWriteStream } from 'node:fs'
 import { mkdir, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { randomUUID } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import { isCustomEngineId } from '../domain/engine-caps.mjs'
+import { buildPublicAudioDiff, diffChapterAudio } from './audio-plan.mjs'
 import {
   computeCustomConnectivityFingerprint,
   CUSTOM_PROVIDER_IDS,
@@ -23,6 +24,7 @@ import {
   createCustomCredentials,
   createDefaultRegistry,
   engineErrorCode,
+  getCatalogEpoch,
   KEY_PAGE,
   laivoxAuthorize,
   laivoxCatalog,
@@ -34,6 +36,7 @@ import {
   laivoxStatusView,
   laivoxSwitchLedger,
   laivoxUsage,
+  onVoiceRevisionChange,
   PACK_PAGE,
   PRIVACY_PAGE,
   START_PAGE,
@@ -42,7 +45,7 @@ import {
 } from './engines/index.mjs'
 import { choosePlayable, isComplete, staleReason } from './playable.mjs'
 import { edgeVoices } from './edge.mjs'
-import { aiRefineSelection, modelDirectory, modelReasoning, plainSegments } from './editorial.mjs'
+import { aiRefineSelection, editorialSignature, modelDirectory, modelReasoning, plainSegments } from './editorial.mjs'
 import { createCloudEditorialProvider } from './editorial-providers/laivox-cloud.mjs'
 import { modelUsageTotals } from './model-usage.mjs'
 import { collectBytes, IMPORT_LIMIT } from './import/index.mjs'
@@ -50,10 +53,12 @@ import { checkedText, firstTitle, titleOf } from './input.mjs'
 import { assertComplianceConfirmed, attachment, mediaProjection, registerMediaRoutes, sanitizeName } from './media.mjs'
 import { createMp3Encoder } from './mp3.mjs'
 import { segmentChapter, segmentVersion } from '../domain/segment.mjs'
-import { partsFromLines } from '../domain/script-lines.mjs'
+import { diffScriptLines, partsFromLines, resolveScriptAnchor } from '../domain/script-lines.mjs'
 import { assertTermsAccepted, CURRENT_TERMS_VERSION, resolveGenerationOptions } from '../domain/workflow.mjs'
 import { buildCostPlan, claimCostIntent, confirmationRequiredError, costFingerprint, engineCostIdentity, verifyCostConfirmation } from './cost-plan.mjs'
-import { allowedPartIds, allowedRanges, planComplete, toSynthesisParts } from './plan.mjs'
+import { allowedPartIds, allowedRanges, planComplete, resolveMixedCatalogs, toSynthesisParts } from './plan.mjs'
+import { getCachedAudioDiff, invalidateAudioDiffCache, setCachedAudioDiff } from './audio-diff-cache.mjs'
+export { getCachedAudioDiff, invalidateAudioDiffCache, setCachedAudioDiff }
 import { createProductionService } from './production.mjs'
 import { scriptVariant } from './text.mjs'
 import { PLUGIN_ID } from '../domain/plugin.mjs'
@@ -149,44 +154,89 @@ function sessionJob(job) {
 
 const defaultRegistry = createDefaultRegistry()
 
-export async function chapterAudioPlan(library, id, engine, mode, gatewayFor, signal, { registry = defaultRegistry } = {}) {
-  const settings = (await library.settings?.())?.values ?? null
+async function resolvePlayableForPlan(library, id, mode, jobs, readySet) {
+  const completeHere = jobs.find(job => isComplete(job, readySet))
+  const latestComplete = !completeHere && typeof library.latestCompleteAudioJob === 'function'
+    ? await library.latestCompleteAudioJob(id)
+    : null
+  const cachedModes = typeof library.cachedModeJobs === 'function' ? await library.cachedModeJobs(id) : null
+  const modeComplete = cachedModes?.[mode]?.jobId
+    ? (jobs.find(job => job.id === cachedModes[mode].jobId) ?? (await library.job?.(cachedModes[mode].jobId)))
+    : null
+  return choosePlayable({
+    requested: modeComplete && isComplete(modeComplete, readySet) ? modeComplete : null,
+    jobs,
+    latestComplete,
+    ready: readySet,
+    keepPrevious: KEEP_PREVIOUS_AUDIO,
+  }) ?? (isComplete(latestComplete, readySet) ? latestComplete : null)
+}
+
+export async function chapterAudioPlan(library, id, engine, mode, gatewayFor, signal, { registry = defaultRegistry, refreshCatalog = false } = {}) {
+  const settingsState = await library.settings?.()
+  const settings = settingsState?.values ?? null
+  const settingsRev = settingsState?.revision ?? 0
   if (!registry.isKnownEngine(engine, settings) || !['reading', 'multi'].includes(mode)) throw new Error('INVALID_INPUT')
   const chapter = await library.chapter(id)
   if (!chapter) throw new Error('CHAPTER_NOT_FOUND')
   const jobs = await library.chapterJobs(id, chapter.rev)
   const matching = jobs.filter(job => job.spec?.purpose === 'generate' && job.spec.engine === engine && job.spec.mode === mode)
   const active = matching.find(job => ['queued', 'running', 'paused'].includes(job.state))
-  const keys = () => library.audioKeys(chapter.id).then(rows => new Set(rows.map(item => item.key)))
+  const readyRows = await library.audioKeys(chapter.id)
+  const readySet = new Set(readyRows.map(item => item.key))
   const withTakes = async body => {
     if (typeof library.takeCounts !== 'function') return body
     const counts = await library.takeCounts(chapter.id)
     return counts && Object.keys(counts).length ? { ...body, takeCounts: counts } : body
   }
-  const mark = async parts => {
-    const ready = await keys()
-    // A fifth element marks a LaiVox line finished with Edge.
-    return parts.map(part => part.primary ? [part.start, part.end, ready.has(part.key) ? 1 : 0, part.key, 'edge']
-      : [part.start, part.end, ready.has(part.key) ? 1 : 0, part.key])
-  }
-  const planPayload = async parts => {
-    const body = { status: 'ok', rev: chapter.rev, parts: await mark(parts) }
+  const mark = parts => parts.map(part => part.primary ? [part.start, part.end, readySet.has(part.key) ? 1 : 0, part.key, 'edge']
+    : [part.start, part.end, readySet.has(part.key) ? 1 : 0, part.key])
+
+  const playable = await resolvePlayableForPlan(library, id, mode, jobs, readySet)
+
+  const cacheAndReturn = async (parts, freshnessStatus = 'verified', { canClearDirty = false } = {}) => {
+    const publicDiff = buildPublicAudioDiff({
+      mode,
+      plannedParts: parts,
+      existingKeys: readySet,
+      playableJobId: playable?.id ?? null,
+      playableParts: playable?.progress?.parts ?? [],
+      playableRev: playable?.rev ?? null,
+      chapterRev: chapter.rev,
+      rolesRev: chapter.rolesRev,
+      engine,
+      provider: chapter.editorial?.provider ?? 'builtin',
+      voiceDirty: Boolean(chapter.voice_dirty),
+      acceptedPlanSig: chapter.accepted_plan_sig ?? null,
+    })
+    if (freshnessStatus === 'verified' && (!active || active.state === 'paused')) {
+      setCachedAudioDiff({
+        chapterId: id, rev: chapter.rev, rolesRev: chapter.rolesRev, settingsRev,
+        catalogEpoch: getCatalogEpoch(), engine, mode, playableJobId: playable?.id ?? null,
+      }, { diff: publicDiff, freshnessStatus, at: Date.now() })
+      if (canClearDirty && publicDiff.missingCount === 0 && publicDiff.matchesPlayable === true && chapter.voice_dirty && typeof library.setChapterVoiceDirty === 'function') {
+        void library.setChapterVoiceDirty({ chapterIds: [id], dirty: false }).catch(() => {})
+      }
+    }
+    const body = { status: 'ok', rev: chapter.rev, parts: mark(parts), freshnessStatus, diff: publicDiff, audioDiff: publicDiff }
     if (parts.some(part => part.synthetic || part.start === part.end)) {
       body.partIds = parts.map(part => Array.isArray(part.sourceIds) ? part.sourceIds : (Number.isSafeInteger(part.id) ? [part.id] : []))
     }
     return withTakes(body)
   }
-  if (active?.progress.parts?.length) return planPayload(active.progress.parts)
-  const saved = matching.find(job => planComplete(job.progress))
-  if (saved && (!active || active.spec?.retake || active.state === 'paused')) {
-    return planPayload(saved.progress.parts)
+
+  // 进行中非暂停任务沿用其正在执行的计划；不写入稳定态 LRU
+  if (active && active.state !== 'paused' && active.progress?.parts?.length) {
+    return cacheAndReturn(active.progress.parts, 'verified')
   }
-  if (active && active.state !== 'paused') return { status: 'pending' }
+  if (active && active.state !== 'paused') {
+    return { status: 'pending', freshnessStatus: 'unverified' }
+  }
   const roles = await library.roles(chapter.book)
   const spec = resolveGenerationOptions({ engine, mode, purpose: 'generate', clean: false }, chapter, roles, { registry, settings })
-  if (spec.cast) return { status: 'needs-script' }
+  if (spec.cast) return { status: 'needs-script', freshnessStatus: 'unverified' }
   const plain = plainSegments(chapter, spec)
-  if (!plain) return { status: 'needs-script' }
+  if (!plain) return { status: 'needs-script', freshnessStatus: 'unverified' }
   const rolesInUse = chapter.editorial?.version === 3 && Array.isArray(chapter.editorial?.lines) && chapter.editorial.lines.length
     ? roles.filter(r => r && (r.id === 'narrator' || chapter.editorial.lines.some(line => line?.roleId === r.id)))
     : roles
@@ -195,39 +245,49 @@ export async function chapterAudioPlan(library, id, engine, mode, gatewayFor, si
     : rolesInUse.some(r => (r?.voices?.override?.engine || engine) === 'laivox') || (rolesInUse.length === 0 && engine === 'laivox')
   let catalog = edgeVoices
   let sessionAccount
+  let freshnessStatus = 'verified'
   if (engine === 'laivox') {
     if (needsLaivox) {
       try {
-        if (typeof gatewayFor !== 'function') return { status: 'needs-engine', reason: 'LAIVOX_KEY_REQUIRED' }
+        if (typeof gatewayFor !== 'function') {
+          const fallback = matching.find(job => planComplete(job.progress))
+          if (fallback) return cacheAndReturn(fallback.progress.parts, 'unverified')
+          return { status: 'needs-engine', reason: 'LAIVOX_KEY_REQUIRED', freshnessStatus: 'unverified' }
+        }
         const session = await gatewayFor(undefined, signal)
         sessionAccount = session.account
-        catalog = await laivoxCatalog(session, signal)
+        catalog = await laivoxCatalog(session, signal, { refresh: refreshCatalog })
       } catch (error) {
-        return { status: 'needs-engine', reason: errorCode(error) }
+        const fallback = matching.find(job => planComplete(job.progress))
+        if (fallback) return cacheAndReturn(fallback.progress.parts, 'unverified')
+        return { status: 'needs-engine', reason: errorCode(error), freshnessStatus: 'unverified' }
       }
     } else {
       catalog = []
     }
   } else if (isCustomEngineId(engine)) {
     const manifest = registry.getManifest(engine, settings)
-    if (!manifest?.configured) return { status: 'needs-engine', reason: manifest?.requiresKey ? 'CUSTOM_ENGINE_KEY_REQUIRED' : 'INVALID_INPUT' }
-    catalog = await registry.resolveCatalog(engine, { settings, roles, signal })
+    if (!manifest?.configured) return { status: 'needs-engine', reason: manifest?.requiresKey ? 'CUSTOM_ENGINE_KEY_REQUIRED' : 'INVALID_INPUT', freshnessStatus: 'unverified' }
+    catalog = await registry.resolveCatalog(engine, { settings, roles, signal, refresh: refreshCatalog })
   }
   try {
     const narratorDefault = narratorDefaultFor(engine, sessionAccount, catalog, settings?.laivoxNarratorDefault)
     const manifests = registry.manifestMap(settings)
-    const hasLaivoxOverride = roles.some(role => role?.voices?.override?.engine === 'laivox'
-      && (mode === 'multi' || role.id === 'narrator'))
-    let catalogs = null
-    if (hasLaivoxOverride && engine !== 'laivox' && typeof gatewayFor === 'function') {
-      try {
-        const session = await gatewayFor(undefined, signal)
-        const laivoxCat = await laivoxCatalog(session, signal)
-        catalogs = { [engine]: catalog, laivox: laivoxCat }
-      } catch {
-        // 若网关暂不可用，继续用主引擎目录估算计划段数。
-      }
-    }
+    const mixed = await resolveMixedCatalogs({
+      engine,
+      mode,
+      roles,
+      chapter,
+      settings,
+      registry,
+      gatewayFor,
+      primaryCatalog: catalog,
+      signal,
+      refresh: refreshCatalog,
+      loadLaivoxCatalog: laivoxCatalog,
+    })
+    const catalogs = mixed.catalogs
+    if (mixed.freshnessStatus !== 'verified') freshnessStatus = 'unverified'
     const lexiconRules = (await library.listEffectiveLexicon?.(chapter.book)) ?? []
     const planned = toSynthesisParts(plain.segments, narratorDefault ? { ...spec, laivoxNarratorDefault: narratorDefault } : spec, plain.version, roles, catalog, scriptVariant(chapter.text), chapter.voiceRule, {
       speakText: plain.version === 3 ? 'extract-v1' : 'role-prefix-v1',
@@ -237,10 +297,10 @@ export async function chapterAudioPlan(library, id, engine, mode, gatewayFor, si
       lexiconRules,
       trimSilence: Boolean(settings?.audioDsp?.trimSilence),
     })
-    return planPayload(planned.parts)
+    return cacheAndReturn(planned.parts, freshnessStatus, { canClearDirty: freshnessStatus === 'verified' && !active })
   } catch (error) {
-    if (error.message === 'VOICE_UNAVAILABLE' || error.message === 'VOICE_CATALOG_EMPTY') return { status: 'voice-unavailable' }
-    if (error.message === 'CHAPTER_EMPTY') return { status: 'ok', rev: chapter.rev, parts: [] }
+    if (error.message === 'VOICE_UNAVAILABLE' || error.message === 'VOICE_CATALOG_EMPTY') return { status: 'voice-unavailable', freshnessStatus: 'unverified' }
+    if (error.message === 'CHAPTER_EMPTY') return { status: 'ok', rev: chapter.rev, parts: [], freshnessStatus: 'verified' }
     throw error
   }
 }
@@ -293,7 +353,7 @@ export function liveProjection(job, parts) {
   }
 }
 
-export async function chapterProjection(library, id, requestedJob, detail = true) {
+export async function chapterProjection(library, id, requestedJob, detail = true, { engine = null, mode = null } = {}) {
   const chapter = detail ? await library.chapterDetail(id) : await library.chapterHeader(id)
   if (!chapter) throw new Error('CHAPTER_NOT_FOUND')
   if (!detail && chapter.playback) chapter.playback = JSON.parse(chapter.playback)
@@ -308,7 +368,12 @@ export async function chapterProjection(library, id, requestedJob, detail = true
   const latestComplete = KEEP_PREVIOUS_AUDIO && !completeHere ? await library.latestCompleteAudioJob(id) : null
   const previous = requestedJob && await library.job(requestedJob)
   const requested = previous?.chapter === id && previous.spec?.purpose === 'generate' ? previous : null
-  let pinned = !current && chapter.playback?.job ? await library.job(chapter.playback.job) : undefined
+  const explicitPinAt = Number.isFinite(chapter.playback?.pinnedAt) ? chapter.playback.pinnedAt : 0
+  const isExplicitPin = Boolean(chapter.playback?.pinMode === 'explicit' || explicitPinAt > 0)
+  const pinnedJobId = isExplicitPin
+    ? (typeof chapter.playback?.pinnedJob === 'string' && chapter.playback.pinnedJob ? chapter.playback.pinnedJob : chapter.playback?.job)
+    : chapter.playback?.job
+  let pinned = (!current || isExplicitPin) && pinnedJobId ? await library.job(pinnedJobId) : undefined
   if (pinned?.chapter !== id || !(await mediaProjection(library, pinned, false, keyMap)).some(part => part.ready)) pinned = undefined
   const cachedModes = typeof library.cachedModeJobs === 'function' ? await library.cachedModeJobs(id) : { reading: null, multi: null }
   const completeJob = jobs.find(job => isComplete(job, ready)) ?? (isComplete(latestComplete, ready) ? latestComplete : null)
@@ -324,12 +389,16 @@ export async function chapterProjection(library, id, requestedJob, detail = true
     }
   }
   const completeOrder = job => job ? (job.completed_at ?? job.created ?? 0) : 0
-  if (!current && pinned && !requested && !switchedJob && isComplete(latestComplete, ready) && pinned.id !== latestComplete.id && completeOrder(latestComplete) > completeOrder(pinned)) {
+  const pinWinsLatest = Boolean(pinned && isExplicitPin)
+  if (!current && pinned && !requested && !switchedJob && !pinWinsLatest && isComplete(latestComplete, ready) && pinned.id !== latestComplete.id && completeOrder(latestComplete) > completeOrder(pinned)) {
     pinned = undefined
   }
-  let playable = choosePlayable({ requested: requested ?? switchedJob, jobs, latestComplete, pinned, ready, keepPrevious: KEEP_PREVIOUS_AUDIO })
+  let playable = choosePlayable({ requested: requested ?? switchedJob ?? (pinWinsLatest ? pinned : null), jobs, latestComplete, pinned, ready, keepPrevious: KEEP_PREVIOUS_AUDIO })
   if (!playable) playable = isComplete(latestComplete, ready) ? latestComplete : await library.historicalAudioJob(id)
   const previousComplete = playable && completeJob && playable.id !== completeJob.id && !isComplete(playable, ready) ? { id: completeJob.id } : null
+  const newerComplete = pinWinsLatest && completeJob && pinned && completeJob.id !== pinned.id && isComplete(completeJob, ready)
+    ? { id: completeJob.id, mode: completeJob.spec?.mode ?? null, engine: completeJob.spec?.engine ?? null }
+    : null
   const media = playable ? await mediaProjection(library, playable, detail, keyMap) : []
   const working = await library.chapterOperation(id, chapter.rev)
   if (!detail && working?.progress?.parts) {
@@ -357,7 +426,11 @@ export async function chapterProjection(library, id, requestedJob, detail = true
       const retakeTotal = Math.max(0, coveredCount)
       operation.synthesis = { done: Math.min(retakeDone, retakeTotal), total: retakeTotal, retake: true }
     } else {
-      operation.synthesis = { done: workingParts.filter(part => part.ready).length, total: operation.total }
+      const done = workingParts.filter(part => part.ready).length
+      const reused = Number.isInteger(working.progress?.reusedCount) ? working.progress.reusedCount : 0
+      const newTotal = Number.isInteger(working.progress?.newTotal) ? working.progress.newTotal : Math.max(0, operation.total - reused)
+      const newDone = Number.isInteger(working.progress?.reusedCount) ? Math.max(0, Math.min(newTotal, done - reused)) : done
+      operation.synthesis = { done, total: operation.total, reused, newDone, newTotal }
     }
   } else if (operation && working?.spec?.retake === true && Number.isInteger(working.progress?.retakeTotal)) {
     const retakeDone = Array.isArray(working.progress?.retaken) ? working.progress.retaken.length : 0
@@ -370,13 +443,60 @@ export async function chapterProjection(library, id, requestedJob, detail = true
     ['queued', 'running', 'paused'].includes(operation.state) && editorialResultJob !== operation.id
   const cleanPreviewJob = canPreview ? operation.id : null
   const readingCacheHit = Boolean(playable && playable.spec?.mode === 'reading' && cachedModes?.reading?.jobId === playable.id)
-  const playbackStale = !!playable && playable.rev !== chapter.rev && !readingCacheHit
+  const voiceDirty = Boolean(chapter.voice_dirty ?? chapter.voiceDirty)
+  const acceptedPlanSig = chapter.accepted_plan_sig ?? chapter.acceptedPlanSig ?? null
+  const acceptedJobId = chapter.accepted_job_id ?? chapter.acceptedJobId ?? null
+  // O(1) 只读 LRU 读取，严禁在 chapterProjection 中联网/分词/写盘。
+  const settingsState = await library.settings?.().catch(() => null)
+  const settingsRev = settingsState?.revision ?? 0
+  const reqEngine = typeof engine === 'string' && engine && defaultRegistry.isKnownEngine(engine, settingsState?.values ?? null) ? engine : null
+  const reqMode = ['reading', 'multi'].includes(mode) ? mode : null
+  const planEngine = reqEngine ?? playable?.spec?.engine ?? settingsState?.values?.engine ?? 'edge'
+  const planMode = reqMode ?? playable?.spec?.mode ?? settingsState?.values?.mode ?? 'multi'
+  const cachedEntry = getCachedAudioDiff({
+    chapterId: id, rev: chapter.rev, rolesRev: chapter.rolesRev, settingsRev,
+    catalogEpoch: getCatalogEpoch(), engine: planEngine, mode: planMode, playableJobId: playable?.id ?? null,
+  })
+  const audioDiff = cachedEntry?.diff ?? null
+  const accepted = Boolean(audioDiff ? audioDiff.accepted : Boolean(acceptedPlanSig && ((playable && playable.rev !== chapter.rev && !readingCacheHit) || voiceDirty)))
+  const playbackStale = audioDiff
+    ? Boolean(playable && !audioDiff.matchesPlayable && (audioDiff.missingCount > 0 || audioDiff.canInstantSwitch))
+    : Boolean(playable && ((playable.rev !== chapter.rev && !readingCacheHit) || voiceDirty))
+  const candSlot = typeof library.getScriptVersionSlot === 'function'
+    ? await library.getScriptVersionSlot({ chapter: id, slot: 'candidate', includeBody: detail }).catch(() => null)
+    : null
+  const prevSlot = typeof library.getScriptVersionSlot === 'function'
+    ? await library.getScriptVersionSlot({ chapter: id, slot: 'previous', includeBody: false }).catch(() => null)
+    : null
+  const editorialCandidateSummary = candSlot ? {
+    versionId: candSlot.versionId,
+    jobId: candSlot.jobId,
+    provider: candSlot.provider,
+    baseRev: candSlot.baseRev,
+    baseRolesRev: candSlot.baseRolesRev,
+    stats: candSlot.stats ?? {},
+    created: candSlot.created,
+  } : null
+  const hasPreviousEditorial = Boolean(prevSlot)
+  const previousEditorialMeta = prevSlot ? {
+    versionId: prevSlot.versionId,
+    jobId: prevSlot.jobId,
+    provider: prevSlot.provider,
+    lineCount: prevSlot.lineCount ?? 0,
+    hasCompleteAudio: Boolean(prevSlot.hasCompleteAudio),
+    created: prevSlot.created,
+  } : null
   const state = {
     ...chapter, job: current && jobSummary(current), playbackJob: playable && jobSummary(playable), media,
     operation, editorialResultJob, cleanPreviewJob, playbackStale, cachedModes,
+    voiceDirty, audioDiff, acceptedPlanSig, acceptedJobId, accepted,
+    editorialCandidateSummary,
+    hasPreviousEditorial,
+    previousEditorialMeta,
     // Always present, including null. A poll that omits it would leave the
     // previous "back to the old version" button up after the new one is done.
     previousComplete,
+    newerComplete,
     ...(detail ? { staleReason: playbackStale ? staleReason(chapter.text, playable) : null } : {}),
   }
   if (!detail) return state
@@ -385,16 +505,92 @@ export async function chapterProjection(library, id, requestedJob, detail = true
   const script = chapter.editorial?.version === 3 && Array.isArray(chapter.editorial.lines)
     ? partsFromLines(chapter.editorial.lines, chapter.text)
     : segmentChapter(chapter.text, chapter.editorial?.removed, segmentVersion(chapter.editorial))
+  const editorialCandidate = candSlot ? {
+    ...editorialCandidateSummary,
+    editorial: candSlot.editorial ?? null,
+    roleOps: Array.isArray(candSlot.roleOps) ? candSlot.roleOps : [],
+    diffs: diffScriptLines(chapter.editorial?.lines ?? [], candSlot.editorial?.lines ?? []),
+  } : null
   // The voice every role gets is computed on the role board from the same domain
   // function, for both engines (src/client/studio/voiceLabels.mjs).
-  return { ...state, cleanPreview, script }
+  const frozenRoleNames = playable?.progress?.roleNames && typeof playable.progress.roleNames === 'object'
+    ? playable.progress.roleNames
+    : null
+  const playbackRoles = playable
+    ? [...new Set((playable.progress?.parts ?? []).map(p => p?.roleId).filter(Boolean))].map(roleId => {
+        const liveRole = chapter.roles?.find(r => r.id === roleId)
+        const frozenName = frozenRoleNames?.[roleId]
+        if (frozenName) return { id: roleId, name: frozenName, frozen: true }
+        if (liveRole) return { id: roleId, name: liveRole.name, frozen: false }
+        return { id: roleId, name: roleId === 'narrator' ? '旁白' : null, missing: roleId !== 'narrator', frozen: false }
+      })
+    : []
+  return { ...state, cleanPreview, script, playbackRoles, editorialCandidate }
 }
 
 export function registerAPI(ctx, { library, jobs, imports, chat, gatewayFor, keyStatus, setKey, clearKey, forgetKeyCache = null, migrationWarning, voicePreview, mp3, snippets, speech, quickStudio, deliverables, updateChecker, announcements, registry = defaultRegistry, customResolver = null, modelGate = undefined, root = null }) {
   const tmpDir = root ? join(root, 'tmp') : join(tmpdir(), 'laivox-archive-tmp')
-  const production = createProductionService(library, gatewayFor, { registry })
+  const buildRoleImpact = async (saved, signal) => {
+    invalidateAudioDiffCache()
+    const affected = Array.isArray(saved.affectedChapterIds) ? saved.affectedChapterIds : []
+    const otherChaptersCount = affected.filter(cid => cid !== saved.id).length
+    const settings = (await library.settings?.())?.values ?? {}
+    const playable = await library.latestCompleteAudioJob?.(saved.id).catch(() => null)
+    const engine = playable?.spec?.engine ?? settings.engine ?? 'edge'
+    const mode = playable?.spec?.mode ?? settings.mode ?? 'multi'
+    let currentChapterLines = null
+    let currentChapterReused = null
+    let canInstantSwitch = false
+    let planSig = null
+    let impactSig = null
+    let missingKeys = []
+    let currentChapterChars = null
+    let planProvider = null
+    try {
+      const plan = await chapterAudioPlan(library, saved.id, engine, mode, gatewayFor, signal, { registry })
+      if (plan?.audioDiff) {
+        currentChapterLines = plan.freshnessStatus === 'unverified' ? null : (plan.audioDiff.missingCount ?? 0)
+        currentChapterReused = plan.audioDiff.reusedCount ?? 0
+        currentChapterChars = plan.audioDiff.missingChars ?? null
+        canInstantSwitch = Boolean(plan.audioDiff.canInstantSwitch)
+        planSig = plan.audioDiff.planSig ?? null
+        impactSig = plan.audioDiff.impactSig ?? null
+        missingKeys = Array.isArray(plan.audioDiff.missingKeys) ? plan.audioDiff.missingKeys : []
+      }
+      const ch = await library.chapterHeader?.(saved.id).catch(() => null)
+      planProvider = ch?.editorial?.provider ?? null
+    } catch {}
+    return {
+      currentChapterLines,
+      currentChapterReused,
+      currentChapterChars,
+      missingKeys,
+      affectedChapterIds: affected,
+      otherChaptersCount,
+      changedRoleNames: saved.changedRoleNames ?? [],
+      canInstantSwitch,
+      planSig,
+      impactSig,
+      planEngine: engine,
+      planMode: mode,
+      planProvider,
+    }
+  }
+  const production = createProductionService(library, gatewayFor, {
+    registry,
+    computeImpact: buildRoleImpact,
+  })
   const quick = quickStudio ?? createQuickStudioService({ library, gatewayFor, registry })
   const batchPipeline = createBatchPipeline({ library, jobs, production, registry })
+  // 跨重启持久比对参考音 revision，检测到变更时清空 Diff LRU
+  const unsubRevision = onVoiceRevisionChange(async ({ account, revisions, changedVoiceIds }) => {
+    if (changedVoiceIds?.length) invalidateAudioDiffCache()
+    if (typeof library.syncLaivoxVoiceRevisions === 'function') {
+      const synced = await library.syncLaivoxVoiceRevisions({ account: account || 'default', revisions })
+      if (synced?.changedVoiceIds?.length) invalidateAudioDiffCache()
+    }
+  })
+  ctx?.on?.('dispose', () => { unsubRevision?.() })
   const customCreds = customResolver?.credentials ?? createCustomCredentials(ctx?.credentials)
   const credentialEpoch = randomUUID()
   const verifiedProbeCache = new Map()
@@ -1054,7 +1250,10 @@ export function registerAPI(ctx, { library, jobs, imports, chat, gatewayFor, key
       if (!registry.isKnownEngine(body.changes.engine, nextValues)) throw new Error('INVALID_INPUT')
     }
     const saved = await production.saveSettings(body)
-    if (Object.hasOwn(body?.changes ?? {}, 'audioDsp')) media.evictChapter(null)
+    if (Object.hasOwn(body?.changes ?? {}, 'audioDsp')) {
+      media.evictChapter(null)
+      invalidateAudioDiffCache()
+    }
     // A shorter retention takes effect now (the user confirmed the deletions),
     // not at the next hourly cleanup.
     if (Object.hasOwn(body?.changes ?? {}, 'snippetRetention')) void snippets?.sweep()
@@ -1135,6 +1334,41 @@ export function registerAPI(ctx, { library, jobs, imports, chat, gatewayFor, key
       signal: request.signal,
       gate: modelGate,
     })
+  })
+  route('editorial/candidate-action', 'POST', async (_request, _params, body) => {
+    const chapter = idOf(body?.chapter)
+    const action = typeof body?.action === 'string' ? body.action : ''
+    if (!['adopt', 'discard', 'restore-previous'].includes(action)) throw new Error('INVALID_INPUT')
+    if (action === 'discard') {
+      const res = await library.deleteScriptVersionSlot({
+        chapter,
+        slot: 'candidate',
+        expectedVersionId: typeof body?.versionId === 'string' && body.versionId ? body.versionId : null,
+      })
+      invalidateAudioDiffCache(chapter)
+      return res
+    }
+    if (action === 'adopt') {
+      const versionId = idOf(body?.versionId)
+      const currentChapter = await library.chapterDetail(chapter)
+      if (!currentChapter) throw new Error('CHAPTER_NOT_FOUND')
+      const res = await library.adoptScriptVersionCandidate({
+        chapter,
+        candidateVersionId: versionId,
+        baseRev: Number.isSafeInteger(body?.expectedRev) ? body.expectedRev : currentChapter.rev,
+        currentEditorialSig: editorialSignature(currentChapter.editorial),
+        forceOverwriteEdits: body?.forceOverwriteEdits === true,
+      })
+      invalidateAudioDiffCache(chapter)
+      return res
+    }
+    const res = await library.restorePreviousScriptVersion({
+      chapter,
+      baseRev: Number.isSafeInteger(body?.expectedRev) ? body.expectedRev : undefined,
+      missingRoleAction: ['recreate', 'narrator'].includes(body?.missingRoleAction) ? body.missingRoleAction : null,
+    })
+    if (res?.ok) invalidateAudioDiffCache(chapter)
+    return res
   })
   route('production/save', 'POST', (request, _params, body) => production.save(body, request.signal))
   route('lexicon', 'GET', async (_request, params) => {
@@ -1311,9 +1545,113 @@ export function registerAPI(ctx, { library, jobs, imports, chat, gatewayFor, key
     throw new Error('INVALID_INPUT')
   })
   route('library/compact', 'POST', () => library.compact())
-  route('chapter', 'GET', (_request, params) => chapterProjection(library, params.get('id'), params.get('job')))
-  route('chapter/progress', 'GET', (_request, params) => chapterProjection(library, params.get('id'), params.get('job'), false))
-  route('chapter/audio-plan', 'GET', (request, params) => chapterAudioPlan(library, params.get('id'), params.get('engine'), params.get('mode'), gatewayFor, request.signal, { registry }))
+  route('chapter', 'GET', (_request, params) => chapterProjection(library, params.get('id'), params.get('job'), true, {
+    engine: params.get('engine'),
+    mode: params.get('mode'),
+  }))
+  route('chapter/progress', 'GET', (_request, params) => chapterProjection(library, params.get('id'), params.get('job'), false, {
+    engine: params.get('engine'),
+    mode: params.get('mode'),
+  }))
+  route('chapter/audio-plan', 'GET', (request, params) => chapterAudioPlan(library, params.get('id'), params.get('engine'), params.get('mode'), gatewayFor, request.signal, { registry, refreshCatalog: params.get('refresh') === '1' }))
+  route('chapter/apply-cached-plan', 'POST', async (request, _params, body) => {
+    const id = idOf(body?.chapter)
+    const engine = typeof body?.engine === 'string' && body.engine ? body.engine : 'edge'
+    const mode = ['reading', 'multi'].includes(body?.mode) ? body.mode : 'multi'
+    const expectedPlanSig = typeof body?.expectedPlanSig === 'string' ? body.expectedPlanSig : ''
+    const settingsState = await library.settings?.()
+    const settings = settingsState?.values ?? null
+    if (!registry.isKnownEngine(engine, settings)) throw new Error('INVALID_INPUT')
+    const chapter = await library.chapter(id)
+    if (!chapter) throw new Error('CHAPTER_NOT_FOUND')
+    const roles = await library.roles(chapter.book)
+    const spec = resolveGenerationOptions({ engine, mode, purpose: 'generate', clean: false }, chapter, roles, { registry, settings })
+    if (spec.cast) throw new Error('VERSION_CONFLICT')
+    const plain = plainSegments(chapter, spec)
+    if (!plain) throw new Error('VERSION_CONFLICT')
+    let catalog = edgeVoices
+    let sessionAccount
+    if (engine === 'laivox') {
+      const session = await gatewayFor(undefined, request.signal)
+      sessionAccount = session.account
+      catalog = await laivoxCatalog(session, request.signal)
+    } else if (isCustomEngineId(engine)) {
+      catalog = await registry.resolveCatalog(engine, { settings, roles, signal: request.signal })
+    }
+    const narratorDefault = narratorDefaultFor(engine, sessionAccount, catalog, settings?.laivoxNarratorDefault)
+    const manifests = registry.manifestMap(settings)
+    const mixed = await resolveMixedCatalogs({
+      engine,
+      mode,
+      roles,
+      chapter,
+      settings,
+      registry,
+      gatewayFor,
+      primaryCatalog: catalog,
+      signal: request.signal,
+      loadLaivoxCatalog: laivoxCatalog,
+    })
+    const catalogs = mixed.catalogs
+    if (mixed.freshnessStatus !== 'verified') throw new Error('VERSION_CONFLICT')
+    const lexiconRules = (await library.listEffectiveLexicon?.(chapter.book)) ?? []
+    const planned = toSynthesisParts(plain.segments, narratorDefault ? { ...spec, laivoxNarratorDefault: narratorDefault } : spec, plain.version, roles, catalog, scriptVariant(chapter.text), chapter.voiceRule, {
+      speakText: plain.version === 3 ? 'extract-v1' : 'role-prefix-v1',
+      roles, manifests, catalogs, lexiconRules,
+      trimSilence: Boolean(settings?.audioDsp?.trimSilence),
+    })
+    const readyRows = await library.audioKeys(id)
+    const readySet = new Set(readyRows.map(item => item.key))
+    const jobsList = await library.chapterJobs(id, chapter.rev)
+    const playable = await resolvePlayableForPlan(library, id, mode, jobsList, readySet)
+    const diff = diffChapterAudio({
+      mode, plannedParts: planned.parts, existingKeys: readySet,
+      playableJobId: playable?.id ?? null, playableParts: playable?.progress?.parts ?? [],
+      playableRev: playable?.rev ?? null, chapterRev: chapter.rev, voiceDirty: Boolean(chapter.voice_dirty),
+      acceptedPlanSig: chapter.accepted_plan_sig ?? null,
+    })
+    if (diff.missingCount > 0 || (expectedPlanSig && diff.planSig !== expectedPlanSig)) {
+      throw new Error('VERSION_CONFLICT')
+    }
+    const jobId = randomUUID()
+    const progress = {
+      stage: 'completed',
+      segmentVersion: plain.version,
+      script: plain.version === 3 ? 'extract-v1' : 'role-prefix-v1',
+      parts: planned.parts,
+      partsOpen: false,
+      reusedCount: planned.parts.length,
+      newTotal: 0,
+      synthesisDone: planned.parts.length,
+      total: planned.parts.length,
+    }
+    const applied = await library.applyCachedCompletedJob({
+      chapter: id,
+      rev: chapter.rev,
+      jobId,
+      spec: { engine, mode, purpose: 'generate', clean: false, cast: false, reuse: true },
+      progress,
+    })
+    invalidateAudioDiffCache(id)
+    return { ...applied, reusedParts: planned.parts.length }
+  })
+  route('chapter/accept-audio', 'POST', async (request, _params, body) => {
+    const id = idOf(body?.chapter)
+    let planSig = typeof body?.planSig === 'string' && body.planSig.trim() ? body.planSig.trim() : null
+    let playableJobId = typeof body?.playableJobId === 'string' && body.playableJobId.trim() ? body.playableJobId.trim() : null
+    if (!planSig && body?.planSig !== null) {
+      const settings = (await library.settings?.())?.values ?? {}
+      const playable = await library.latestCompleteAudioJob?.(id).catch(() => null)
+      const engine = body?.engine ?? playable?.spec?.engine ?? settings.engine ?? 'edge'
+      const mode = body?.mode ?? playable?.spec?.mode ?? settings.mode ?? 'multi'
+      const plan = await chapterAudioPlan(library, id, engine, mode, gatewayFor, request.signal, { registry })
+      planSig = plan?.audioDiff?.planSig ?? null
+      playableJobId ??= playable?.id ?? null
+    }
+    const saved = await library.acceptChapterAudio({ chapter: id, planSig, playableJobId })
+    invalidateAudioDiffCache(id)
+    return saved
+  })
   route('chapter/resume', 'GET', async (_request, params) => {
     const row = await library.chapterResume(params.get('id'))
     if (!row) throw new Error('CHAPTER_NOT_FOUND')
@@ -1355,7 +1693,9 @@ export function registerAPI(ctx, { library, jobs, imports, chat, gatewayFor, key
       }
     }
     const editorialProvider = Object.hasOwn(body ?? {}, 'editorialProvider') ? body.editorialProvider : undefined
-    return library.setBookPreferences({ book, ...(defaultEngine !== undefined ? { defaultEngine } : {}), ...(editorialProvider !== undefined ? { editorialProvider } : {}) })
+    const saved = await library.setBookPreferences({ book, ...(defaultEngine !== undefined ? { defaultEngine } : {}), ...(editorialProvider !== undefined ? { editorialProvider } : {}) })
+    if (defaultEngine !== undefined) invalidateAudioDiffCache()
+    return saved
   })
   route('book/roles/merge', 'POST', async (_request, _params, body) => {
     const book = idOf(body?.book)
@@ -1426,8 +1766,111 @@ export function registerAPI(ctx, { library, jobs, imports, chat, gatewayFor, key
             return patch
           })()
         : { [body.engine]: body.voice }
-    return production.save({ id: body.chapter, base,
-      patch: { roles: [{ id: body.role, voices: voicesPatch }] } }, request.signal, true)
+    const forceRefresh = body?.forceRefresh === true
+    if (forceRefresh && typeof gatewayFor === 'function') {
+      try {
+        const gw = await gatewayFor(undefined, request.signal)
+        if (gw) await laivoxCatalog(gw, request.signal, { refresh: true })
+      } catch {}
+    }
+    const result = await production.save({ id: body.chapter, base,
+      patch: { roles: [{ id: body.role, voices: voicesPatch }] },
+      allowCancelPaused: body?.allowCancelPaused === true }, request.signal, true)
+    if (!result?.impact) invalidateAudioDiffCache()
+    if (forceRefresh && !result?.impact && typeof library.markRoleRefreshDirty === 'function') {
+      const marked = await library.markRoleRefreshDirty({ book: row.book, roleId: body.role })
+      const impact = await buildRoleImpact({
+        id: body.chapter,
+        affectedChapterIds: marked?.affectedChapterIds ?? [],
+        changedRoleNames: marked?.roleName ? [marked.roleName] : [body.role],
+      }, request.signal)
+      return { ...result, affectedChapterIds: marked?.affectedChapterIds ?? [], changedRoleNames: impact.changedRoleNames, impact }
+    }
+    return result
+  })
+  route('role/save-book', 'POST', async (_request, _params, body) => {
+    const settings = (await library.settings?.())?.values ?? null
+    const book = idOf(body?.book)
+    if (!Array.isArray(body?.roles) || !body.roles.length || body.roles.length > 500) {
+      throw new Error('INVALID_INPUT')
+    }
+    const rolePatches = body.roles.map(item => {
+      if (!item || typeof item !== 'object' || typeof item.id !== 'string' || !item.id) throw new Error('INVALID_INPUT')
+      if (!item.voices || typeof item.voices !== 'object' || Array.isArray(item.voices)) throw new Error('INVALID_INPUT')
+      const cleaned = {}
+      for (const [k, v] of Object.entries(item.voices)) {
+        if (k === 'locked') {
+          if (typeof v !== 'boolean') throw new Error('INVALID_INPUT')
+          cleaned.locked = v
+        } else if (k === 'override') {
+          if (v === null) cleaned.override = null
+          else if (v && typeof v === 'object' && registry.isKnownEngine(v.engine, settings) && typeof v.voiceId === 'string' && v.voiceId.trim()) {
+            cleaned.override = { engine: v.engine, voiceId: v.voiceId.trim() }
+          } else throw new Error('INVALID_INPUT')
+        } else if (v === '' && (registry.isKnownEngine(k, settings) || isCustomEngineId(k))) {
+          cleaned[k] = ''
+        } else if (registry.isKnownEngine(k, settings) && typeof v === 'string') {
+          cleaned[k] = v
+        } else {
+          throw new Error('INVALID_INPUT')
+        }
+      }
+      return { id: item.id, voices: cleaned }
+    })
+    const opId = typeof body?.operationId === 'string' && body.operationId.trim() ? body.operationId.trim() : null
+    const receipt = opId ? {
+      id: opId,
+      kind: 'role-save-book',
+      digest: createHash('sha256').update(JSON.stringify({ book, roles: rolePatches, seq: body?.seq ?? null })).digest('hex'),
+    } : undefined
+    const res = await library.saveRoleBook({
+      book,
+      baseRolesRev: Number.isSafeInteger(body?.baseRolesRev) ? body.baseRolesRev : undefined,
+      roles: rolePatches,
+      seq: Number.isSafeInteger(body?.seq) ? body.seq : null,
+      allowCancelPaused: body?.allowCancelPaused === true,
+      ...(receipt ? { receipt } : {}),
+    })
+    invalidateAudioDiffCache()
+    return res
+  })
+  route('role/save-batch', 'POST', async (request, _params, body) => {
+    const settings = (await library.settings?.())?.values ?? null
+    idOf(body?.chapter)
+    if (!Array.isArray(body?.roles) || !body.roles.length || body.roles.length > 500) {
+      throw new Error('INVALID_INPUT')
+    }
+    const row = await library.chapterHeader(body.chapter)
+    if (!row) throw new Error('CHAPTER_NOT_FOUND')
+    const base = body.base && typeof body.base === 'object'
+      ? { rev: body.base.rev, rolesRev: body.base.rolesRev, editorialResultJob: body.base.editorialResultJob ?? null }
+      : row
+    const rolePatches = body.roles.map(item => {
+      if (!item || typeof item !== 'object' || typeof item.id !== 'string' || !item.id) throw new Error('INVALID_INPUT')
+      if (!item.voices || typeof item.voices !== 'object' || Array.isArray(item.voices)) throw new Error('INVALID_INPUT')
+      const cleaned = {}
+      for (const [k, v] of Object.entries(item.voices)) {
+        if (k === 'locked') {
+          if (typeof v !== 'boolean') throw new Error('INVALID_INPUT')
+          cleaned.locked = v
+        } else if (k === 'override') {
+          if (v === null) cleaned.override = null
+          else if (v && typeof v === 'object' && registry.isKnownEngine(v.engine, settings) && typeof v.voiceId === 'string' && v.voiceId.trim()) {
+            cleaned.override = { engine: v.engine, voiceId: v.voiceId.trim() }
+          } else throw new Error('INVALID_INPUT')
+        } else if (v === '' && (registry.isKnownEngine(k, settings) || isCustomEngineId(k))) {
+          cleaned[k] = ''
+        } else if (registry.isKnownEngine(k, settings) && typeof v === 'string') {
+          cleaned[k] = v
+        } else {
+          throw new Error('INVALID_INPUT')
+        }
+      }
+      return { id: item.id, voices: cleaned }
+    })
+    const result = await production.save({ id: body.chapter, base, patch: { roles: rolePatches }, allowCancelPaused: body?.allowCancelPaused === true }, request.signal, true)
+    if (!result?.impact) invalidateAudioDiffCache()
+    return result
   })
   route('import/upload', 'POST', (request, params) => {
     if (Number(request.headers.get('content-length')) > IMPORT_LIMIT) throw new Error('IMPORT_TOO_LARGE')
@@ -1550,18 +1993,29 @@ export function registerAPI(ctx, { library, jobs, imports, chat, gatewayFor, key
   })
   // Audio from earlier versions of a chapter: measure, then remove on request.
   route('storage/stale-audio', 'GET', () => library.staleAudio(false, media.busyBooks()))
-  route('chapter/takes', 'GET', (_request, params) => {
+  route('chapter/takes', 'GET', async (_request, params) => {
     const chapter = idOf(params.get('chapter'))
     const key = typeof params.get('key') === 'string' ? params.get('key') : ''
     if (!key) throw new Error('INVALID_INPUT')
-    return library.listTakes({ chapter, key })
+    const base = await library.listTakes({ chapter, key })
+    const rawPartId = params.get('partId')
+    if (rawPartId !== null && rawPartId !== '') {
+      if (!/^\d+$/u.test(rawPartId)) throw new Error('INVALID_INPUT')
+      const voiceHistory = typeof library.listPartAudioHistory === 'function'
+        ? await library.listPartAudioHistory({ chapter, partId: Number(rawPartId), currentKey: key })
+        : []
+      return { ...base, voiceHistory }
+    }
+    return base
   })
-  route('chapter/takes/activate', 'POST', (_request, _params, body) => {
+  route('chapter/takes/activate', 'POST', async (_request, _params, body) => {
     const chapter = idOf(body?.chapter)
     const key = typeof body?.key === 'string' && body.key ? body.key : null
     const takeId = idOf(body?.takeId)
     if (!key || !Number.isSafeInteger(body?.expectedRev) || body.expectedRev < 0) throw new Error('INVALID_INPUT')
-    return library.activateTake({ chapter, key, takeId, expectedRev: body.expectedRev })
+    const activated = await library.activateTake({ chapter, key, takeId, expectedRev: body.expectedRev })
+    invalidateAudioDiffCache(chapter)
+    return activated
   })
   route('chapter/takes/delete', 'POST', (_request, _params, body) => {
     const chapter = idOf(body?.chapter)
@@ -1571,22 +2025,75 @@ export function registerAPI(ctx, { library, jobs, imports, chat, gatewayFor, key
     return library.deleteTake({ chapter, key, takeId })
   })
   route('chapter/auto-cast', 'POST', (request, _params, body) => production.autoCast(body ?? {}, request.signal))
-  route('chapter/switch-mode', 'POST', (_request, _params, body) => {
+  route('chapter/switch-mode', 'POST', async (_request, _params, body) => {
     const chapterId = idOf(body?.id)
     if (!['reading', 'multi'].includes(body?.mode)) throw new Error('INVALID_INPUT')
-    return library.switchPlaybackMode(chapterId, body.mode, {
+    const switched = await library.switchPlaybackMode(chapterId, body.mode, {
       expectedRevision: body.expectedRevision,
       jobId: body.jobId ?? null,
       position: body.position ?? null,
     })
+    invalidateAudioDiffCache(chapterId)
+    return switched
+  })
+  route('chapter/pin-playback', 'POST', async (_request, _params, body) => {
+    const chapter = idOf(body?.chapter)
+    const unpin = body?.unpin === true
+    const jobId = unpin
+      ? (typeof body?.jobId === 'string' && body.jobId ? body.jobId : null)
+      : idOf(body?.jobId)
+    const res = await library.pinChapterPlayback({
+      chapter,
+      jobId,
+      unpin,
+      expectedPlaybackRev: Number.isSafeInteger(body?.expectedPlaybackRev) ? body.expectedPlaybackRev : null,
+      position: body?.position ?? null,
+    })
+    invalidateAudioDiffCache(chapter)
+    return res
   })
   route('chapter/marks', 'GET', (_request, params) => library.listReviewMarks(idOf(params.get('chapter'))))
-  route('chapter/marks/toggle', 'POST', (_request, _params, body) => library.toggleReviewMark({
-    chapter: idOf(body?.chapter),
-    lineId: body?.lineId,
-    marked: body?.marked,
-    note: body?.note,
-  }))
+  route('chapter/marks/toggle', 'POST', async (_request, _params, body) => {
+    const chapter = idOf(body?.chapter)
+    let lineId = body?.lineId
+    const hasAnchorHint = Boolean(body?.fingerprint || (typeof body?.text === 'string' && body.text.trim()) || Number.isSafeInteger(body?.rev))
+    if (hasAnchorHint && body?.forceLineId !== true) {
+      const detail = await library.chapter(chapter)
+      const lines = detail?.editorial?.version === 3 && Array.isArray(detail.editorial.lines) ? detail.editorial.lines : null
+      if (detail && lines) {
+        const resolved = resolveScriptAnchor({
+          lineId,
+          start: Number.isFinite(body?.start) ? body.start : undefined,
+          end: Number.isFinite(body?.end) ? body.end : undefined,
+          text: typeof body?.text === 'string' ? body.text : '',
+          fingerprint: typeof body?.fingerprint === 'string' ? body.fingerprint : '',
+        }, lines)
+        if (resolved.ambiguous) {
+          return {
+            ok: false,
+            ambiguous: true,
+            ambiguousCandidates: resolved.candidates.map(c => ({
+              id: c.id,
+              roleId: c.roleId,
+              start: c.start,
+              end: c.end,
+              text: String(c.content ?? c.source ?? '').slice(0, 60),
+            })),
+          }
+        }
+        if (resolved.match) lineId = resolved.match.id
+        else if (Number.isSafeInteger(body?.rev) && body.rev !== detail.rev) {
+          return { ok: false, notFound: true }
+        }
+      }
+    }
+    return library.toggleReviewMark({
+      chapter,
+      lineId,
+      marked: body?.marked,
+      note: body?.note,
+    })
+  })
   route('quick/list', 'GET', (_request, params) => {
     const off = offset(params)
     const rawLimit = Number.parseInt(params.get('limit'), 10)

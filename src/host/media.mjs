@@ -118,12 +118,20 @@ function usable(job, keys) {
     job.progress.parts.every(part => keys.has(part.key))
 }
 
-async function playableJob(library, row, keys, { allowPartial = false } = {}) {
+async function playableJob(library, row, keys, { allowPartial = false, allowAccepted = false } = {}) {
   const operation = await library.chapterOperation(row.id, row.rev)
   if (usable(operation, keys)) return operation
   const jobs = await library.chapterJobs(row.id, row.rev)
   const found = jobs.find(job => usable(job, keys))
   if (found) return found
+  if (allowAccepted && row.acceptedPlanSig) {
+    if (row.acceptedJobId) {
+      const accJob = await library.job?.(row.acceptedJobId).catch(() => null)
+      if (accJob && usable(accJob, keys)) return { ...accJob, _acceptedExport: true }
+    }
+    const histFallback = await library.historicalAudioJob(row.id)
+    if (histFallback && usable(histFallback, keys)) return { ...histFallback, _acceptedExport: true }
+  }
   if (allowPartial) {
     const partial = jobs.find(job => job?.spec?.purpose === 'generate' && job.state === 'partial' && (job.progress?.parts ?? []).some(part => keys.has(part.key)))
     if (partial) return partial
@@ -272,13 +280,14 @@ export async function planBookExport(library, book, format, signal, { chapterSet
   const audioKeyMap = typeof library.audioKeysForChapters === 'function'
     ? await library.audioKeysForChapters(chapters.map(row => row.id))
     : null
-  if (!chapters.length) return { chapters, ready, skipped, title: '小说配音（LaiVox）', totalSeconds: 0, ...finalizeCompliance(usedEngines) }
+  if (!chapters.length) return { chapters, ready, skipped, acceptedCount: 0, title: '小说配音（LaiVox）', totalSeconds: 0, ...finalizeCompliance(usedEngines) }
   const title = (await library.chapter(chapters[0].id)).bookTitle
+  let acceptedCount = 0
   for (const row of chapters) {
     signal?.throwIfAborted?.()
     if (!row.hasAudio) { skipped.push({ row, reason: '尚未生成音频' }); continue }
     const keys = new Map((audioKeyMap?.get(row.id) ?? await library.audioKeys(row.id)).map(item => [item.key, item]))
-    const job = await playableJob(library, row, keys, { allowPartial })
+    const job = await playableJob(library, row, keys, { allowPartial, allowAccepted: true })
     if (!job) {
       const chJobs = await library.chapterJobs?.(row.id, row.rev).catch(() => []) ?? []
       const partialJob = chJobs.find(j => j?.spec?.purpose === 'generate' && j.state === 'partial')
@@ -290,6 +299,7 @@ export async function planBookExport(library, book, format, signal, { chapterSet
       })
       continue
     }
+    if (job._acceptedExport) acceptedCount += 1
     const parts = allowPartial ? job.progress.parts.filter(part => keys.has(part.key)) : job.progress.parts
     if (!parts.length) { skipped.push({ row, reason: '尚未生成音频' }); continue }
     const keyRows = parts.map(part => keys.get(part.key))
@@ -302,12 +312,12 @@ export async function planBookExport(library, book, format, signal, { chapterSet
     const target = resolveMixedTargetFormat(keyRows, format)
     for (const part of parts) usedEngines.add(collectSegmentEngine(part, keys.get(part.key), job))
     if (requireSameFormat) {
-      pending.push({ row, job: job.id, parts, keyRows, target })
+      pending.push({ row, job: job.id, parts, keyRows, target, accepted: Boolean(job._acceptedExport) })
     } else {
       // Keep only what the archive needs up front; parts and keys are read again
       // chapter by chapter while streaming, so a long book is not held in memory.
       const totals = entryTotals(parts, keyRows, dsp, target.rate, target.channels, target.mixed)
-      ready.push({ row, job: job.id, rate: target.rate, channels: target.channels, ...totals })
+      ready.push({ row, job: job.id, rate: target.rate, channels: target.channels, ...(job._acceptedExport ? { accepted: true } : {}), ...totals })
     }
   }
   if (requireSameFormat && pending.length) {
@@ -324,12 +334,12 @@ export async function planBookExport(library, book, format, signal, { chapterSet
     for (const item of pending) {
       const needsResample = item.target.mixed || item.keyRows.some(k => (k.rate || 24000) !== bookRate || (k.channels || 1) !== bookChannels)
       const totals = entryTotals(item.parts, item.keyRows, dsp, bookRate, bookChannels, needsResample)
-      ready.push({ row: item.row, job: item.job, rate: bookRate, channels: bookChannels, ...totals })
+      ready.push({ row: item.row, job: item.job, rate: bookRate, channels: bookChannels, ...(item.accepted ? { accepted: true } : {}), ...totals })
     }
   }
   const audioSeconds = ready.reduce((sum, entry) => sum + entry.seconds, 0)
   const gapSeconds = requireSameFormat && ready.length > 1 ? (ready.length - 1) * CHAPTER_GAP_SECONDS : 0
-  return { chapters, ready, skipped, title, totalSeconds: audioSeconds + gapSeconds, ...finalizeCompliance(usedEngines) }
+  return { chapters, ready, skipped, acceptedCount, title, totalSeconds: audioSeconds + gapSeconds, ...finalizeCompliance(usedEngines) }
 }
 
 function uniqueStemLabel(rawName, fallback, usedLabels) {
@@ -1067,6 +1077,7 @@ export function registerMediaRoutes(route, library, encodePcm = sharedEncodePcm,
       format,
       totalChapters: plan.chapters.length,
       readyCount: plan.ready.length,
+      acceptedCount: plan.acceptedCount ?? 0,
       skippedCount: plan.skipped.length,
       skipped: plan.skipped.slice(0, 50).map(item => ({ ordinal: item.row.ordinal, title: item.row.title, reason: item.reason })),
       totalSeconds: Math.round(plan.totalSeconds),

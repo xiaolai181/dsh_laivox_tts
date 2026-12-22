@@ -3,8 +3,8 @@ import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from '
 import { explain, formatBytes, get, post, url } from '../api.mjs'
 import { nextPollDelay } from './polling.mjs'
 import { EXTRACT_SCRIPT, rebaseScriptDraft } from '../../domain/script-lines.mjs'
-import { chapterBase, clearLastChapter, dropRoleVoice, lastChapterKey, liftDraftBase, mergeProgress, mergeRoles, resolveRoleConflict, roleDraftUpdate } from './state.mjs'
-import { decideListen, runFollowListen } from '../player/listenPlan.mjs'
+import { chapterBase, clearLastChapter, dropRoleVoice, getViewContext, hydrateMediaFromCache, lastChapterKey, liftDraftBase, loadStagedVoices, markStagedVoiceState, mediaPartsDigest, mergeProgress, mergeRoles, rememberJobPartTexts, removeStagedVoice, resolveRoleConflict, roleDraftUpdate, saveStagedVoices, setViewContext, upsertStagedVoice } from './state.mjs'
+import { decideListen, decideLiveBlockAction, decidePlaybackSeek, runFollowListen } from '../player/listenPlan.mjs'
 import { invalidateMarks } from '../player/useMarks.mjs'
 import { KEEP_PREVIOUS_AUDIO } from '../../domain/production.mjs'
 import { CURRENT_TERMS_VERSION } from '../../domain/workflow.mjs'
@@ -52,6 +52,20 @@ const signatureOf = view => [
   view?.playbackJob?.engine,
   view?.playbackStale ? 1 : 0,
   view?.staleReason ?? '',
+  view?.voiceDirty ? 1 : 0,
+  view?.accepted ? 1 : 0,
+  view?.acceptedPlanSig ?? '',
+  view?.audioDiff?.planSig ?? '',
+  view?.audioDiff?.missingCount ?? '',
+  view?.audioDiff?.canInstantSwitch ? 1 : 0,
+  view?.editorialCandidateSummary?.versionId ?? '',
+  Array.isArray(view?.editorialCandidate?.diffs) ? view.editorialCandidate.diffs.length : -1,
+  view?.hasPreviousEditorial ? 1 : 0,
+  view?.playback?.pinnedJob ?? '',
+  view?.playback?.pinnedAt ?? 0,
+  view?.playback?.pinMode ?? '',
+  view?.newerComplete?.id ?? '',
+  view?.bookDefaultEngine ?? '',
   view?.cachedModes?.reading?.jobId ?? '',
   view?.cachedModes?.multi?.jobId ?? '',
   view?.previousComplete?.id,
@@ -72,6 +86,8 @@ export function useWorkbench(player, navigation, memory) {
   const [creation, setCreation] = useState(memory.creation ?? null)
   const [, redraw] = useState(0)
   const [options, setOptions] = useState(() => memory.options ?? modeOptions(memory.settings.values))
+  const optionsRef = useRef(options)
+  optionsRef.current = options
   const [models, setModels] = useState(null)
   const [keyInfo, setKeyInfo] = useState(null)
   const [keySavedAt, setKeySavedAt] = useState(0)
@@ -99,6 +115,173 @@ export function useWorkbench(player, navigation, memory) {
   const [jobCounts, setJobCounts] = useState({})
   const countsRef = useRef(null)
   const [actions, setActions] = useState(new Map())
+  const [voiceImpactPrompt, setVoiceImpactPrompt] = useState(null)
+  const [stagedVoices, setStagedVoices] = useState(() => loadStagedVoices('local'))
+  const stagedVoicesRef = useRef(stagedVoices)
+  stagedVoicesRef.current = stagedVoices
+  const stagedFlushInFlightRef = useRef(new Set())
+  const updateStagedVoices = useCallback(updater => {
+    setStagedVoices(prev => {
+      const next = typeof updater === 'function' ? updater(prev) : updater
+      saveStagedVoices(next, 'local')
+      return next
+    })
+  }, [])
+  const stageRoleVoice = useCallback(entry => {
+    if (!entry?.bookId || !entry?.roleId || !entry?.voicePatch) return null
+    let added = null
+    updateStagedVoices(prev => {
+      const next = upsertStagedVoice(prev, entry)
+      added = next.find(item => item.bookId === entry.bookId && item.roleId === entry.roleId) ?? null
+      return next
+    })
+    flashNotice(deferText(() => t('已预选新音色，当前制作任务完成后将自动应用')))
+    return added
+  }, [updateStagedVoices])
+  const cancelStagedVoice = useCallback((bookId, roleId) => {
+    updateStagedVoices(prev => removeStagedVoice(prev, bookId, roleId))
+    flashNotice(deferText(() => t('已取消待应用音色')))
+  }, [updateStagedVoices])
+  const flushStagedVoices = useCallback(async ({ allowPaused = false, forceConflict = false, targetBookId = null } = {}) => {
+    const entries = stagedVoicesRef.current
+    if (!entries.length) return
+    const byBook = new Map()
+    for (const item of entries) {
+      if (targetBookId && item.bookId !== targetBookId) continue
+      if (!byBook.has(item.bookId)) byBook.set(item.bookId, [])
+      byBook.get(item.bookId).push(item)
+    }
+    for (const [bookId, list] of byBook) {
+      if (!allowPaused && !forceConflict && list.some(item => item.needsPausedConfirm || item.conflict)) continue
+      const flushKey = bookId
+      if (stagedFlushInFlightRef.current.has(flushKey)) continue
+      stagedFlushInFlightRef.current.add(flushKey)
+      try {
+        const snapshotRoles = list.map(item => ({ id: item.roleId, voices: item.voicePatch }))
+        const maxSeq = Math.max(...list.map(item => item.seq ?? 0))
+        const batchOpKey = list
+          .slice()
+          .sort((a, b) => a.roleId.localeCompare(b.roleId))
+          .map(item => item.entryId || String(item.seq ?? 0))
+          .join(',')
+        const baseRolesRev = list.find(item => Number.isSafeInteger(item.baseRolesRev))?.baseRolesRev
+        const runSave = async rev => post('role/save-book', {
+          book: bookId,
+          ...(Number.isSafeInteger(rev) ? { baseRolesRev: rev } : {}),
+          roles: snapshotRoles,
+          seq: maxSeq,
+          allowCancelPaused: allowPaused,
+          operationId: `staged:${bookId}:${batchOpKey}:${allowPaused ? 'p' : 'n'}:${forceConflict ? 'f' : 's'}`,
+        })
+        let res = null
+        try {
+          res = await runSave(baseRolesRev)
+        } catch (error) {
+          if (error?.message === 'VERSION_CONFLICT' && Number.isSafeInteger(error?.details?.rolesRev)) {
+            const latestRoles = Array.isArray(error?.details?.roles) ? error.details.roles : null
+            const sameRoleMutated = !forceConflict && latestRoles && list.some(item => {
+              if (!item.baseVoiceSnapshot) return false
+              const live = latestRoles.find(r => r.id === item.roleId)
+              if (!live) return false
+              return JSON.stringify(live.voices ?? {}) !== JSON.stringify(item.baseVoiceSnapshot ?? {})
+            })
+            if (sameRoleMutated) {
+              updateStagedVoices(prev => markStagedVoiceState(prev, bookId, { conflict: true }))
+              continue
+            }
+            res = await runSave(error.details.rolesRev)
+          } else if (error?.message === 'TASKS_BLOCK_SAVE') {
+            if (error?.details?.pausedOnly === true && !allowPaused) {
+              updateStagedVoices(prev => markStagedVoiceState(prev, bookId, { needsPausedConfirm: true }))
+              continue
+            }
+            if (!allowPaused) continue
+            throw error
+          } else {
+            throw error
+          }
+        }
+        if (res?.roles) {
+          updateStagedVoices(prev => {
+            let next = prev
+            for (const item of list) next = removeStagedVoice(next, item.bookId, item.roleId, item.entryId || item.seq)
+            return next
+          })
+          if (active.current?.view?.book === bookId) {
+            void refresh(undefined, undefined, false).catch(() => {})
+          }
+          if (life.current) {
+            flashNotice(deferText(() => t('已自动应用预选的角色音色')))
+          }
+        }
+      } catch {
+        // Keep staged entries so the user can retry or cancel explicitly
+      } finally {
+        stagedFlushInFlightRef.current.delete(flushKey)
+      }
+    }
+  }, [updateStagedVoices])
+  useEffect(() => {
+    if (!stagedVoices.length) return undefined
+    const timer = setInterval(() => {
+      void flushStagedVoices()
+    }, 5000)
+    return () => clearInterval(timer)
+  }, [stagedVoices.length, flushStagedVoices])
+  useEffect(() => {
+    if ((!voiceImpactPrompt?.updating && !voiceImpactPrompt?.audioReadyUnheard) || !voiceImpactPrompt.chapterId) return undefined
+    const finishPrompt = () => {
+      setVoiceImpactPrompt(prev => {
+        if (!prev) return null
+        if (prev.otherChaptersCount > 0) return { ...prev, updating: false, updatingJobId: null, audioReadyUnheard: false, currentChapterDone: true, currentChapterLines: 0 }
+        return null
+      })
+    }
+    const reconcile = () => {
+      const view = active.current?.view
+      if (!view || view.id !== voiceImpactPrompt.chapterId) return
+      const op = chapter?.operation ?? view.operation
+      const pb = chapter?.playbackJob ?? view.playbackJob
+      const snap = player?.getSnapshot?.()
+      const snapJobId = typeof snap?.job === 'string' ? snap.job : (snap?.job?.id ?? null)
+      const targetJobId = voiceImpactPrompt.updatingJobId ?? null
+      if (voiceImpactPrompt.audioReadyUnheard) {
+        if ((targetJobId && snapJobId === targetJobId) || (!targetJobId && pb?.id && snapJobId === pb.id)) {
+          finishPrompt()
+        }
+        return
+      }
+      if (op?.id && targetJobId && op.id === targetJobId) {
+        if (['paused', 'partial', 'failed', 'cancelled'].includes(op.state)) {
+          setVoiceImpactPrompt(prev => prev ? { ...prev, updating: false, updatingJobId: null, audioReadyUnheard: false } : prev)
+          return
+        }
+        if (op.state === 'completed') {
+          if (snapJobId === op.id) finishPrompt()
+          else setVoiceImpactPrompt(prev => prev ? { ...prev, updating: false, audioReadyUnheard: true } : prev)
+          return
+        }
+      }
+      if (targetJobId && pb?.id === targetJobId && pb.state === 'completed') {
+        if (snapJobId === targetJobId) finishPrompt()
+        else setVoiceImpactPrompt(prev => prev ? { ...prev, updating: false, audioReadyUnheard: true } : prev)
+        return
+      }
+      if (!op && !(chapter?.voiceDirty ?? view.voiceDirty)) {
+        if (pb?.id && snapJobId === pb.id) {
+          finishPrompt()
+        } else if (pb?.state === 'completed') {
+          setVoiceImpactPrompt(prev => prev ? { ...prev, updating: false, audioReadyUnheard: true } : prev)
+        }
+      }
+    }
+    reconcile()
+    return player?.subscribe?.(reconcile)
+  }, [voiceImpactPrompt?.updating, voiceImpactPrompt?.audioReadyUnheard, voiceImpactPrompt?.updatingJobId, voiceImpactPrompt?.chapterId, chapter?.id, chapter?.rev, chapter?.operation?.id, chapter?.operation?.state, chapter?.voiceDirty, chapter?.playbackJob?.id, chapter?.playbackJob?.state, player])
+  const audioPlanFetchedRef = useRef('')
+  const [auditionOperationId, setAuditionOperationId] = useState(null)
+  const auditionReturnRef = useRef(null)
+  const detailFetchInFlightRef = useRef(new Set())
   const [pendingStart, setPendingStart] = useState(null)
   const [sessionActiveJobId, setSessionActiveJobId] = useState(null)
   // A chapter is about to be restored: the remembered one, one asked for from the
@@ -163,6 +346,25 @@ export function useWorkbench(player, navigation, memory) {
   const pendingBaselineShrinkRef = useRef(false)
   const pendingToastRef = useRef(null)
   const lastRetakeInvalidatedRef = useRef('')
+  const lastPartialInvalidatedRef = useRef('')
+  const roleSaveChainRef = useRef(Promise.resolve())
+  const roleSavePendingRef = useRef(0)
+  const roleSavingCountRef = useRef(new Map())
+  const impactSeqRef = useRef(0)
+  const latestImpactSeqRef = useRef(0)
+  const markRolesSaving = (ids, delta) => {
+    const counts = roleSavingCountRef.current
+    const changed = new Set()
+    for (const id of ids) {
+      if (!id) continue
+      const next = Math.max(0, (counts.get(id) ?? 0) + delta)
+      if (next > 0) counts.set(id, next)
+      else counts.delete(id)
+      changed.add(id)
+    }
+    if (!changed.size || !life.current) return
+    setSavingRoleIds(() => new Set(counts.keys()))
+  }
   const errors = error => {
     if (!life.current) return
     setError(error)
@@ -206,6 +408,52 @@ export function useWorkbench(player, navigation, memory) {
       } else if (result.message) flashNotice(result.message)
     } catch (error) { errors(error) }
   }
+  // 回前台静默低频刷新云端音色目录：>15s 且已配 Key 才发请求，失败静默吞掉
+  const lastVoiceRefreshAtRef = useRef(0)
+  const voiceRefreshInflightRef = useRef(null)
+  const [refreshingVoices, setRefreshingVoices] = useState(false)
+  async function refreshLaivoxVoices({ silent = false } = {}) {
+    if (!keyInfoRef.current?.configured) return false
+    if (voiceRefreshInflightRef.current) return voiceRefreshInflightRef.current
+    if (!silent && life.current) setRefreshingVoices(true)
+    const run = (async () => {
+      try {
+        lastVoiceRefreshAtRef.current = Date.now()
+        await get('voices', { engine: 'laivox', refresh: 1 })
+        if (typeof window !== 'undefined' && typeof CustomEvent === 'function') {
+          window.dispatchEvent(new CustomEvent('laivox-voices-refreshed', { detail: { engine: 'laivox' } }))
+        }
+        if (!silent) {
+          flashNotice(deferText(() => t('已刷新云端音色目录')))
+          await refresh().catch(() => null)
+        }
+        return true
+      } catch (error) {
+        if (!silent) errors(error)
+        return false
+      } finally {
+        voiceRefreshInflightRef.current = null
+        if (!silent && life.current) setRefreshingVoices(false)
+      }
+    })()
+    voiceRefreshInflightRef.current = run
+    return run
+  }
+  useEffect(() => {
+    if (!keyInfo?.configured || typeof window === 'undefined') return
+    const maybeRefresh = () => {
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return
+      if (Date.now() - lastVoiceRefreshAtRef.current < 15_000) return
+      void refreshLaivoxVoices({ silent: true })
+    }
+    window.addEventListener('focus', maybeRefresh)
+    if (typeof document !== 'undefined') document.addEventListener('visibilitychange', maybeRefresh)
+    return () => {
+      window.removeEventListener('focus', maybeRefresh)
+      if (typeof document !== 'undefined') document.removeEventListener('visibilitychange', maybeRefresh)
+    }
+  }, [keyInfo?.configured])
+
   function presentPauseNotice(job) {
     if (!life.current || !pauseNoticeKey(job)) return
     const item = pauseNoticeFor(job, {
@@ -221,6 +469,7 @@ export function useWorkbench(player, navigation, memory) {
       openSettings: () => setPanel('production'),
       openRoles: () => setPanel('roles'),
       openQueue: () => { setQueueScope(null); setPage('queue') },
+      refreshVoiceRetry: () => void jobAction(job.id, 'refresh-voice-retry'),
     })
     if (typeof document !== 'undefined' && document.hidden) pendingToastRef.current = item
     else flashNotice(item)
@@ -233,7 +482,7 @@ export function useWorkbench(player, navigation, memory) {
   const scriptDraft = memory.scripts.get(chapterKey) ?? null
   const roleDraft = book && memory.roles.get(book)
   const dirty = Object.keys(draft).length > 0 || !!scriptDraft || !!roleDraft
-  const busy = busyRef.current.size > 0
+  const busy = [...busyRef.current].some(k => !String(k).startsWith('role-voice:'))
 
   function decide(spec) {
     if (dialogRef.current || !life.current) return Promise.resolve(null)
@@ -395,72 +644,351 @@ export function useWorkbench(player, navigation, memory) {
       return engines
     }
   }
-  async function saveRoleVoice(roleId, engine, voice, extra = {}) {
+  function mergeVoiceImpact(chapterId, bookId, impact, seq = null) {
+    if (!impact || !chapterId) return
+    if (seq !== null) {
+      if (seq < latestImpactSeqRef.current) return
+      latestImpactSeqRef.current = seq
+    }
+    const hasLines = Number.isInteger(impact.currentChapterLines) && impact.currentChapterLines > 0
+    const hasOthers = Number.isInteger(impact.otherChaptersCount) && impact.otherChaptersCount > 0
+    const canSwitch = Boolean(impact.canInstantSwitch)
+    const unknownLines = impact.currentChapterLines === null && Array.isArray(impact.changedRoleNames) && impact.changedRoleNames.length > 0
+    if (!hasLines && !hasOthers && !canSwitch && !unknownLines) {
+      setVoiceImpactPrompt(prev => (prev?.chapterId === chapterId ? null : prev))
+      return
+    }
+    setVoiceImpactPrompt(prev => {
+      const sameChapter = prev && prev.chapterId === chapterId
+      const mergedNames = [...new Set([
+        ...(sameChapter && !prev.currentChapterDone ? (prev.changedRoleNames ?? []) : []),
+        ...(impact.changedRoleNames ?? []),
+      ])]
+      return {
+        chapterId,
+        bookId: bookId ?? prev?.bookId ?? null,
+        changedRoleNames: mergedNames,
+        currentChapterLines: impact.currentChapterLines,
+        currentChapterReused: impact.currentChapterReused ?? null,
+        currentChapterChars: impact.currentChapterChars ?? null,
+        missingKeys: Array.isArray(impact.missingKeys) ? impact.missingKeys : [],
+        affectedChapterIds: Array.isArray(impact.affectedChapterIds) ? impact.affectedChapterIds : [],
+        otherChaptersCount: impact.otherChaptersCount ?? 0,
+        canInstantSwitch: canSwitch,
+        currentChapterDone: false,
+        updating: false,
+        updatingJobId: null,
+        audioReadyUnheard: false,
+        planSig: impact.planSig ?? (sameChapter ? (prev.planSig ?? null) : null),
+        impactSig: impact.impactSig ?? (sameChapter ? (prev.impactSig ?? null) : null),
+        planEngine: impact.planEngine ?? (sameChapter ? (prev.planEngine ?? null) : null),
+        planMode: impact.planMode ?? (sameChapter ? (prev.planMode ?? null) : null),
+        planProvider: impact.planProvider ?? (sameChapter ? (prev.planProvider ?? null) : null),
+      }
+    })
+  }
+  const dismissVoiceImpact = useCallback(() => setVoiceImpactPrompt(null), [])
+  async function applyCachedPlan(overrideSpec = null) {
     const current = active.current?.view
-    if (!current) throw new Error('CHAPTER_NOT_FOUND')
-    const roleLock = 'role-voice:' + roleId
-    if (busyRef.current.has(roleLock)) throw new Error('OPERATION_PENDING')
-    const before = chapterBase(current)
-    const textSnapshot = current.text
-    const editorialSnapshot = current.editorialResultJob ?? null
+    if (!current?.id) return null
+    const targetEngine = (typeof overrideSpec?.engine === 'string' && overrideSpec.engine) ? overrideSpec.engine : options.engine
+    const targetMode = ['reading', 'multi'].includes(overrideSpec?.mode) ? overrideSpec.mode : options.mode
+    const expectedPlanSig = (typeof overrideSpec?.expectedPlanSig === 'string' && overrideSpec.expectedPlanSig)
+      || (voiceImpactPrompt?.chapterId === current.id ? voiceImpactPrompt.planSig : null)
+      || current.audioDiff?.planSig
+      || ''
+    try {
+      const result = await post('chapter/apply-cached-plan', {
+        chapter: current.id,
+        engine: targetEngine,
+        mode: targetMode,
+        ...(expectedPlanSig ? { expectedPlanSig } : {}),
+      })
+      setVoiceImpactPrompt(null)
+      if (active.current) active.current.preferImmediateSwap = true
+      await refresh(undefined, result?.jobId ?? null, true)
+      changeShelf(n => n + 1)
+      flashNotice(deferText(() => t('已秒切到最新已缓存音轨（0 字）')))
+      return result
+    } catch (error) {
+      if (error?.message === 'VERSION_CONFLICT') {
+        await refresh(undefined, undefined, false).catch(() => null)
+        flashNotice(deferText(() => t('音轨方案已更新，请重新查看影响提示')))
+        return null
+      }
+      errors(error)
+      return null
+    }
+  }
+  async function acceptChapterAudio() {
+    const current = active.current?.view
+    if (!current?.id) return null
+    try {
+      const result = await post('chapter/accept-audio', {
+        chapter: current.id,
+        engine: options.engine,
+        mode: options.mode,
+      })
+      setVoiceImpactPrompt(null)
+      await refresh(undefined, undefined, false)
+      changeShelf(n => n + 1)
+      flashNotice(deferText(() => t('已保留当前音频，音色或正文再次变化时会重新提醒')))
+      return result
+    } catch (error) {
+      errors(error)
+      return null
+    }
+  }
+  async function generateStaleBatch(targetBookId = book) {
+    if (!targetBookId) return null
+    const lockKey = 'batch-stale:' + targetBookId
+    if (busyRef.current.has(lockKey)) return null
+    busyRef.current.add(lockKey)
+    repaint()
+    try {
+      const est = await post('batch/estimate', {
+        bookId: targetBookId,
+        scope: 'stale',
+        engine: options.engine,
+        mode: options.mode,
+        autoCastFallback: false,
+      })
+      if (!est?.chapterIds?.length) {
+        setVoiceImpactPrompt(null)
+        flashNotice(deferText(() => t('本书暂无待更新章节')))
+        return null
+      }
+      const costPlan = est.costPlan ?? null
+      const needsConfirm = Boolean(costPlan?.requiresConfirmation)
+      let costConfirmation
+      if (needsConfirm) {
+        const choice = await decide({
+          title: deferText(() => t('批量更新待更新章节')),
+          text: deferText(() => t('共 {chapters} 章 · 仅增量重合成变更句（约 {chars} 字，其余 {reused} 段复用缓存）', {
+            chapters: est.chapterIds.length,
+            chars: est.newChars ?? costPlan?.chars ?? 0,
+            reused: est.reusedParts ?? costPlan?.scope?.reusedParts ?? 0,
+          })),
+          choices: [
+            ['start', deferText(() => t('开始批量更新'))],
+            [null, deferText(() => t('取消'))],
+          ],
+        })
+        if (choice !== 'start') return null
+        if (costPlan?.proof) {
+          const { proof, ...snapshot } = costPlan
+          costConfirmation = { snapshot, proof }
+        }
+      }
+      const started = await post('batch/start', {
+        bookId: targetBookId,
+        scope: 'stale',
+        engine: options.engine,
+        mode: options.mode,
+        autoCastFallback: false,
+        chapterIds: est.chapterIds,
+        ...(costPlan?.operationId ? { operationId: costPlan.operationId } : {}),
+        ...(costConfirmation ? { costConfirmation } : {}),
+      })
+      setVoiceImpactPrompt(null)
+      setQueueScope({ book: targetBookId })
+      setPage('queue')
+      changeShelf(n => n + 1)
+      wakePoll({ fast: true })
+      flashNotice(deferText(() => t('已将 {count} 个待更新章节加入批量队列', { count: est.chapterIds.length })))
+      return started
+    } catch (error) {
+      errors(error)
+      return null
+    } finally {
+      busyRef.current.delete(lockKey)
+      repaint()
+    }
+  }
+  async function saveRoleVoice(roleId, engine, voice, extra = {}) {
+    const initial = active.current?.view
+    if (!initial) throw new Error('CHAPTER_NOT_FOUND')
     const confirmedCount = Number.isInteger(extra.confirmedCount) ? extra.confirmedCount : null
     const hasLocked = Object.hasOwn(extra, 'locked')
     const hasOverride = Object.hasOwn(extra, 'override')
     const clearLegacyEngines = Array.isArray(extra.clearLegacyEngines)
       ? [...new Set(extra.clearLegacyEngines.filter(item => typeof item === 'string' && item && item !== 'override' && item !== 'locked'))].slice(0, 16)
       : []
-    const payload = hasLocked
-      ? { chapter: current.id, role: roleId, locked: Boolean(extra.locked), base: before }
-      : hasOverride
-        ? {
-            chapter: current.id,
-            role: roleId,
-            override: extra.override,
-            ...(clearLegacyEngines.length ? { clearLegacyEngines } : {}),
-            base: before,
-          }
-        : { chapter: current.id, role: roleId, engine, voice, base: before }
-    let rejoined = false
-    let committed = null
-    busyRef.current.add(roleLock)
-    setSavingRoleIds(prev => { const next = new Set(prev); next.add(roleId); return next })
-    repaint()
-    try {
-      try { committed = await post('role/save', payload) }
-      catch (error) {
-        // A voice change affects the whole book: unfinished tasks of the book must stop first.
-        if (error?.message !== 'TASKS_BLOCK_SAVE') throw error
-        const total = error?.details?.total
-        const allow = confirmedCount != null && total <= confirmedCount
-        const decision = await stopBlockingTasks(error.details, allow ? { preconfirmed: true, allowBook: true } : {})
-        if (!decision) throw error
-        committed = await post('role/save', payload)
-        if (decision.stopped?.length) { offerRejoin(decision.stopped); rejoined = true }
-      }
-      const next = hasLocked
-        ? dropRoleVoice(memory.roles.get(current.book), roleId, 'locked', Boolean(extra.locked))
-        : hasOverride
-          ? dropRoleVoice(memory.roles.get(current.book), roleId, 'override', extra.override, clearLegacyEngines)
-          : dropRoleVoice(memory.roles.get(current.book), roleId, engine, voice)
-      if (next) memory.roles.set(current.book, next)
-      else memory.roles.delete(current.book)
-      if (!rejoined) flashNotice(deferText(() => t(hasLocked ? (extra.locked ? '已锁定角色音色（套用配音方案时保持不变）' : '已解除角色音色锁定') : '已保存，下次合成生效')))
-    } finally {
-      busyRef.current.delete(roleLock)
-      if (life.current) {
-        setSavingRoleIds(prev => {
-          if (!prev.has(roleId)) return prev
-          const next = new Set(prev)
-          next.delete(roleId)
-          return next
-        })
-      }
-      const fresh = await refresh().catch(() => null)
-      const target = committed
-      if (target && fresh && fresh.text === textSnapshot && (fresh.editorialResultJob ?? null) === editorialSnapshot) {
-        if (liftDraftBases(current.id, before, target)) repaint()
+    const forceRefresh = extra.forceRefresh === true
+    if (forceRefresh && initial.operation?.id && ['paused', 'partial'].includes(initial.operation.state)) {
+      const hasVoiceChanged = Boolean(initial.operation.laivoxPause?.voiceChanged)
+        || (Array.isArray(initial.operation.channelFaults)
+          && initial.operation.channelFaults.some(f => f?.engine === 'laivox' && (f.code === 'LAIVOX_VOICE_CHANGED' || f.laivoxPause?.voiceChanged)))
+      if (hasVoiceChanged) {
+        return jobAction(initial.operation.id, 'refresh-voice-retry')
       }
     }
+    const lockSeq = ++impactSeqRef.current
+    const roleLock = 'role-voice:' + roleId + ':' + lockSeq
+    roleSavePendingRef.current += 1
+    busyRef.current.add(roleLock)
+    markRolesSaving([roleId], 1)
+    repaint()
+    const run = async () => {
+      const current = active.current?.view
+      if (!current) throw new Error('CHAPTER_NOT_FOUND')
+      const before = chapterBase(current)
+      const textSnapshot = current.text
+      const editorialSnapshot = current.editorialResultJob ?? null
+      const seq = lockSeq
+      const payload = hasLocked
+        ? { chapter: current.id, role: roleId, locked: Boolean(extra.locked), base: before }
+        : hasOverride
+          ? {
+              chapter: current.id,
+              role: roleId,
+              override: extra.override,
+              ...(clearLegacyEngines.length ? { clearLegacyEngines } : {}),
+              ...(forceRefresh ? { forceRefresh: true } : {}),
+              base: before,
+            }
+          : { chapter: current.id, role: roleId, engine, voice, ...(forceRefresh ? { forceRefresh: true } : {}), base: before }
+      let rejoined = false
+      let committed = null
+      try {
+        try { committed = await post('role/save', payload) }
+        catch (error) {
+          // A voice change affects the whole book: stage non-destructively while tasks run unless preconfirmed.
+          if (error?.message !== 'TASKS_BLOCK_SAVE') throw error
+          const total = error?.details?.total
+          const allow = confirmedCount != null && total <= confirmedCount
+          if (!allow && !hasLocked && extra?.immediate !== true) {
+            const targetRole = (current.roles ?? []).find(r => r.id === roleId)
+            const voicePatch = hasOverride ? { override: extra.override } : { [engine]: voice }
+            const blockingJobIds = (error?.details?.jobs ?? []).map(j => j?.id).filter(Boolean)
+            stageRoleVoice({
+              bookId: current.book,
+              roleId,
+              roleName: targetRole?.name ?? roleId,
+              voicePatch,
+              baseRolesRev: current.rolesRev,
+              baseVoiceSnapshot: targetRole?.voices ?? {},
+              blockingJobIds,
+              needsPausedConfirm: error?.details?.pausedOnly === true,
+            })
+            return { staged: true, bookId: current.book, roleId }
+          }
+          const decision = await stopBlockingTasks(error.details, allow ? { preconfirmed: true, allowBook: true } : {})
+          if (!decision) throw error
+          committed = await post('role/save', payload)
+          if (decision.stopped?.length) { offerRejoin(decision.stopped); rejoined = true }
+        }
+        const next = hasLocked
+          ? dropRoleVoice(memory.roles.get(current.book), roleId, 'locked', Boolean(extra.locked))
+          : hasOverride
+            ? dropRoleVoice(memory.roles.get(current.book), roleId, 'override', extra.override, clearLegacyEngines)
+            : dropRoleVoice(memory.roles.get(current.book), roleId, engine, voice)
+        if (next) memory.roles.set(current.book, next)
+        else memory.roles.delete(current.book)
+        if (committed && active.current?.view?.id === current.id) {
+          const updatedView = {
+            ...active.current.view,
+            ...(Number.isSafeInteger(committed.rev) ? { rev: committed.rev } : {}),
+            ...(Number.isSafeInteger(committed.rolesRev) ? { rolesRev: committed.rolesRev } : {}),
+            ...(Object.hasOwn(committed, 'editorialResultJob') ? { editorialResultJob: committed.editorialResultJob } : {}),
+            ...(Array.isArray(committed.roles) ? { roles: committed.roles } : {}),
+          }
+          active.current.view = updatedView
+          active.current.signature = signatureOf(updatedView)
+          setChapter(updatedView)
+          if (updatedView.text === textSnapshot && (updatedView.editorialResultJob ?? null) === editorialSnapshot) {
+            if (liftDraftBases(current.id, before, committed)) repaint()
+          }
+        }
+        if (committed?.impact) {
+          mergeVoiceImpact(current.id, current.book, committed.impact, seq)
+        } else if (!rejoined) {
+          flashNotice(deferText(() => t(hasLocked ? (extra.locked ? '已锁定角色音色（套用配音方案时保持不变）' : '已解除角色音色锁定') : '已保存，下次合成生效')))
+        }
+        return committed
+      } finally {
+        busyRef.current.delete(roleLock)
+        markRolesSaving([roleId], -1)
+        roleSavePendingRef.current = Math.max(0, roleSavePendingRef.current - 1)
+        if (roleSavePendingRef.current === 0) {
+          await refresh().catch(() => null)
+        }
+      }
+    }
+    const chained = roleSaveChainRef.current.catch(() => {}).then(run)
+    roleSaveChainRef.current = chained
+    return chained
+  }
+  async function saveRolesBatch(rolePatches) {
+    const initial = active.current?.view
+    if (!initial) throw new Error('CHAPTER_NOT_FOUND')
+    if (!Array.isArray(rolePatches) || !rolePatches.length) return null
+    const lockSeq = ++impactSeqRef.current
+    const lockKey = 'role-voice-batch:' + lockSeq
+    const patchRoleIds = rolePatches.map(item => item?.id).filter(Boolean)
+    roleSavePendingRef.current += 1
+    busyRef.current.add(lockKey)
+    markRolesSaving(patchRoleIds, 1)
+    repaint()
+    const run = async () => {
+      const current = active.current?.view
+      if (!current) throw new Error('CHAPTER_NOT_FOUND')
+      const before = chapterBase(current)
+      const textSnapshot = current.text
+      const editorialSnapshot = current.editorialResultJob ?? null
+      const seq = lockSeq
+      const payload = { chapter: current.id, base: before, roles: rolePatches }
+      let committed = null
+      let rejoined = false
+      try {
+        try { committed = await post('role/save-batch', payload) }
+        catch (error) {
+          if (error?.message !== 'TASKS_BLOCK_SAVE') throw error
+          const decision = await stopBlockingTasks(error.details, { allowBook: true })
+          if (!decision) throw error
+          committed = await post('role/save-batch', { ...payload, allowCancelPaused: true })
+          if (decision.stopped?.length) { offerRejoin(decision.stopped); rejoined = true }
+        }
+        for (const item of rolePatches) {
+          for (const [k, v] of Object.entries(item.voices ?? {})) {
+            const next = dropRoleVoice(memory.roles.get(current.book), item.id, k, v)
+            if (next) memory.roles.set(current.book, next)
+            else memory.roles.delete(current.book)
+          }
+        }
+        if (committed && active.current?.view?.id === current.id) {
+          const updatedView = {
+            ...active.current.view,
+            ...(Number.isSafeInteger(committed.rev) ? { rev: committed.rev } : {}),
+            ...(Number.isSafeInteger(committed.rolesRev) ? { rolesRev: committed.rolesRev } : {}),
+            ...(Object.hasOwn(committed, 'editorialResultJob') ? { editorialResultJob: committed.editorialResultJob } : {}),
+            ...(Array.isArray(committed.roles) ? { roles: committed.roles } : {}),
+          }
+          active.current.view = updatedView
+          active.current.signature = signatureOf(updatedView)
+          setChapter(updatedView)
+          if (updatedView.text === textSnapshot && (updatedView.editorialResultJob ?? null) === editorialSnapshot) {
+            if (liftDraftBases(current.id, before, committed)) repaint()
+          }
+        }
+        if (committed?.impact) {
+          mergeVoiceImpact(current.id, current.book, committed.impact, seq)
+        } else if (!rejoined) {
+          flashNotice(deferText(() => t('已批量更新 {count} 个角色音色', { count: rolePatches.length })))
+        }
+        return committed
+      } finally {
+        busyRef.current.delete(lockKey)
+        markRolesSaving(patchRoleIds, -1)
+        roleSavePendingRef.current = Math.max(0, roleSavePendingRef.current - 1)
+        if (roleSavePendingRef.current === 0) {
+          await refresh().catch(() => null)
+        }
+      }
+    }
+    const chained = roleSaveChainRef.current.catch(() => {}).then(run)
+    roleSaveChainRef.current = chained
+    return chained
   }
 
   /**
@@ -670,27 +1198,50 @@ export function useWorkbench(player, navigation, memory) {
     } catch { /* silent for environments without review marks */ }
   }
 
-  async function toggleReviewMark(lineId, options = {}) {
+  async function toggleReviewMark(lineOrAnchor, options = {}) {
     const target = active.current?.view
+    const isAnchor = lineOrAnchor && typeof lineOrAnchor === 'object'
+    const lineId = isAnchor ? lineOrAnchor.lineId : lineOrAnchor
+    const mergedOpts = isAnchor ? { ...lineOrAnchor, ...options } : options
     if (!target?.id || !Number.isSafeInteger(lineId) || lineId < 0) return false
     const chapterId = target.id
     const wasMarked = reviewMarks.has(lineId)
-    const nextMarked = options.marked !== undefined ? Boolean(options.marked) : !wasMarked
+    const nextMarked = mergedOpts.marked !== undefined ? Boolean(mergedOpts.marked) : !wasMarked
     const previous = new Set(reviewMarks)
     const optimistic = new Set(reviewMarks)
     if (nextMarked) optimistic.add(lineId)
     else optimistic.delete(lineId)
     setReviewMarks(optimistic)
     try {
-      const res = await post('chapter/marks/toggle', { chapter: chapterId, lineId, marked: nextMarked })
+      const payload = {
+        chapter: chapterId,
+        lineId,
+        marked: nextMarked,
+        ...(Number.isSafeInteger(mergedOpts.rev) ? { rev: mergedOpts.rev } : {}),
+        ...(typeof mergedOpts.fingerprint === 'string' ? { fingerprint: mergedOpts.fingerprint } : {}),
+        ...(Number.isFinite(mergedOpts.start) ? { start: mergedOpts.start } : {}),
+        ...(Number.isFinite(mergedOpts.end) ? { end: mergedOpts.end } : {}),
+        ...(typeof mergedOpts.text === 'string' ? { text: mergedOpts.text } : {}),
+      }
+      const res = await post('chapter/marks/toggle', payload)
+      if (res?.ambiguous) {
+        if (life.current && active.current?.view?.id === chapterId) setReviewMarks(previous)
+        if (!mergedOpts.silent) flashNotice(deferText(() => t('检测到多处相近台词，请先去编导台确认后再标记')))
+        return false
+      }
+      if (res?.notFound) {
+        if (life.current && active.current?.view?.id === chapterId) setReviewMarks(previous)
+        if (!mergedOpts.silent) flashNotice(deferText(() => t('未在新版剧本中找到原台词位置，请去编导台核对')))
+        return false
+      }
       if (life.current && active.current?.view?.id === chapterId && Array.isArray(res?.marks)) {
         setReviewMarks(new Set(res.marks.filter(item => item.stale !== true).map(item => item.lineId).filter(Number.isSafeInteger)))
       }
-      if (!options.silent) flashNotice(deferText(() => t(nextMarked ? '已标记该句，可去编导台集中重做' : '已取消标记')))
+      if (!mergedOpts.silent) flashNotice(deferText(() => t(nextMarked ? '已标记该句，可去编导台集中重做' : '已取消标记')))
       return true
     } catch (error) {
       if (life.current && active.current?.view?.id === chapterId) setReviewMarks(previous)
-      if (!options.silent) flashNotice(deferText(() => explain(error)))
+      if (!mergedOpts.silent) flashNotice(deferText(() => explain(error)))
       return false
     }
   }
@@ -698,7 +1249,11 @@ export function useWorkbench(player, navigation, memory) {
   function applyChapter(value, pin = null, adopt = true, autoplay = false) {
     const prevChapterId = active.current?.view?.id
     const prevBookId = active.current?.view?.book
-    if (prevChapterId !== value?.id) setSessionActiveJobId(null)
+    if (prevChapterId !== value?.id) {
+      setSessionActiveJobId(null)
+      setVoiceImpactPrompt(prev => (prev?.chapterId === value?.id ? prev : null))
+      latestImpactSeqRef.current = 0
+    }
     if (prevBookId !== value?.book) setSelection(new Map())
     active.current = { view: value, pin, signature: signatureOf(value) }
     if (adopt && (prevBookId !== value?.book || prevChapterId !== value?.id)) {
@@ -726,7 +1281,13 @@ export function useWorkbench(player, navigation, memory) {
     if (!target) return
     if (signal && target.adopting) return
     const order = ++viewOrder.current
-    const params = { id: target.view.id, job: pin === undefined ? target.pin : pin }
+    const liveOpts = memory.options ?? optionsRef.current ?? options
+    const params = {
+      id: target.view.id,
+      job: pin === undefined ? target.pin : (pin || undefined),
+      ...(liveOpts?.engine ? { engine: liveOpts.engine } : {}),
+      ...(liveOpts?.mode ? { mode: liveOpts.mode } : {}),
+    }
     const adopting = Boolean(pin) || takeFocus
     if (adopting) target.adopting = order
     try {
@@ -734,21 +1295,29 @@ export function useWorkbench(player, navigation, memory) {
       if (signal) {
         const changed = ['rev', 'rolesRev', 'editorialResultJob', 'cleanPreviewJob'].some(key => target.view[key] !== value[key])
           || target.view.playbackJob?.id !== value.playbackJob?.id
-        value = changed ? await get('chapter', params, signal) : mergeProgress(target.view, value)
+          || (target.view.editorialCandidateSummary?.versionId ?? null) !== (value.editorialCandidateSummary?.versionId ?? null)
+          || Boolean(target.view.hasPreviousEditorial) !== Boolean(value.hasPreviousEditorial)
+          || Boolean(value.editorialCandidateSummary?.versionId && !target.view.editorialCandidate)
+        value = changed ? await get('chapter', params, signal) : mergeProgress(target.view, value, memory)
+        if (value?.playbackJob?.id && Array.isArray(value.media)) {
+          const digest = mediaPartsDigest(value.media)
+          if (changed) rememberJobPartTexts(memory, value.playbackJob.id, value.media, { partsDigest: digest })
+          else value = { ...value, media: hydrateMediaFromCache(memory, value.playbackJob.id, value.media) }
+        }
       }
       if (!life.current || active.current !== target || signal?.aborted || order < (target.applied ?? 0) ||
         (target.adopting && order < target.adopting)) return
       target.applied = order
-      if (target.pinOlder && !['queued', 'running', 'paused'].includes(value.operation?.state)) {
+      if (target.pinOlder && !['queued', 'running', 'paused'].includes(value.operation?.state) && !value.playback?.pinnedAt && value.playback?.pinMode !== 'explicit') {
         target.pinOlder = null
         params.job = undefined
-        value = await get('chapter', { id: target.view.id }, signal)
+        value = await get('chapter', { id: target.view.id, ...(liveOpts?.engine ? { engine: liveOpts.engine } : {}), ...(liveOpts?.mode ? { mode: liveOpts.mode } : {}) }, signal)
         if (!life.current || active.current !== target || signal?.aborted || order < (target.applied ?? 0) ||
           (target.adopting && order < target.adopting)) return
-      } else if (params.job && !target.pinOlder && value.operation?.purpose === 'generate' &&
+      } else if (params.job && !target.pinOlder && !value.playback?.pinnedAt && value.playback?.pinMode !== 'explicit' && value.operation?.purpose === 'generate' &&
         value.operation.state === 'completed' && value.operation.id !== params.job) {
         params.job = undefined
-        value = await get('chapter', { id: target.view.id }, signal)
+        value = await get('chapter', { id: target.view.id, ...(liveOpts?.engine ? { engine: liveOpts.engine } : {}), ...(liveOpts?.mode ? { mode: liveOpts.mode } : {}) }, signal)
         if (!life.current || active.current !== target || signal?.aborted || order < (target.applied ?? 0) ||
           (target.adopting && order < target.adopting)) return
       } else if (params.job && !target.pinOlder && value.playbackJob?.id === params.job &&
@@ -756,7 +1325,7 @@ export function useWorkbench(player, navigation, memory) {
         (value.playbackJob.state === 'cancelled' || (value.playbackJob.state === 'paused' && !value.media?.some(p => p.ready)))) {
         params.job = undefined
         if (target.autoFollowJobId === value.playbackJob.id) target.autoFollowJobId = null
-        value = await get('chapter', { id: target.view.id }, signal)
+        value = await get('chapter', { id: target.view.id, ...(liveOpts?.engine ? { engine: liveOpts.engine } : {}), ...(liveOpts?.mode ? { mode: liveOpts.mode } : {}) }, signal)
         if (!life.current || active.current !== target || signal?.aborted || order < (target.applied ?? 0) ||
           (target.adopting && order < target.adopting)) return
       }
@@ -766,12 +1335,26 @@ export function useWorkbench(player, navigation, memory) {
       target.view = value
       target.signature = signature
       let retakeInvalidated = false
+      const snapNow = player.getSnapshot()
+      const playingThisNow = snapNow.chapter === value.id && snapNow.phase === 'playing'
       if (value?.operation?.retake === true) {
         const opDone = value.operation.synthesis?.done ?? 0
         const retakeKey = `${value.id}:${value.operation.id}:${opDone}:${value.operation.state}`
         const settledRetake = value.operation.state === 'completed' || value.operation.state === 'partial'
-        if ((opDone > 0 || settledRetake) && lastRetakeInvalidatedRef.current !== retakeKey) {
+        // 批量重合成进行中且正在播放本章时不打断当前句，等本批完成或暂停/切句后生效
+        if (settledRetake && !playingThisNow && lastRetakeInvalidatedRef.current !== retakeKey) {
           lastRetakeInvalidatedRef.current = retakeKey
+          retakeInvalidated = true
+          player.invalidateAudio?.(value.id)
+          invalidateMarks(value.playbackJob?.id || null)
+          invalidateMarks(value.operation.id)
+        }
+      } else if (value?.operation && (value.operation.scope === 'range' || (Array.isArray(value.operation.partIds) && value.operation.partIds.length > 0))) {
+        const opDone = value.operation.synthesis?.done ?? 0
+        const partialKey = `${value.id}:${value.operation.id}:${opDone}:${value.operation.state}`
+        const settledPartial = value.operation.state === 'completed' || value.operation.state === 'partial'
+        if (settledPartial && !playingThisNow && lastPartialInvalidatedRef.current !== partialKey) {
+          lastPartialInvalidatedRef.current = partialKey
           retakeInvalidated = true
           player.invalidateAudio?.(value.id)
           invalidateMarks(value.playbackJob?.id || null)
@@ -783,13 +1366,16 @@ export function useWorkbench(player, navigation, memory) {
         const pb = value.playbackJob
         const pbUsable = pb?.state === 'completed' || (pb?.state === 'partial' && value.media?.some(p => p.ready))
         const wantsAutoFollow = Boolean(target.preferImmediateSwap || (target.autoFollowJobId && pb?.id === target.autoFollowJobId))
-        const immediateSwap = Boolean(wantsAutoFollow && pb?.id && pb.id !== player.getSnapshot().job && pbUsable)
-        if (immediateSwap) {
+        // 后台增量完成且正在播放本章时走句末无缝切换，不硬切正在播放的句子
+        const immediateSwap = Boolean(
+          wantsAutoFollow && pb?.id && pb.id !== snapNow.job && pbUsable && (target.preferImmediateSwap || !playingThisNow),
+        )
+        if (immediateSwap || (wantsAutoFollow && pb?.id && pb.id !== snapNow.job && pbUsable)) {
           target.preferImmediateSwap = false
           target.autoFollowJobId = null
           target.autoFollowRetake = false
         }
-        player.update(value, adopting || !player.getSnapshot().job, { immediateSwap, invalidate: retakeInvalidated })
+        player.update(value, adopting || !snapNow.job, { immediateSwap, invalidate: retakeInvalidated })
       }
       const pKey = pauseNoticeKey(value?.operation)
       if (pKey && !seenPausedRef.current.has(pKey)) {
@@ -822,7 +1408,7 @@ export function useWorkbench(player, navigation, memory) {
     const target = active.current
     if (!target || typeof id !== 'string' || !id) return
     target.pinOlder = id
-    return refresh(undefined, id, true)
+    return pinPlaybackJob(id)
   }
 
   async function reloadChapter() {
@@ -1657,18 +2243,27 @@ export function useWorkbench(player, navigation, memory) {
     planCancelled.current = false
     const lock = 'start:' + (batch ? 'batch:' + batchBook : chapter?.id ?? memory.activeId ?? 'new')
     let key = lock
-    if (busyRef.current.size || dialogRef.current) return { ok: false, reason: 'busy' }
+    const hasNonRoleBusy = () => [...busyRef.current].some(k => !String(k).startsWith('role-voice:'))
+    if (dialogRef.current || hasNonRoleBusy()) return { ok: false, reason: 'busy' }
+    if (roleSavePendingRef.current > 0) {
+      await roleSaveChainRef.current.catch(() => {})
+      if (!life.current) return { ok: false, reason: 'dismissed' }
+      if (busyRef.current.size || dialogRef.current) return { ok: false, reason: 'busy' }
+    } else if (busyRef.current.size) {
+      return { ok: false, reason: 'busy' }
+    }
     const pendingBody = memory.operations.get(lock)?.body
     if (pendingBody && ((forced.focusStart !== undefined && forced.focusStart !== pendingBody.focusStart) ||
       (forced.only && JSON.stringify(forced.only) !== JSON.stringify(pendingBody.only)) ||
       (forced.ranges && JSON.stringify(forced.ranges) !== JSON.stringify(pendingBody.ranges)) ||
       (forced.partIds && JSON.stringify(forced.partIds) !== JSON.stringify(pendingBody.partIds)))) return { ok: false, reason: 'pending' }
     busyRef.current.add(lock)
-    setPendingStart({ chapterId: batch ? null : (chapter?.id ?? memory.activeId ?? null), purpose, mode: current.mode, engine: current.engine })
+    const liveInitial = active.current?.view ?? chapter
+    setPendingStart({ chapterId: batch ? null : (liveInitial?.id ?? memory.activeId ?? null), purpose, mode: current.mode, engine: current.engine })
     repaint(); setError(''); setBlocked(null)
     let saved = false
     try {
-      let target = batch ? null : chapter
+      let target = batch ? null : (active.current?.view ?? chapter)
       if (!batch && !target && memory.activeId) target = await reloadChapter()
       let input
       if (!memory.operations.has(key)) {
@@ -1840,15 +2435,16 @@ export function useWorkbench(player, navigation, memory) {
           const snap = player.getSnapshot()
           const playingThisChapter = snap.chapter === targetChapterId && ['playing', 'buffering'].includes(snap.phase)
           const isRetake = forced.retake === true
+          const isPartialScope = Boolean(forced.only || forced.ranges?.length || forced.partIds?.length)
           const before = active.current.view.media ?? []
           const hadComplete = before.length > 0 && before.every(part => part.ready)
-          const adopt = purpose === 'generate' && (listen || !hadComplete || (!isRetake && !playingThisChapter) || !KEEP_PREVIOUS_AUDIO)
+          const adopt = purpose === 'generate' && (listen || (!hadComplete && !isPartialScope) || (!isPartialScope && !KEEP_PREVIOUS_AUDIO))
           const jobId = typeof first === 'string' ? first : first?.id
           if (purpose === 'generate') {
             active.current.pin = null
             active.current.pinOlder = null
-            if (!adopt && jobId) {
-              active.current.preferImmediateSwap = true
+            if (!adopt && !isPartialScope && jobId) {
+              active.current.preferImmediateSwap = false
               active.current.autoFollowJobId = jobId
               active.current.autoFollowRetake = isRetake
             } else {
@@ -1856,6 +2452,12 @@ export function useWorkbench(player, navigation, memory) {
               active.current.autoFollowJobId = null
               active.current.autoFollowRetake = false
             }
+          }
+          if (purpose === 'generate' && !isPartialScope) {
+            setVoiceImpactPrompt(prev => {
+              if (!prev || prev.chapterId !== targetChapterId) return prev
+              return { ...prev, updating: true, updatingJobId: jobId ?? null, canInstantSwitch: false }
+            })
           }
           if (jobId) setSessionActiveJobId(jobId)
           await refresh(undefined, adopt ? jobId : null, adopt)
@@ -1904,7 +2506,7 @@ export function useWorkbench(player, navigation, memory) {
         const { proof, ...snapshot } = error.details.costPlan
         await post('jobs/action', { ...payload, operationId: snapshot.operationId, costConfirmation: { snapshot, proof } })
       }
-      if (action === 'resume' || action === 'cancel' || action === 'fill-edge' || action === 'retry-engine') forgetPausedJob(id)
+      if (action === 'resume' || action === 'cancel' || action === 'fill-edge' || action === 'retry-engine' || action === 'refresh-voice-retry') forgetPausedJob(id)
       if (action === 'cancel' && active.current) {
         if (active.current.pin === id) active.current.pin = null
         if (active.current.autoFollowJobId === id) {
@@ -1913,13 +2515,13 @@ export function useWorkbench(player, navigation, memory) {
           active.current.autoFollowRetake = false
         }
       }
-      if ((action === 'resume' || action === 'retry-engine' || action === 'fill-edge') && active.current?.view?.operation?.id === id) {
+      if ((action === 'resume' || action === 'retry-engine' || action === 'fill-edge' || action === 'refresh-voice-retry') && active.current?.view?.operation?.id === id) {
         if (active.current.pin !== id) {
           active.current.autoFollowJobId = id
-          active.current.preferImmediateSwap = true
+          active.current.preferImmediateSwap = false
         }
       }
-      if (action === 'resume' || action === 'retry-engine') {
+      if (action === 'resume' || action === 'retry-engine' || action === 'refresh-voice-retry') {
         setResumedAfterKey(current => {
           if (current.has(id)) return current
           const next = new Set(current)
@@ -2191,6 +2793,206 @@ export function useWorkbench(player, navigation, memory) {
       return detailed ? { included, cancelled: false } : included
     }
   }
+  async function seekPlayback(start, offset = 0) {
+    const view = active.current?.view
+    if (!view || !Number.isFinite(start)) return { ok: false }
+    const snap = player.getSnapshot()
+    const trackMedia = snap.chapter === view.id && Array.isArray(snap.segments) && snap.segments.length ? snap.segments : view.media
+    const decision = decidePlaybackSeek({ ...view, media: trackMedia }, start)
+    if (decision.type === 'play') {
+      clearListen()
+      if (snap.chapter !== view.id) {
+        player.update(view, true)
+      }
+      if (!decision.exact) flashNotice(deferText(() => t('已跳至最近可听片段')))
+      player.seek(decision.n, offset)
+      player.play()
+      return { ok: true, n: decision.n, exact: decision.exact }
+    }
+    if (decision.type === 'wait_active') {
+      flashNotice(deferText(() => t('正在合成音频，完成后即可收听')))
+      return { ok: false, reason: 'waiting' }
+    }
+    flashNotice(deferText(() => t('本章尚未生成音频，请先开始朗读或制作')))
+    return { ok: false, reason: 'need_confirm', start }
+  }
+  async function interactLiveBlock(block, operation) {
+    const view = active.current?.view
+    if (!view || !operation?.id) return
+    const action = decideLiveBlockAction(operation, block)
+    if (action.type === 'noop') return
+    if (action.type === 'audition') {
+      const snap = player.getSnapshot()
+      if (!auditionReturnRef.current && snap.chapter === view.id && snap.job && snap.job !== operation.id) {
+        auditionReturnRef.current = { chapterId: view.id, jobId: snap.job, n: snap.n, offset: snap.offset }
+      }
+      setAuditionOperationId(operation.id)
+      const fresh = await refresh(undefined, operation.id, true).catch(error => { errors(error); return null })
+      if (!fresh || !Array.isArray(fresh.media)) return
+      const idx = fresh.media.findIndex(part => Number.isFinite(part?.end) && part.end > action.start)
+      const target = idx >= 0 && fresh.media[idx]?.ready ? idx : fresh.media.findIndex(part => part?.ready)
+      if (target >= 0) {
+        player.seek(target, 0)
+        player.play()
+      }
+      return
+    }
+    if (action.type === 'retry_explicit') {
+      await retryFailedPart({ start: action.start }, operation)
+      return
+    }
+    if (action.type === 'prioritize') {
+      try {
+        if (operation.scope === 'range') {
+          const ok = await includeRange(operation.id, action.start, action.end)
+          if (!ok) return
+        }
+        if (operation.state === 'paused' || operation.state === 'queued') {
+          await jobAction(operation.id, 'resume', { start: action.start })
+        } else {
+          const liveParts = Array.isArray(operation.live?.parts) ? operation.live.parts : []
+          let n = liveParts.findIndex(part => Array.isArray(part)
+            ? (Number.isFinite(part[1]) && part[1] > action.start)
+            : (Number.isFinite(part?.end) && part.end > action.start))
+          if (n < 0 && view.playbackJob?.id === operation.id) {
+            n = (view.media ?? []).findIndex(part => Number.isFinite(part?.end) && part.end > action.start)
+          }
+          if (n >= 0) await post('jobs/action', { action: 'focus', id: operation.id, n })
+          else await post('jobs/action', { action: 'resume', id: operation.id, start: action.start }).catch(() => null)
+        }
+        flashNotice(deferText(() => t('已优先合成这里，稍候即可收听')))
+        wakePoll({ fast: true })
+      } catch (error) {
+        errors(error)
+      }
+    }
+  }
+  async function exitOperationAudition() {
+    const ret = auditionReturnRef.current
+    auditionReturnRef.current = null
+    setAuditionOperationId(null)
+    if (!ret?.jobId || active.current?.view?.id !== ret.chapterId) return
+    const fresh = await refresh(undefined, ret.jobId, true).catch(error => { errors(error); return null })
+    if (fresh && Number.isSafeInteger(ret.n)) {
+      player.seek(Math.min(ret.n, Math.max(0, (fresh.media?.length ?? 1) - 1)), ret.offset ?? 0)
+    }
+  }
+  async function retryFailedPart(part, operation) {
+    if (!part) return
+    if (operation?.id && ['paused', 'partial'].includes(operation.state)) {
+      await jobAction(operation.id, 'resume', { start: part.start ?? 0 })
+      return
+    }
+    await listenFrom(part.start ?? 0)
+  }
+  function currentCharStartOf(snap) {
+    const seg = snap?.segments?.[snap?.n]
+    if (!Number.isSafeInteger(seg?.start)) return null
+    if (Number.isSafeInteger(seg.end) && seg.end > seg.start && seg.seconds > 0 && snap.offset > 0) {
+      const frac = Math.max(0, Math.min(1, snap.offset / seg.seconds))
+      return seg.start + Math.floor((seg.end - seg.start) * frac)
+    }
+    return seg.start
+  }
+  async function pinPlaybackJob(jobId) {
+    const view = active.current?.view
+    if (!view?.id || !jobId) return null
+    const snap = player.getSnapshot()
+    const charStart = currentCharStartOf(snap)
+    const position = Number.isSafeInteger(charStart) ? { start: charStart } : { n: snap.n, offset: snap.offset }
+    try {
+      const res = await post('chapter/pin-playback', {
+        chapter: view.id,
+        jobId,
+        expectedPlaybackRev: view.playbackRev,
+        position,
+      })
+      await refresh(undefined, jobId, true)
+      return res
+    } catch (error) {
+      errors(error)
+      return null
+    }
+  }
+  async function unpinPlaybackJob(targetJobId = null, { autoplay = false } = {}) {
+    const view = active.current?.view
+    if (!view?.id) return null
+    const snap = player.getSnapshot()
+    const wasPlaying = ['playing', 'buffering'].includes(snap?.phase)
+    const charStart = currentCharStartOf(snap)
+    const position = Number.isSafeInteger(charStart) ? { start: charStart } : { n: snap.n, offset: snap.offset }
+    try {
+      const res = await post('chapter/pin-playback', {
+        chapter: view.id,
+        unpin: true,
+        ...(targetJobId ? { jobId: targetJobId } : {}),
+        expectedPlaybackRev: view.playbackRev,
+        position,
+      })
+      if (active.current) active.current.pinOlder = null
+      await refresh(undefined, targetJobId || null, true)
+      if (autoplay || wasPlaying) {
+        const afterSnap = player?.getSnapshot?.()
+        if (afterSnap?.segments?.some(p => p.ready) && !['playing', 'buffering'].includes(afterSnap?.phase)) {
+          player.play?.()
+        }
+      }
+      return res
+    } catch (error) {
+      errors(error)
+      return null
+    }
+  }
+  async function switchToReadyVoiceAudio(targetJobId = null, { autoplay = true } = {}) {
+    const snap = player?.getSnapshot?.()
+    const wasPlaying = ['playing', 'buffering'].includes(snap?.phase)
+    if (snap?.pendingSwap) {
+      player.applyPendingSwapNow?.()
+      if ((autoplay || wasPlaying) && !['playing', 'buffering'].includes(player?.getSnapshot?.()?.phase)) {
+        player.play?.()
+      }
+      return null
+    }
+    const view = active.current?.view
+    const isExplicitlyPinned = Boolean(view?.playback?.pinnedJob || view?.playback?.pinnedAt || view?.playback?.pinMode === 'explicit')
+    const resolvedId = targetJobId || view?.newerComplete?.id || null
+    if (isExplicitlyPinned) return unpinPlaybackJob(resolvedId, { autoplay: autoplay || wasPlaying })
+    await refresh(undefined, resolvedId, true)
+    if (autoplay || wasPlaying) {
+      const afterSnap = player?.getSnapshot?.()
+      if (afterSnap?.segments?.some(p => p.ready) && !['playing', 'buffering'].includes(afterSnap?.phase)) {
+        player.play?.()
+      }
+    }
+    return null
+  }
+  async function candidateAction(action, extra = {}) {
+    const view = active.current?.view
+    if (!view?.id || !action) return null
+    try {
+      const res = await post('editorial/candidate-action', {
+        chapter: view.id,
+        action,
+        expectedRev: view.rev,
+        ...(extra.versionId ? { versionId: extra.versionId } : {}),
+        ...(extra.forceOverwriteEdits === true ? { forceOverwriteEdits: true } : {}),
+        ...(extra.missingRoleAction ? { missingRoleAction: extra.missingRoleAction } : {}),
+      })
+      if (res?.ok && (action === 'adopt' || action === 'restore-previous')) {
+        editScript(null)
+        await refresh()
+      } else if ((res?.ok || res?.deleted) && action === 'discard') {
+        await refresh()
+      }
+      return res
+    } catch (error) {
+      if (error?.message === 'CANDIDATE_BASE_MODIFIED') {
+        return { ok: false, baseModified: true, candidateVersionId: error?.details?.candidateVersionId ?? extra.versionId ?? null }
+      }
+      errors(error)
+      return null
+    }
+  }
   async function listenFrom(start, offset = 0) {
     const view = active.current?.view
     if (!view || !Number.isFinite(start)) return
@@ -2265,6 +3067,82 @@ export function useWorkbench(player, navigation, memory) {
     })
   }), [player, options.mode])
 
+  // partsDigest 单飞补拉：当当前播放音轨存在缺失 text 的段（含增长任务新增段或重排）时补拉一次详情。
+  useEffect(() => {
+    const jobId = chapter?.playbackJob?.id
+    const media = chapter?.media
+    if (!chapter?.id || !jobId || !Array.isArray(media) || !media.length) return
+    const hasMissing = media.some(part => part?.text === undefined)
+    if (!hasMissing) return
+    const digest = mediaPartsDigest(media)
+    const entry = memory.jobPartTexts?.get?.(jobId)
+    if (entry && entry.lastPartsDigest === digest) return
+    if (entry && Date.now() < (entry.retryAfter ?? 0)) return
+    const inflightKey = `${chapter.id}:${jobId}:${digest}`
+    if (detailFetchInFlightRef.current.has(inflightKey)) return
+    detailFetchInFlightRef.current.add(inflightKey)
+    const abort = new AbortController()
+    get('chapter', { id: chapter.id, job: jobId }, abort.signal)
+      .then(fresh => {
+        if (abort.signal.aborted || !life.current) return
+        if (fresh?.media) {
+          rememberJobPartTexts(memory, jobId, fresh.media, { partsDigest: digest })
+          if (active.current?.view?.id === chapter.id && active.current?.view?.playbackJob?.id === jobId) {
+            const hydrated = hydrateMediaFromCache(memory, jobId, active.current.view.media)
+            const nextView = { ...active.current.view, media: hydrated, ...(Array.isArray(fresh.playbackRoles) ? { playbackRoles: fresh.playbackRoles } : {}) }
+            active.current.view = nextView
+            setChapter(nextView)
+            player.update(nextView, false)
+          }
+        }
+      })
+      .catch(() => {
+        if (!memory.jobPartTexts) memory.jobPartTexts = new Map()
+        const cur = memory.jobPartTexts.get(jobId) ?? { byK: new Map(), byInstance: new Map(), lastPartsDigest: '', retryAfter: 0 }
+        cur.lastPartsDigest = digest
+        cur.retryAfter = Date.now() + 15_000
+        memory.jobPartTexts.set(jobId, cur)
+      })
+      .finally(() => {
+        detailFetchInFlightRef.current.delete(inflightKey)
+      })
+    return () => abort.abort()
+  }, [chapter?.id, chapter?.playbackJob?.id, chapter?.media])
+
+  // 当章节 voiceDirty 或尚未确认的 playbackStale 且尚无 audioDiff 缓存时，异步补拉一次 audio-plan 获取精确受影响句数
+  useEffect(() => {
+    if (!settingsLoaded || !chapter?.id || (!chapter.voiceDirty && !(chapter.playbackStale && !chapter.accepted)) || chapter.audioDiff || ['queued', 'running'].includes(chapter.operation?.state)) return
+    const key = [
+      chapter.id,
+      chapter.rev,
+      chapter.rolesRev,
+      memory.settings?.revision ?? 0,
+      chapter.playbackJob?.id ?? '',
+      chapter.operation?.state ?? '',
+      options.engine,
+      options.mode,
+    ].join('|')
+    if (audioPlanFetchedRef.current === key) return
+    audioPlanFetchedRef.current = key
+    const abort = new AbortController()
+    get('chapter/audio-plan', { id: chapter.id, engine: options.engine, mode: options.mode }, abort.signal)
+      .then(plan => {
+        if (abort.signal.aborted || !life.current || !plan?.audioDiff) return
+        const aligned = plan.audioDiff.matchesPlayable === true && !plan.audioDiff.missingCount
+        const patch = {
+          audioDiff: plan.audioDiff,
+          ...(aligned ? { playbackStale: false, voiceDirty: false, staleReason: null } : {}),
+        }
+        if (active.current?.view?.id === chapter.id) {
+          active.current.view = { ...active.current.view, ...patch }
+          active.current.signature = signatureOf(active.current.view)
+        }
+        setChapter(prev => (prev && prev.id === chapter.id ? { ...prev, ...patch } : prev))
+      })
+      .catch(() => {})
+    return () => abort.abort()
+  }, [settingsLoaded, chapter?.id, chapter?.rev, chapter?.rolesRev, chapter?.voiceDirty, chapter?.playbackStale, chapter?.accepted, chapter?.audioDiff, chapter?.playbackJob?.id, chapter?.operation?.state, memory.settings?.revision, options.engine, options.mode])
+
   return {
     chapter, book, appendBook, creating: Boolean(creation) || !chapter, creationSaved: Boolean(creation?.savedChapter),
     creationPending: memory.operations.has('save:new'), newDraft, editNewDraft,
@@ -2274,7 +3152,11 @@ export function useWorkbench(player, navigation, memory) {
     notice: liveNotice, setNotice, clearNotice, flashNotice, openUsageDayAction, errors, clearError: () => { setError(''); setBlocked(null) }, blocked, decide, dialog, answer, memory, selection, setSelection, shelfVersion,
     selectRows, invertRows, clearSelection, selectBook,
     importEntry, showImport, jobCounts, actions, jobAction, includeRange, wakePoll, pendingStart, sessionActiveJobId, queueScope, setQueueScope,
-    navigate, jumpAnchor, chapterNotes, reloadNotes, reviewMarks, reloadReviewMarks, toggleReviewMark, cancelCreation, confirmLeaveWorkbench, refresh, listenOlder, reloadChapter, save, generate, listenFrom, clearListen, editDraft, editScript, restoreScript, editRole, saveRoleVoice, savingRoleIds, migrateLegacyVoicesAndSwitchEngine, saveBookPreferences, saveRoleProfile, upgradeVoiceRule, discardRoles, chooseRoleConflict, clearAudio,
+    getStudioView: id => getViewContext(memory.studioViewByChapter, id),
+    saveStudioView: (id, patch) => setViewContext(memory.studioViewByChapter, id, patch),
+    getStageView: id => getViewContext(memory.stageViewByChapter, id),
+    saveStageView: (id, patch) => setViewContext(memory.stageViewByChapter, id, patch),
+    navigate, jumpAnchor, chapterNotes, reloadNotes, reviewMarks, reloadReviewMarks, toggleReviewMark, cancelCreation, confirmLeaveWorkbench, refresh, listenOlder, reloadChapter, save, generate, candidateAction, listenFrom, seekPlayback, interactLiveBlock, auditionOperationId, exitOperationAudition, retryFailedPart, pinPlaybackJob, unpinPlaybackJob, switchToReadyVoiceAudio, clearListen, editDraft, editScript, restoreScript, editRole, saveRoleVoice, saveRolesBatch, savingRoleIds, stagedVoices, stageRoleVoice, cancelStagedVoice, flushStagedVoices, refreshLaivoxVoices, refreshingVoices, voiceImpactPrompt, dismissVoiceImpact, applyCachedPlan, acceptChapterAudio, generateStaleBatch, migrateLegacyVoicesAndSwitchEngine, saveBookPreferences, saveRoleProfile, upgradeVoiceRule, discardRoles, chooseRoleConflict, clearAudio,
     renameBook, deleteBook, forgetBooks, exportState, exportFormat, setExportFormat, exportBook, cancelExport, compact,
     player,
     currentChapter: () => active.current?.view ?? null,

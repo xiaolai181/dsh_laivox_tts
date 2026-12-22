@@ -40,7 +40,7 @@ function narratorDefaultShape(value) {
     && typeof value.voiceId === 'string' && value.voiceId.length > 0 && value.voiceId.length <= 128
 }
 
-export function createProductionService(library, gatewayFor, { registry = defaultRegistry } = {}) {
+export function createProductionService(library, gatewayFor, { registry = defaultRegistry, computeImpact = null } = {}) {
   async function checkVoices(roles, signal) {
     const catalogs = new Map([['edge', edgeVoices]])
     const settings = (await library.settings?.())?.values ?? null
@@ -122,16 +122,17 @@ export function createProductionService(library, gatewayFor, { registry = defaul
     signal?.throwIfAborted()
     const saved = await library.saveProduction({ id, book, base, patch: {
       ...patch, roles, ...(patch.text === undefined ? {} : { text: checkedText(patch.text) }),
-    }, newId: randomUUID(), newBookId: randomUUID(), receipt, legacy })
-    return enrichSaveReceipt(saved)
+    }, newId: randomUUID(), newBookId: randomUUID(), receipt, legacy, allowCancelPaused: body?.allowCancelPaused === true })
+    return enrichSaveReceipt(saved, signal)
   }
 
-  async function enrichSaveReceipt(saved) {
+  async function enrichSaveReceipt(saved, signal) {
     if (!saved?.id) return saved
+    let result = saved
     try {
       const detail = await library.chapterDetail(saved.id)
       if (detail && detail.rev === saved.rev && (detail.rolesRev ?? saved.rolesRev) === saved.rolesRev) {
-        return {
+        result = {
           ...saved,
           title: detail.title,
           text: detail.text,
@@ -142,7 +143,27 @@ export function createProductionService(library, gatewayFor, { registry = defaul
         }
       }
     } catch {}
-    return saved
+    if (computeImpact && Array.isArray(saved.changedRoleNames) && saved.changedRoleNames.length) {
+      try {
+        const impact = await computeImpact(saved, signal)
+        if (impact) result = { ...result, impact }
+      } catch {
+        const affected = Array.isArray(saved.affectedChapterIds) ? saved.affectedChapterIds : []
+        const otherChaptersCount = affected.filter(cid => cid !== saved.id).length
+        result = {
+          ...result,
+          impact: {
+            currentChapterLines: null,
+            currentChapterReused: null,
+            affectedChapterIds: affected,
+            otherChaptersCount,
+            changedRoleNames: saved.changedRoleNames,
+            canInstantSwitch: false,
+          },
+        }
+      }
+    }
+    return result
   }
 
   function saveSettings({ expectedRevision, changes }) {

@@ -364,14 +364,17 @@ function chapterState(chapter) {
     if (chapter.jobError) return [t('失败'), 'lv-error', 'err']
     return [t('已暂停'), 'lv-muted', 'warn']
   }
-  if (chapter.hasAudio) return [t('有音频'), 'lv-muted', 'ok']
+  if (chapter.audioStatus === 'stale') return [t('待更新'), 'lv-warn', 'warn']
+  if (chapter.audioStatus === 'accepted') return [t('已就绪'), 'lv-muted', 'ok']
+  if (chapter.audioStatus === 'partial') return [t('部分完成'), 'lv-muted', 'warn']
+  if (chapter.audioStatus === 'ready' || chapter.hasAudio) return [t('有音频'), 'lv-muted', 'ok']
   return null
 }
 
 export function LibraryView({ books, chapters, selectedBook, active, mode = 'books', split = false, openShelfDetail, closeShelfDetail, openBook,
   booksQuery, changeBooksQuery, chapterQuery, changeChapterQuery,
   selectShelfBook, openChapter, listenChapter, clearAudio, uploading, uploadState, cancelUpload, continueImport, importFile, onDropImportFile, create,
-  batch, toggleBatch, selection, toggleChapter, selectRows, invertRows, clearSelection, selectBook, generateBatch, recastSelected,
+  batch, toggleBatch, selection, toggleChapter, selectRows, invertRows, clearSelection, selectBook, generateBatch, generateStaleBatch, recastSelected,
   exportState, exportFormat, setExportFormat, exportBook, cancelExport, confirmAudioDownload, renameBook, deleteBook,
   openBookNotes, openPresets, onArchiveImported, openSettings, unmappedEngines = [], disabled, append, options, engines = [], notify }) {
   const data = books.value
@@ -699,7 +702,7 @@ export function LibraryView({ books, chapters, selectedBook, active, mode = 'boo
               ready: exportPlan.readyCount, total: exportPlan.totalChapters,
               mins: Math.max(1, Math.round((exportPlan.totalSeconds || 0) / 60)),
               eta: exportPlan.estimatedBuildSeconds || 1,
-            }) + (exportPlan.skippedCount ? t("（跳过 {count} 章）", { count: exportPlan.skippedCount }) : '')
+            }) + (exportPlan.acceptedCount ? t("（含 {count} 章已保留旧版音频）", { count: exportPlan.acceptedCount }) : '') + (exportPlan.skippedCount ? t("（跳过 {count} 章）", { count: exportPlan.skippedCount }) : '')
             : t("选择导出范围与音频格式。")}</small>
           {exportPlan && exportPlan.readyCount > 0 && <small className="lv-muted">{exportPlan.complianceTier === 'standard_byok_edge'
             ? t('音频来源：仅含 Edge / 自备或本机引擎（轻量合规确认）')
@@ -892,6 +895,9 @@ export function LibraryView({ books, chapters, selectedBook, active, mode = 'boo
         </div>
         <div className="lv-inline">
           <button className="lv-primary" disabled={!selection.size || disabled} onClick={generateBatch}>{t("批量制作")}</button>
+          {typeof generateStaleBatch === 'function' && rows.some(r => r.audioStatus === 'stale') && (
+            <button disabled={disabled} onClick={() => void generateStaleBatch(book)}>{t("更新待更新章节（仅增量重合成变更句）")}</button>
+          )}
           <button disabled={!selection.size || disabled} onClick={recastSelected}>{t("重新编剧")}</button>
           {options && <small className="lv-batch-config">{t('当前设置：{engine} · {mode}', {
             engine: options.engine === 'laivox' ? t('LaiVox（推荐 · 增值付费）') : resolveEngineLabel(options.engine, engines),

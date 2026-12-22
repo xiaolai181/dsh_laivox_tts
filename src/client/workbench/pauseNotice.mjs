@@ -16,6 +16,7 @@ export function pauseActionSpec(pause, packPage) {
   if (!pause) return null
   if (pause.kind === 'quota' && pause.canAuthorize) return { type: 'openDay', label: '开启下一个使用日' }
   if (pause.kind === 'account') return { type: 'settings', label: '打开设置' }
+  if (pause.kind === 'voice' && pause.voiceChanged) return { type: 'refreshVoiceRetry', label: '使用新版音色继续制作' }
   if (pause.kind === 'voice') return { type: 'roles', label: '打开角色' }
   if ((pause.kind === 'quota' || pause.kind === 'membership') && pause.ledger === 'ai_pack' && packPage) {
     return { type: 'link', href: withPackTab(packPage, 'ai'), label: '选购 AI 精编包 ↗' }
@@ -26,7 +27,7 @@ export function pauseActionSpec(pause, packPage) {
   return null
 }
 
-export function pauseNoticeFor(job, { explain, packPage, currentChapterId, openDay, openSettings, openRoles, openQueue, onPreparePack } = {}) {
+export function pauseNoticeFor(job, { explain, packPage, currentChapterId, openDay, openSettings, openRoles, openQueue, refreshVoiceRetry, onPreparePack } = {}) {
   const spec = pauseActionSpec(job?.laivoxPause, packPage)
   const otherChapter = Boolean(currentChapterId && job?.chapter && job.chapter !== currentChapterId)
   const text = deferText(() => {
@@ -35,6 +36,7 @@ export function pauseNoticeFor(job, { explain, packPage, currentChapterId, openD
   })
   let action = null
   if (spec?.type === 'openDay' && openDay) action = { label: deferText(() => t(spec.label)), run: openDay }
+  else if (spec?.type === 'refreshVoiceRetry' && refreshVoiceRetry) action = { label: deferText(() => t(spec.label)), run: refreshVoiceRetry }
   else if (spec?.type === 'settings' && openSettings) action = { label: deferText(() => t(spec.label)), run: openSettings }
   else if (spec?.type === 'roles' && openRoles) action = { label: deferText(() => t(spec.label)), run: openRoles }
   else if (spec?.type === 'link') action = { label: deferText(() => t(spec.label)), href: spec.href, packLink: true, ...(onPreparePack ? { onPrepare: onPreparePack } : {}) }

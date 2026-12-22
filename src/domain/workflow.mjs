@@ -51,14 +51,21 @@ export function resolveGenerationOptions(input, chapter, roles, { registry = nul
     ? chapter.editorial.lines.filter(line => line?.manualLocked === true).length
     : 0
   const hasLockedLines = lockedCount > 0
-  const canRewriteLocked = !hasLockedLines || input.unlockLockedLines === true
-  const clean = purpose === 'clean' || input.clean === true
-  const providerUpgrade = mode === 'multi' && editorialProvider === EDITORIAL_PROVIDER_CLOUD && normalizeEditorialProvider(chapter?.editorial?.provider) !== EDITORIAL_PROVIDER_CLOUD
-  const forceRecast = (input.forceRecast === true || providerUpgrade) && canRewriteLocked
-  const cast = (purpose === 'cast' && canRewriteLocked) || (purpose === 'generate' && mode === 'multi' &&
-    (clean || forceRecast || (!hasReusableScript(chapter, roles) && canRewriteLocked)))
+  const keepLockedLines = hasLockedLines && input.unlockLockedLines !== true
+  const voiceUpdateOnly = input?.voiceUpdateOnly === true
+  const hasScript = hasReusableScript(chapter, roles)
+  const scriptProvider = normalizeEditorialProvider(chapter?.editorial?.provider)
+  const providerMismatch = mode === 'multi' && hasScript && Boolean(input?.editorialProvider || chapter?.bookEditorialProvider) && scriptProvider !== editorialProvider
+  const clean = !voiceUpdateOnly && (purpose === 'clean' || input.clean === true)
+  const forceRecast = !voiceUpdateOnly && (input.forceRecast === true || (providerMismatch && (purpose === 'cast' || input.unlockLockedLines === true)))
+  const cast = !voiceUpdateOnly && (
+    purpose === 'cast'
+    || (purpose === 'generate' && mode === 'multi' && (clean || forceRecast || !hasScript))
+  )
   return {
-    engine, mode, purpose, clean, cast, editorialProvider, hasLockedLines, lockedCount,
-    reuse: !clean && Boolean(chapter.editorial),
+    engine, mode, purpose, clean, cast, editorialProvider, hasLockedLines, lockedCount, keepLockedLines,
+    providerMismatch,
+    ...(voiceUpdateOnly ? { voiceUpdateOnly: true } : {}),
+    reuse: voiceUpdateOnly || (!clean && Boolean(chapter.editorial)),
   }
 }

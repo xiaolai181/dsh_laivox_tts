@@ -25,6 +25,10 @@ async function loadBookChapters(library, bookId, chapterIds = null, scope = 'all
     selected = all.filter(ch => want.has(ch.id))
   } else if (scope === 'unfinished') {
     selected = all.filter(ch => !ch.hasAudio)
+  } else if (scope === 'stale') {
+    selected = all.filter(ch => ch.audioStatus === 'stale')
+  } else if (scope === 'unfinished_or_stale') {
+    selected = all.filter(ch => ['none', 'partial', 'stale'].includes(ch.audioStatus))
   }
   return selected
 }
@@ -170,13 +174,19 @@ export function createBatchPipeline({ library, jobs, production, registry }) {
       }
     }
 
+    const effectiveAutoCastFallback = scope === 'stale' ? input.autoCastFallback === true : autoCastFallback
     let costPlan = null
+    let reusedParts = 0
+    let newChars = 0
+    const staleCount = slice.filter(ch => ch.audioStatus === 'stale').length
     if (jobs && slice.length) {
-      const preview = await jobs.prepare(slice.map(ch => ch.id), batchPrepareInput(input, {
+      const preview = await jobs.prepare(slice.map(ch => ch.id), batchPrepareInput({ ...input, autoCastFallback: effectiveAutoCastFallback }, {
         engine: resolvedEngine, mode: resolvedMode, preset,
         selection: input.selection ?? settingsValues.selection ?? null, operationId, bookId: id,
       }))
       costPlan = preview.costPlan ?? null
+      reusedParts = preview.incrementalQuote?.reusedParts ?? costPlan?.scope?.reusedParts ?? 0
+      newChars = preview.incrementalQuote?.newChars ?? costPlan?.scope?.newChars ?? costPlan?.chars ?? 0
     }
     return {
       bookId: id,
@@ -186,6 +196,9 @@ export function createBatchPipeline({ library, jobs, production, registry }) {
       remaining,
       totalCharacters,
       readyCount,
+      staleCount,
+      reusedParts,
+      newChars,
       structuredAutoCastCount,
       needsAiCastCount,
       estimatedAiRequests,
@@ -232,16 +245,16 @@ export function createBatchPipeline({ library, jobs, production, registry }) {
       if (!['reading', 'multi'].includes(mode)) throw new Error('INVALID_INPUT')
       const selection = input.selection ?? settingsValues.selection ?? null
 
-      const scope = input.scope === 'unfinished' ? 'unfinished' : 'all'
+      const scope = ['unfinished', 'stale', 'unfinished_or_stale'].includes(input.scope) ? input.scope : 'all'
       const chapters = (await loadBookChapters(library, bookId, input.chapterIds, scope)).slice(0, 500)
       if (!chapters.length) throw new Error('CHAPTER_NOT_FOUND')
 
       const skipExistingScript = input.skipExistingScript !== false
       const autoSynthesize = input.autoSynthesize !== false
-      const autoCastFallback = input.autoCastFallback !== false
+      const autoCastFallback = scope === 'stale' ? input.autoCastFallback === true : input.autoCastFallback !== false
       const allowAiCastOnFallback = input.allowAiCastOnFallback !== false
       const purpose = autoSynthesize ? 'generate' : 'cast'
-      const parentInput = batchPrepareInput(input, { engine, mode, preset, selection, operationId, bookId })
+      const parentInput = batchPrepareInput({ ...input, autoCastFallback }, { engine, mode, preset, selection, operationId, bookId })
       let parentAuthorization = null
       const originalTexts = new Map()
       if (jobs && chapters.length) {

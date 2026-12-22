@@ -6,4 +6,4 @@ export { classifyLaivox, laivoxErrorCode, laivoxPauseInfo, LAIVOX_TRANSIENT_CODE
 export { createLaivoxSession } from './session.mjs'
 export { synthesizeLaivoxPart } from './synthesis.mjs'
 export { laivoxAuthorize, laivoxHandoff, laivoxPackCatalog, laivoxPairPoll, laivoxPairStart, laivoxReportTermsConsent, laivoxStatusView, laivoxSwitchLedger, laivoxUsage } from './usage.mjs'
-export { assertLaivoxVoices, forgetCatalogs, laivoxBundledPreview, laivoxCatalog, laivoxPreview } from './voices.mjs'
+export { assertLaivoxVoices, forgetCatalogs, getCatalogEpoch, laivoxBundledPreview, laivoxCatalog, laivoxPreview, onVoiceRevisionChange } from './voices.mjs'

@@ -62,7 +62,7 @@ function Step({ index, title, count, unit, active, done, failed, stage, state })
 // The production as it happens: cleaning, character metadata, scripting and
 // synthesis on one sheet. Clicking a synthesized block plays from there;
 // clicking one that is not ready yet asks the job to synthesize it next.
-export function ProductionLive({ chapter, operation, player, listenFrom, collapsible = false, open: controlledOpen, onToggleOpen, packPage, onPreparePack, onOpenDay, onOpenSettings, onOpenRoles, onSwitchEditorialLocal }) {
+export function ProductionLive({ chapter, operation, player, listenFrom, onInteractBlock, auditionOperationId = null, onExitAudition = null, collapsible = false, open: controlledOpen, onToggleOpen, packPage, onPreparePack, onOpenDay, onOpenSettings, onOpenRoles, onSwitchEditorialLocal }) {
   const live = operation?.live
   const s = useSyncExternalStore(player.subscribe, player.getSnapshot)
   const [internalOpen, setInternalOpen] = useState(!collapsible)
@@ -179,7 +179,8 @@ export function ProductionLive({ chapter, operation, player, listenFrom, collaps
     : t('正在准备语音合成…')
   function pick(block) {
     if (block.state === 'removed') return
-    listenFrom?.(block.start)
+    if (onInteractBlock) onInteractBlock(block, operation)
+    else listenFrom?.(block.start)
   }
   picker.current = pick
   const alertAction = operation.state === 'paused' && operation.error ? pauseActionSpec(operation.laivoxPause, packPage) : null
@@ -211,6 +212,7 @@ export function ProductionLive({ chapter, operation, player, listenFrom, collaps
         <span>{bannerPill}</span>
       </span>
       <span className="lv-live-stage-text">{bannerText}</span>
+      {auditionOperationId && auditionOperationId === operation.id && onExitAudition && <button type="button" className="lv-link" onClick={() => onExitAudition()}>{t('返回完整旧版音轨')}</button>}
       <ElapsedBadge startedAt={stageStartedAt} active={running}/>
     </div>}
     {operation.state === 'paused' && operation.error && <div className="lv-live-alert" role="alert">

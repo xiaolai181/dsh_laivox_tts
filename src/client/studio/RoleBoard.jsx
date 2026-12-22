@@ -13,7 +13,7 @@ import {
 import { chapterRoles, mergeRoles } from '../workbench/state.mjs'
 import { scriptGroups } from './scriptAudio.mjs'
 import { changedAutomaticVoices, effectiveVoices, narratorDefaultFor, sharedVoice } from './voiceLabels.mjs'
-import { useEngineDirectories, useVoiceDirectory, VoicePicker } from '../editorial/VoicePicker.jsx'
+import { isRoleVoiceRevisionOutdated, useEngineDirectories, useVoiceDirectory, VoicePicker } from '../editorial/VoicePicker.jsx'
 import { explain, getAudio, post } from '../api.mjs'
 import { Icon } from '../components/Icon.jsx'
 import { Overlay } from '../components/Overlay.jsx'
@@ -44,6 +44,7 @@ export function RoleBoard({
   conflicts,
   edit,
   saveVoice,
+  saveRolesBatch,
   savingRoleIds,
   saveProfile,
   upgradeRule,
@@ -61,6 +62,8 @@ export function RoleBoard({
   shownEngine,
   openSettings,
   openVoices,
+  onRefreshVoices = null,
+  refreshingVoices = false,
   onRefreshChapter = null,
   onUpgradeCloudCast = null,
   narratorSetting,
@@ -499,15 +502,22 @@ export function RoleBoard({
     const targets = [...selectedIds].map(id => roles.find(r => r.id === id)).filter(Boolean)
     if (!targets.length || bulkBusy || Boolean(roleDraft)) return
     setBulkBusy(true)
-    const failed = []
     try {
-      for (const role of targets) {
-        try { await resetToAuto(role) }
-        catch (error) { failed.push(roleDisplayName(role) + '：' + explain(error)) }
+      const patches = targets.map(role => {
+        const voices = { override: null }
+        for (const legacyEng of Object.keys(role.voices ?? {})) {
+          if (legacyEng && legacyEng !== 'override' && legacyEng !== 'locked') voices[legacyEng] = ''
+        }
+        return { id: role.id, voices }
+      })
+      if (typeof saveRolesBatch === 'function') {
+        await saveRolesBatch(patches)
+      } else {
+        for (const role of targets) await resetToAuto(role)
       }
       setSelectedIds(new Set())
-      if (failed.length) notify(deferText(() => t('部分角色未能恢复默认：{detail}', { detail: failed.join('；') })))
-      else notify(deferText(() => t('已为 {count} 个角色恢复默认自动分配', { count: targets.length })))
+    } catch (error) {
+      notify(deferText(() => t('部分角色未能恢复默认：{detail}', { detail: explain(error) })))
     } finally {
       setBulkBusy(false)
     }
@@ -516,24 +526,26 @@ export function RoleBoard({
     const targets = [...selectedIds].map(id => roles.find(r => r.id === id)).filter(Boolean)
     if (!targets.length) return
     setBulkBusy(true)
-    const failed = []
     try {
+      const draftTargets = []
+      const livePatches = []
       for (const role of targets) {
-        try {
-          if (draftOnly(role.id)) {
-            const nextVoices = { override: extra?.override ?? null }
-            for (const legacyEng of extra?.clearLegacyEngines ?? []) nextVoices[legacyEng] = ''
-            edit({ id: role.id, voices: nextVoices })
-          } else {
-            await saveVoice(role.id, selectedEngine, selectedVoiceId, extra)
-          }
-        } catch (error) {
-          failed.push(roleDisplayName(role) + '：' + explain(error))
+        const nextVoices = { override: extra?.override ?? null }
+        for (const legacyEng of extra?.clearLegacyEngines ?? []) nextVoices[legacyEng] = ''
+        if (draftOnly(role.id)) draftTargets.push({ id: role.id, voices: nextVoices })
+        else livePatches.push({ id: role.id, voices: nextVoices })
+      }
+      for (const patch of draftTargets) edit(patch)
+      if (livePatches.length) {
+        if (typeof saveRolesBatch === 'function') {
+          await saveRolesBatch(livePatches)
+        } else {
+          for (const patch of livePatches) await saveVoice(patch.id, selectedEngine, selectedVoiceId, extra)
         }
       }
       setSelectedIds(new Set())
-      if (failed.length) notify(deferText(() => t('部分角色未能更新音色：{detail}', { detail: failed.join('；') })))
-      else notify(deferText(() => t('已为 {count} 个角色批量更新音色', { count: targets.length })))
+    } catch (error) {
+      notify(deferText(() => t('部分角色未能更新音色：{detail}', { detail: explain(error) })))
     } finally {
       setBulkBusy(false)
     }
@@ -669,6 +681,12 @@ export function RoleBoard({
   return <div className="lv-panel-content">
     <div className="lv-heading"><small>{t('本章出场 {count} 个角色 · 默认来源：{source} · 音色设置作用于《{title}》全书。', { count: split.inChapter.length, source: defaultSourceLabel, title: chapter.bookTitle })}</small>
       <div className="lv-inline">
+        {keyInfo?.configured && onRefreshVoices && (
+          <button type="button" className="lv-subtle" disabled={busy || refreshingVoices}
+            onClick={() => { void onRefreshVoices({ silent: false }) }}>
+            <Icon name="RefreshCw"/>{" " + (refreshingVoices ? t('正在刷新…') : t('刷新云端音色'))}
+          </button>
+        )}
         {openVoices && <button type="button" className="lv-subtle" disabled={busy} onClick={() => openVoices()}>{t("打开音色库")}</button>}
         {mergeableRoles.length >= 2 && <button type="button" className="lv-subtle" disabled={busy || working || Boolean(roleDraft)}
           title={roleDraft ? t('先保存或放弃角色修改') : working ? t('制作结束后可合并角色') : undefined}
@@ -874,6 +892,15 @@ export function RoleBoard({
       book={chapter.book}
       roleName={roleDisplayName(pickingRole)}
       roleProfile={pickingRole}
+      roleOrder={filtered.map(r => ({ id: r.id, name: roleDisplayName(r) }))}
+      currentRoleId={picking.id}
+      onSwitchRole={nextRoleId => {
+        const nextRole = roles.find(r => r.id === nextRoleId)
+        if (!nextRole) return
+        const nextEff = effective(nextRole)
+        setPicking({ id: nextRole.id, engine: nextEff?.mode === 'pinned' ? nextEff.engine : engine })
+      }}
+      sampleLines={groups.filter(g => g.roleId === picking.id && g.text).slice(0, 2).map(g => g.text)}
       usedInBookVoices={usedInBookVoices}
       favoriteVoices={favoriteVoices}
       openSettings={openSettings}
@@ -881,6 +908,7 @@ export function RoleBoard({
       synthQuotaBlocked={hasKnownSynthQuotaBlock(keyInfo)}
       packHref={keyInfo?.capabilities?.features?.pack !== false ? (packHref || keyInfo?.packPage || '') : ''}
       onPreparePack={onPreparePack}
+      voiceRevisionOutdated={isRoleVoiceRevisionOutdated(chapter, picking.id, pickingEffective)}
       close={() => setPicking(null)}
       player={player}
       notify={notify}

@@ -66,7 +66,7 @@ export function ProseView({ chapter, player, notify, onSeek, jumpAnchor, notes, 
   // A voice-only revision keeps the same words at the same offsets, so following
   // can stay. Anything else (including an unknown reason) still treats the old
   // audio as unaligned with the text.
-  const stale = here && Boolean(playing.stale ?? chapter?.playbackStale) && chapter?.staleReason !== 'edit'
+  const stale = here && Boolean(playing.stale ?? chapter?.playbackStale) && chapter?.staleReason === 'text'
   const marks = useMarks(here && !stale ? playing.job : null, playing.n, part?.ready, playing.segments[playing.n + 1]?.ready)
   let span = null
   if (part && !stale && Number.isFinite(part.start) && Number.isFinite(part.end) && part.end > part.start) {
@@ -183,9 +183,22 @@ export function ProseView({ chapter, player, notify, onSeek, jumpAnchor, notes, 
               aria-label={t("查看这句的 {count} 条批注", { count: noteCount })}
               onClick={e => { e.stopPropagation(); openNotes({ book: chapter.book, bookTitle: chapter.bookTitle }) }}>{` · ✎${noteCount}`}</button>}{partId != null && (marked || active === line.id) && <>
               {onToggleMark && <button type="button" className="lv-link lv-mark-btn" aria-pressed={marked}
-                onClick={e => { e.stopPropagation(); void onToggleMark(partId) }}>{marked ? ' · ⚑ ' + t('已标记') : ' · ' + t('标记修改')}</button>}
+                onClick={e => {
+                  e.stopPropagation()
+                  void onToggleMark({ lineId: partId, rev: chapter.rev, start: line.start, end: line.end, text: line.text })
+                }}>{marked ? ' · ⚑ ' + t('已标记') : ' · ' + t('标记修改')}</button>}
               {openLineInStudio && <button type="button" className="lv-link"
-                onClick={e => { e.stopPropagation(); openLineInStudio(partId) }}>{' · ' + t('去编导台修这句')}</button>}
+                onClick={e => {
+                  e.stopPropagation()
+                  openLineInStudio({
+                    chapterId: chapter.id,
+                    lineId: partId,
+                    rev: chapter.rev,
+                    start: line.start,
+                    end: line.end,
+                    text: line.text,
+                  })
+                }}>{' · ' + t('去编导台修这句')}</button>}
             </>}</p>
         })}
       </article>

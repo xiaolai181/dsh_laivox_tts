@@ -25,9 +25,16 @@ export function PipelineHeader({ w, tab, change, shownEngine }) {
       ? resolveEngineLabel([...usedSources][0], w.engines, { short: true })
       : engineLabel
   const changes=draftChanges(w)
-  const synthesized=chapter?.media?.length || (chapter ? synthGroups(chapter, w.scriptDraft, bookRoles, w.options.mode).length : 0)
-  const roleCount=new Set(annotations.map(row=>row.roleId)).size
-  const script=legacy?t('旧版台词（无逐句语气）'):annotations.length?(synthesized===annotations.length?t("{v1} 段 · {v2} 个角色 · 逐句语气", { v1: synthesized, v2: roleCount }):t("{v1} 段合成 · {v2} 条标注 · {v3} 个角色 · 逐句语气", { v1: synthesized, v2: annotations.length, v3: roleCount })):t('尚未编剧')
+  const scriptGroupsCount = chapter ? synthGroups(chapter, w.scriptDraft, bookRoles, w.options.mode).length : 0
+  const trackPartsCount = chapter?.media?.length ?? 0
+  const roleCount = new Set(annotations.map(row => row.roleId)).size
+  const script = legacy
+    ? t('旧版台词（无逐句语气）')
+    : annotations.length
+      ? (trackPartsCount > 0 && trackPartsCount !== scriptGroupsCount
+          ? t("{v1} 句剧本 · 当前音轨 {v2} 段 · {v3} 个角色", { v1: scriptGroupsCount, v2: trackPartsCount, v3: roleCount })
+          : t("{v1} 段 · {v2} 个角色 · 逐句语气", { v1: scriptGroupsCount, v2: roleCount }))
+      : t('尚未编剧')
   const roleSummary = manual
     ? t("{v1} · 本章 {v2} 个角色 · {v3} 个已指定", { v1: sourceText, v2: roles.length, v3: manual })
     : t("{v1} · 本章 {v2} 个角色 · 全部自动分配", { v1: sourceText, v2: roles.length })
