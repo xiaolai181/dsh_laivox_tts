@@ -8,6 +8,14 @@ import { applyPronunciation } from '../domain/pronunciation.mjs'
 import { CAST_SEGMENTS, CAST_WINDOW, CLEAN_WINDOW, ROSTER_OUTPUT_CEILING, extractOutputLimit, extractWindowChars } from '../domain/ai.mjs'
 import { batchWindows as windows, castOutputLimit, castSegmentsFor, countAiBatches, extractSourceWindows } from '../domain/ai-batch.mjs'
 import { voiceAssignments } from '../domain/voice-assignment.mjs'
+import {
+  allocateDistinctRoleName,
+  isGenericRoleName,
+  matchCloudRole,
+  readAutoBinding,
+  roleIdentityKey,
+  uniqueNonGenericAliasesByRole,
+} from '../domain/book-voice-config.mjs'
 import { messageFor } from '../domain/messages.mjs'
 import { addModelUsage, normalizeModelUsage } from './model-usage.mjs'
 import { EDITORIAL_PROVIDER_CLOUD, normalizeEditorialProvider } from '../domain/workflow.mjs'
@@ -129,42 +137,85 @@ export function createCandidateRoleSandbox(initialRoles = [], savedState = null,
         },
         async mergeCloudRoles(_book, characters = []) {
           let changed = false
+          const mergeAliasList = (prev, extra, selfName) => {
+            const selfKey = sandboxRoleKey(selfName)
+            const seen = new Set()
+            const out = []
+            for (const raw of [...(Array.isArray(prev) ? prev : []), ...(Array.isArray(extra) ? extra : [])]) {
+              const cleaned = String(raw ?? '').normalize('NFKC').trim().slice(0, 48)
+              const k = sandboxRoleKey(cleaned)
+              if (!k || k === selfKey || seen.has(k)) continue
+              seen.add(k)
+              out.push(cleaned)
+            }
+            return out
+          }
           for (const char of Array.isArray(characters) ? characters : []) {
             if (!char || typeof char !== 'object') continue
-            const rawName = String(char.name ?? '').normalize('NFKC').trim().slice(0, 48)
-            if (!rawName) continue
-            const nk = sandboxRoleKey(rawName)
-            if (nk === sandboxRoleKey(NARRATOR.name)) continue
-            const charId = typeof char.character_id === 'string' ? char.character_id.trim() : ''
-            const matchedId = typeof char._matchedRoleId === 'string' ? char._matchedRoleId.trim() : ''
-            const existing = roles.find(r =>
-              (matchedId && r.id === matchedId)
-              || (charId && (r.meta?.cloudCharacterId === charId || r.meta?.character_id === charId))
-              || sandboxRoleKey(r.name) === nk
-              || (Array.isArray(r.meta?.aliases) && r.meta.aliases.some(a => sandboxRoleKey(a) === nk)),
-            )
+            const match = matchCloudRole(roles, char, { narratorId: NARRATOR.id })
+            if (match.skip) continue
+            const { rawName, rawKey, charId, matched: existing } = match
+            const charAliases = Array.isArray(char.aliases)
+              ? char.aliases.map(a => String(a ?? '').normalize('NFKC').trim().slice(0, 48)).filter(Boolean)
+              : []
+            const personality = typeof char.personality === 'string' && char.personality.trim() ? char.personality.trim().slice(0, 200) : ''
+            const stableIdentity = typeof char.stable_identity === 'string' && char.stable_identity.trim() ? char.stable_identity.trim().slice(0, 200) : ''
+            const qwenVoiceDesign = typeof char.qwen_voice_design === 'string' && char.qwen_voice_design.trim() ? char.qwen_voice_design.trim().slice(0, 300) : ''
+            const sampleText = typeof char.sample_text === 'string' && char.sample_text.trim() ? char.sample_text.trim().slice(0, 80) : ''
+            const age = typeof char.age_group === 'string' && char.age_group.trim()
+              ? char.age_group.trim()
+              : (typeof char.age === 'string' ? char.age.trim() : '')
+            const gender = typeof char.gender === 'string' ? char.gender.trim() : ''
             if (existing) {
               const prevMeta = existing.meta && typeof existing.meta === 'object' ? { ...existing.meta } : {}
-              let dirty = false
-              if (charId && !prevMeta.cloudCharacterId) { prevMeta.cloudCharacterId = charId; dirty = true }
-              if (typeof char.personality === 'string' && char.personality.trim() && !prevMeta.personality) { prevMeta.personality = char.personality.trim().slice(0, 200); dirty = true }
-              if (dirty) {
-                existing.meta = prevMeta
+              const beforeJson = JSON.stringify({ name: existing.name, gender: existing.gender, age: existing.age, meta: prevMeta })
+              const extraAliases = [...charAliases]
+              if (isGenericRoleName(existing.name) && !isGenericRoleName(rawName) && !roles.some(r => r.id !== existing.id && sandboxRoleKey(r.name) === rawKey)) {
+                extraAliases.unshift(existing.name)
+                existing.name = rawName
+              } else if (sandboxRoleKey(existing.name) !== rawKey) {
+                extraAliases.unshift(rawName)
+              }
+              if (!existing.gender && gender) existing.gender = gender
+              if (!existing.age && age) existing.age = age
+              const nextAliases = mergeAliasList(prevMeta.aliases, extraAliases, existing.name)
+              const nextMeta = {
+                ...prevMeta,
+                ...(prevMeta.cloudCharacterId || charId ? { cloudCharacterId: prevMeta.cloudCharacterId || charId } : {}),
+                ...(nextAliases.length ? { aliases: nextAliases } : {}),
+                ...(personality || prevMeta.personality ? { personality: personality || prevMeta.personality } : {}),
+                ...(stableIdentity || prevMeta.stableIdentity ? { stableIdentity: stableIdentity || prevMeta.stableIdentity } : {}),
+                ...(qwenVoiceDesign || prevMeta.qwenVoiceDesign ? { qwenVoiceDesign: qwenVoiceDesign || prevMeta.qwenVoiceDesign } : {}),
+                ...(sampleText || prevMeta.sampleText ? { sampleText: sampleText || prevMeta.sampleText } : {}),
+              }
+              const afterJson = JSON.stringify({ name: existing.name, gender: existing.gender, age: existing.age, meta: nextMeta })
+              if (afterJson !== beforeJson) {
+                existing.meta = Object.keys(nextMeta).length ? nextMeta : null
                 recordOp({ op: 'update', roleId: existing.id, name: existing.name, gender: existing.gender, age: existing.age, meta: existing.meta })
                 changed = true
               }
               if (charId) tempIdMap['cloud:' + charId] = existing.id
               continue
             }
-            const id = ensureRoleId(charId ? 'cloud:' + charId : '', nk)
-            const meta = {}
-            if (charId) meta.cloudCharacterId = charId
-            if (typeof char.personality === 'string' && char.personality.trim()) meta.personality = char.personality.trim().slice(0, 200)
+            const displayName = roles.some(r => sandboxRoleKey(r.name) === rawKey)
+              ? allocateDistinctRoleName(rawName, roles)
+              : rawName
+            const distinctKey = roleIdentityKey(displayName)
+            const id = ensureRoleId(charId ? 'cloud:' + charId : '', distinctKey)
+            const nextAliases = mergeAliasList([], charAliases, displayName)
+            const meta = {
+              ...(charId ? { cloudCharacterId: charId } : {}),
+              ...(nextAliases.length ? { aliases: nextAliases } : {}),
+              ...(personality ? { personality } : {}),
+              ...(stableIdentity ? { stableIdentity } : {}),
+              ...(qwenVoiceDesign ? { qwenVoiceDesign } : {}),
+              ...(sampleText ? { sampleText } : {}),
+            }
             const created = {
               id,
-              name: rawName,
-              gender: typeof char.gender === 'string' ? char.gender : '',
-              age: typeof char.age === 'string' ? char.age : '',
+              name: displayName,
+              gender,
+              age,
               voices: {},
               meta: Object.keys(meta).length ? meta : null,
             }
@@ -485,7 +536,13 @@ export function hintRoles(allRoles, chapterText, pinnedIds, limit = KNOWN_ROLE_H
   const held = roles.filter(role => pinned.has(role.id))
   const rest = roles.filter(role => !pinned.has(role.id))
   const text = String(chapterText ?? '')
-  const ranked = rest.map(role => ({ role, hits: nameHits(text, role.name) }))
+  const aliasesByRole = uniqueNonGenericAliasesByRole(roles, { narratorId: NARRATOR.id })
+  const hitScore = role => {
+    let total = nameHits(text, role.name)
+    for (const alias of aliasesByRole.get(role.id) ?? []) total += nameHits(text, alias)
+    return total
+  }
+  const ranked = rest.map(role => ({ role, hits: hitScore(role) }))
   ranked.sort((a, b) => b.hits - a.hits || (a.role.id < b.role.id ? -1 : a.role.id > b.role.id ? 1 : 0))
   const positive = ranked.filter(item => item.hits > 0).map(item => item.role)
   const chosen = [...held, ...positive]
@@ -493,7 +550,7 @@ export function hintRoles(allRoles, chapterText, pinnedIds, limit = KNOWN_ROLE_H
   const have = new Set(chosen.map(role => role.id))
   for (const role of [...rest].reverse()) {
     if (chosen.length >= limit) break
-    if (have.has(role.id) || nameHits(text, role.name) > 0) continue
+    if (have.has(role.id) || hitScore(role) > 0) continue
     chosen.push(role)
     have.add(role.id)
   }
@@ -736,6 +793,8 @@ export function createBuiltinLightScriptwriter({ extractChars = null } = {}) {
           if (fresh.length) await library.addRoles(chapter.book, fresh)
           delete progress.aiDispatch
           await save()
+          if (beforeNext) await beforeNext()
+          signal.throwIfAborted()
         }
         const allRoles = await library.roles(chapter.book)
         const doneLines = progress.cast.flat()
@@ -1333,7 +1392,7 @@ export function createEditorialService(llm, library, {
 // full re-synthesis after the upgrade. `rule` is the book's voice rule and has
 // no default: planning with the wrong rule would make the role board and the
 // audio disagree.
-export function chooseVoices(parts, roles, catalog, engine, variant, { version = SEGMENT_VERSION, rule, narratorDefault = null, manifest = null, manifests = null, catalogs = null, lexiconRules = null, trimSilence = false } = {}) {
+export function chooseVoices(parts, roles, catalog, engine, variant, { version = SEGMENT_VERSION, rule, narratorDefault = null, manifest = null, manifests = null, catalogs = null, lexiconRules = null, trimSilence = false, redoSalt = null } = {}) {
   const rolesById = new Map((roles ?? []).map(role => [role.id, role]))
   const resolveCaps = eng => (manifests?.[eng] ?? (eng === engine ? manifest : null) ?? BUILTIN_MANIFESTS[eng] ?? normalizeManifest({
     id: eng,
@@ -1346,10 +1405,17 @@ export function chooseVoices(parts, roles, catalog, engine, variant, { version =
     const ov = role?.voices?.override
     const hasOverride = ov && typeof ov.engine === 'string' && ov.engine && typeof ov.voiceId === 'string' && ov.voiceId.trim()
       && (!manifests || Object.hasOwn(manifests, ov.engine) || Object.hasOwn(BUILTIN_MANIFESTS, ov.engine))
-    const partEngine = hasOverride ? ov.engine : engine
-    const voiceId = hasOverride ? ov.voiceId.trim() : (voices.get(part.roleId) ?? voices.get(NARRATOR.id))
-    if (partEngine === engine && (!hasOverride || partEngine === engine) && !catalog.some(voice => voice.id === voiceId)) {
-      if (!hasOverride) throw new Error('VOICE_UNAVAILABLE')
+    const legacyVoice = !hasOverride && typeof role?.voices?.[engine] === 'string' ? role.voices[engine].trim() : ''
+    const bound = !hasOverride && !legacyVoice ? readAutoBinding(role?.voices, engine) : null
+    const validBound = bound && (!manifests || Object.hasOwn(manifests, bound.engine) || Object.hasOwn(BUILTIN_MANIFESTS, bound.engine))
+      ? bound
+      : null
+    const partEngine = hasOverride ? ov.engine : (validBound ? validBound.engine : engine)
+    const voiceId = hasOverride
+      ? ov.voiceId.trim()
+      : (legacyVoice || (validBound ? validBound.voiceId : (voices.get(part.roleId) ?? voices.get(NARRATOR.id))))
+    if (partEngine === engine && !hasOverride && !validBound && !catalog.some(voice => voice.id === voiceId)) {
+      throw new Error('VOICE_UNAVAILABLE')
     }
     const caps = resolveCaps(partEngine)
     const pron = hasRules || String(part.text ?? '').includes('[[') ? applyPronunciation(part.text, lexiconRules ?? []) : null
@@ -1366,6 +1432,7 @@ export function chooseVoices(parts, roles, catalog, engine, variant, { version =
     if (typeof revision === 'string' && revision) fields.push('v', revision)
     if (spokenText !== undefined) fields.push('lx', spokenText)
     if (trimSilence) fields.push('ts', 1)
+    if (typeof redoSalt === 'string' && redoSalt.trim()) fields.push('rd', redoSalt.trim())
     const key = hash(JSON.stringify(fields))
     const { instruct: _instruct, voiceRevision: _revision, spokenText: _oldSpoken, ...rest } = part
     return { ...rest, ...(instruct ? { instruct } : {}), ...(spokenText !== undefined ? { spokenText } : {}), ...(partEngine !== engine ? { engine: partEngine } : {}), voiceId, key, variant,

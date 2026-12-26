@@ -7,6 +7,7 @@ import { fileURLToPath } from 'node:url'
 import manifest from '../package.json' with { type: 'json' }
 import { loadSamplePack } from '../src/host/samples.mjs'
 
+const rootDir = fileURLToPath(new URL('..', import.meta.url))
 const output = new URL('../lib/', import.meta.url)
 const previews = new URL('../assets/voice-previews/', import.meta.url)
 const catalog = JSON.parse((await readFile(new URL('manifest.json', previews), 'utf8')).replace(/^\uFEFF/u, ''))
@@ -36,6 +37,36 @@ await writeFile(new URL('client.js', output),
   'window.__ModuleLoader__.load({ id: ' + JSON.stringify(manifest.name) +
   ', factory: (require) => { const module = { exports: {} };\n' +
   result.outputFiles[0].text + '\nreturn module.exports; } });\n')
+
+// Verify every host and worker ESM entrypoint links cleanly with no broken
+// relative imports or missing named/default exports.
+function collectHostLinkEntries(dir, out = []) {
+  for (const name of readdirSync(dir)) {
+    const full = join(dir, name)
+    if (statSync(full).isDirectory()) {
+      collectHostLinkEntries(full, out)
+      continue
+    }
+    const rel = full.slice(rootDir.length).replace(/^[\\/]+/u, '').replace(/\\/gu, '/')
+    if (rel === 'src/host/index.mjs' || /^src\/host\/(?:.+\/)?[^/]*worker\.mjs$/u.test(rel)) {
+      out.push(full)
+    }
+  }
+  return out
+}
+const hostEntries = collectHostLinkEntries(join(rootDir, 'src', 'host'))
+if (hostEntries.length < 7) throw new Error('Host link check found too few entrypoints: ' + hostEntries.length)
+await build({
+  entryPoints: hostEntries,
+  absWorkingDir: rootDir,
+  bundle: true,
+  write: false,
+  outdir: 'out',
+  platform: 'node',
+  format: 'esm',
+  packages: 'external',
+  logLevel: 'warning',
+})
 
 // The Edge client (msedge-tts with axios, ws and the rest) bundled into one
 // file. msedge-tts declares an install script, and DSH's pnpm refuses to run

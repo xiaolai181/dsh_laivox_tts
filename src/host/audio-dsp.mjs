@@ -305,7 +305,7 @@ export function applySoftLoudness(pcm, target = 'off', rate = 24000, channels = 
     if (abs > ceiling * 0.9) {
       const sign = normalized < 0 ? -1 : 1
       const knee = ceiling * 0.9
-      const excess = (abs - knee) / (1 - knee)
+      const excess = (abs - knee) / (ceiling - knee)
       normalized = sign * (knee + (ceiling - knee) * Math.tanh(excess))
     }
     const clamped = Math.max(-32768, Math.min(32767, Math.round(normalized * 32767)))

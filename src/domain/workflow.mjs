@@ -2,6 +2,7 @@ import { isAnnotationSegmentVersion, isSeparator, iterateChapterSegments, segmen
 import { emotions } from './production.mjs'
 import { SCRIPT_VERSION, uncoveredSpeakable } from './script-lines.mjs'
 import { parseEngineId } from './engine-caps.mjs'
+import { resolveBookEngine } from './book-voice-config.mjs'
 
 export const EDITORIAL_PROVIDER_BUILTIN = 'builtin'
 export const EDITORIAL_PROVIDER_CLOUD = 'laivox-cloud'
@@ -41,7 +42,11 @@ export function hasReusableScript(chapter, roles) {
 
 export function resolveGenerationOptions(input, chapter, roles, { registry = null, settings = null } = {}) {
   const purpose = input?.purpose ?? 'generate'
-  const engine = input?.engine ?? settings?.engine ?? 'edge'
+  const engine = resolveBookEngine({
+    explicitEngine: input?.engine,
+    bookDefaultEngine: chapter?.bookDefaultEngine,
+    globalDefaultEngine: settings?.engine,
+  }).engine
   const mode = input?.mode ?? ((purpose === 'cast' || input?.cast === true) ? 'multi' : 'reading')
   const known = registry ? registry.isKnownEngine(engine, settings) : isKnownInSettings(engine, settings)
   if (!known || !['reading', 'multi'].includes(mode) ||

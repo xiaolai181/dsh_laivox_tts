@@ -46,15 +46,34 @@ export function PlanSheet({ dialog, answer, narratorSetting, account, engines = 
   }, [directory.voices, options.engine, extraDirs])
 
   const narratorDefault = narratorDefaultFor(options.engine, account, directory.voices, narratorSetting)
-  const plannedGroups = useMemo(() => chapter ? synthGroups(chapter, null, chapter.roles, options.mode) : [], [chapter, options.mode])
-  const segments = plannedGroups.length
-  const reusable = !plan.batch && chapter?.media?.some(part => part.ready)
-  const assigned = !plan.batch && chapter ? effectiveVoices(chapter, chapter.roles, directory.voices, options.engine, chapter.voiceRule, narratorDefault) : null
+  const isReplacementPlan = Boolean(plan.replacement)
+  const serverDisplay = isReplacementPlan && plan.planDisplay && typeof plan.planDisplay === 'object'
+    ? plan.planDisplay
+    : null
+  const plannedGroups = useMemo(() => (serverDisplay || !chapter ? [] : synthGroups(chapter, null, chapter.roles, options.mode)), [serverDisplay, chapter, options.mode])
+  const segments = serverDisplay && Number.isSafeInteger(serverDisplay.newParts) ? serverDisplay.newParts : plannedGroups.length
+  const reusable = !plan.batch
+    && !isReplacementPlan
+    && !plan.clearOldAudio
+    && serverDisplay?.reusable !== false
+    && options.reuse !== false
+    && Boolean(chapter?.media?.some(part => part.ready))
+  const assigned = !plan.batch && !serverDisplay && chapter ? effectiveVoices(chapter, chapter.roles, directory.voices, options.engine, chapter.voiceRule, narratorDefault) : null
 
   const mixSummary = useMemo(() => {
-    if (plan.batch || !chapter) return null
+    if (plan.batch) return null
+    if (serverDisplay && Array.isArray(serverDisplay.byEngine)) {
+      const byEngine = serverDisplay.byEngine.map(item => ({
+        engine: item.engine,
+        engineLabel: item.engineLabel || resolveEngineLabel(item.engine, orderedEngines, { short: true }),
+        segments: Number.isSafeInteger(item.newParts) ? item.newParts : (Number.isSafeInteger(item.segments) ? item.segments : 0),
+        newChars: Number.isSafeInteger(item.newChars) ? item.newChars : 0,
+      }))
+      return { byEngine, isMixed: byEngine.length > 1 }
+    }
+    if (!chapter) return null
     return summarizeChapterVoices(plannedGroups, chapter.roles ?? [], options.engine, assigned, orderedEngines)
-  }, [plan.batch, chapter, plannedGroups, options.engine, assigned, orderedEngines])
+  }, [plan.batch, serverDisplay, chapter, plannedGroups, options.engine, assigned, orderedEngines])
 
   const voiceName = id => directory.voices?.find(voice => voice.id === id)?.name ?? id
   const chip = role => {
@@ -72,6 +91,9 @@ export function PlanSheet({ dialog, answer, narratorSetting, account, engines = 
     return eff.voiceName ? t('自动 · {name}', { name: eff.voiceName }) : t('自动')
   }
 
+  const actualScriptProvider = serverDisplay
+    ? (serverDisplay.scriptProvider ?? null)
+    : (chapter?.editorial ? (chapter.editorial.provider ?? null) : (options.editorialProvider ?? null))
   const editorialProvider = options.editorialProvider === 'laivox-cloud' ? 'laivox-cloud' : 'builtin'
   const isCloudEditorial = editorialProvider === 'laivox-cloud'
   const lockedCount = (plan.rows ?? []).reduce((sum, row) => sum + (Number(row?.spec?.lockedCount) || 0), 0)
@@ -127,7 +149,16 @@ export function PlanSheet({ dialog, answer, narratorSetting, account, engines = 
     [roleList, options.engine],
   )
   const chapterInScopeRoles = useMemo(() => {
-    if (plan.batch || !chapter || plan.cast > 0) return []
+    if (plan.batch || plan.cast > 0) return []
+    if (serverDisplay && Array.isArray(serverDisplay.targetRoles)) {
+      return serverDisplay.targetRoles.map(role => ({
+        id: role.roleId,
+        name: role.name ?? role.roleId,
+        count: role.partCount ?? 0,
+        serverRole: role,
+      }))
+    }
+    if (!chapter) return []
     const inChapter = chapterRoles(roleList, plannedGroups).inChapter
     const sorted = [...inChapter].sort((a, b) => {
       if (a.id === 'narrator') return -1
@@ -135,9 +166,22 @@ export function PlanSheet({ dialog, answer, narratorSetting, account, engines = 
       return (b.count ?? 0) - (a.count ?? 0)
     })
     return sorted
-  }, [plan.batch, chapter, plan.cast, roleList, plannedGroups])
+  }, [plan.batch, serverDisplay, chapter, plan.cast, roleList, plannedGroups])
   const visibleRoles = showAllRoles ? chapterInScopeRoles : chapterInScopeRoles.slice(0, MAX_PLAN_ROLE_CHIPS)
   const hiddenRoleCount = Math.max(0, chapterInScopeRoles.length - MAX_PLAN_ROLE_CHIPS)
+  const chipLabel = role => {
+    if (role?.serverRole) {
+      const sr = role.serverRole
+      const vName = sr.voiceName || sr.voiceId || t('自动')
+      const base = sr.engine && sr.engine !== options.engine && sr.engineLabel
+        ? `${vName}（${sr.engineLabel}）`
+        : vName
+      return Number.isSafeInteger(sr.partCount) && sr.partCount > 0
+        ? `${base} · ${t('{v1} 段', { v1: sr.partCount })}`
+        : base
+    }
+    return chip(role)
+  }
 
   const cloudQuota = plan.aiPlan?.cloudQuota ?? null
   const aiView = useMemo(() => {
@@ -177,9 +221,15 @@ export function PlanSheet({ dialog, answer, narratorSetting, account, engines = 
   }
 
   const incScope = plan.costPlan?.scope ?? null
-  const incNewChars = Number.isSafeInteger(incScope?.newChars) ? incScope.newChars : null
-  const incNewParts = Number.isSafeInteger(incScope?.newParts) ? incScope.newParts : null
-  const incReusedParts = Number.isSafeInteger(incScope?.reusedParts) ? incScope.reusedParts : null
+  const incNewChars = serverDisplay && Number.isSafeInteger(serverDisplay.newChars)
+    ? serverDisplay.newChars
+    : (Number.isSafeInteger(incScope?.newChars) ? incScope.newChars : null)
+  const incNewParts = serverDisplay && Number.isSafeInteger(serverDisplay.newParts)
+    ? serverDisplay.newParts
+    : (Number.isSafeInteger(incScope?.newParts) ? incScope.newParts : null)
+  const incReusedParts = serverDisplay
+    ? 0
+    : (Number.isSafeInteger(incScope?.reusedParts) ? incScope.reusedParts : null)
   const chapterChars = !plan.batch && Number(plan.characters) > 0 ? Number(plan.characters) : 0
   const quotedChars = incNewChars !== null ? incNewChars : chapterChars
   const chapterEstMins = quotedChars > 0 ? Math.max(1, Math.round(quotedChars / 250)) : 0
@@ -187,7 +237,7 @@ export function PlanSheet({ dialog, answer, narratorSetting, account, engines = 
   const effectiveSingleEngine = !plan.batch && plan.cast === 0 && mixSummary?.byEngine?.length === 1
     ? mixSummary.byEngine[0].engine
     : options.engine
-  const synthText = (incReusedParts !== null && incReusedParts > 0 && incNewParts !== null)
+  const synthText = (!isReplacementPlan && incReusedParts !== null && incReusedParts > 0 && incNewParts !== null)
     ? (incNewParts === 0
       ? t('缓存复用 {reused} 句 · 全部已缓存，0 字秒切新版', { reused: incReusedParts })
       : t('缓存复用 {reused} 句 · 本次仅新合成 {next} 句（约 {chars} 字）', { reused: incReusedParts, next: incNewParts, chars: quotedChars.toLocaleString() }))
@@ -207,10 +257,16 @@ export function PlanSheet({ dialog, answer, narratorSetting, account, engines = 
 
   const showEditorialGroup = options.mode === 'multi' || plan.purpose === 'cast'
   const showEditorialCards = showEditorialGroup && (plan.needsModel || plan.cast > 0 || Boolean(plan.cloudBlockCode))
-  const showRecastCloudShortcut = showEditorialGroup && !showEditorialCards && !isCloudEditorial
+  const hasExistingScript = Boolean(chapter?.editorial?.cast === true || isReplacementPlan)
+  const showRecastCloudShortcut = showEditorialGroup && !showEditorialCards && hasExistingScript && actualScriptProvider === 'builtin'
+  const showUnknownProviderNote = showEditorialGroup && !showEditorialCards && hasExistingScript && actualScriptProvider === null
+  const reusedAllConfirmedCount = Number.isSafeInteger(plan.reusedAllConfirmedCount) && plan.reusedAllConfirmedCount > 0 ? plan.reusedAllConfirmedCount : 0
 
   return <div className="lv-plan-sheet" aria-busy={Boolean(dialog.pending)}>
     {dialog.text && <p className="lv-plan-note">{displayText(dialog.text)}</p>}
+    {reusedAllConfirmedCount > 0 && (
+      <p className="lv-plan-note lv-muted">{t('本章 {count} 位角色音色均已确认，将沿用现有配音阵容。', { count: reusedAllConfirmedCount })}</p>
+    )}
     {quotedChars > 0 && plan.purpose === 'generate' && (
       <p className="lv-plan-note lv-muted">{incReusedParts > 0
         ? t('本次新合成约 {chars} 字 · 预计生成约 {mins} 分钟音频（其余 {reused} 句直接复用缓存）', {
@@ -244,6 +300,9 @@ export function PlanSheet({ dialog, answer, narratorSetting, account, engines = 
       <button type="button" className="lv-link" disabled={dialog.pending}
         onClick={() => answer({ setEditorialProvider: 'laivox-cloud', forceRecast: true })}>{t('改用 LaiVox 云端精编重编')}</button>
     </div>}
+    {showUnknownProviderNote && <div className="lv-inline">
+      <small className="lv-muted">{t('当前已有台词，确认后将按当前剧本重新制作。')}</small>
+    </div>}
     {plan.localModelMissing && !isCloudEditorial && <p className="lv-error" role="alert">
       {t('未检测到可用的 DSH 本地模型。可直接切换为「LaiVox 云端精编」，或前往设置配置本地模型。')}
     </p>}
@@ -260,7 +319,7 @@ export function PlanSheet({ dialog, answer, narratorSetting, account, engines = 
         {step.key === 'cast' && <small className="lv-muted">{isCloudEditorial
           ? t('LaiVox 云端精编：跨章人物建档、说话人防漏校验与细腻逐句演播指令。')
           : t('本地基础分角：快速初稿，分角与语气大致准确，可在编导台微调或改用 LaiVox 云端精编。')}</small>}
-        {step.key === 'synth' && !plan.batch && chapter && (plan.cast > 0 ? (
+        {step.key === 'synth' && !plan.batch && (chapter || serverDisplay) && (plan.cast > 0 ? (
           <div className="lv-plan-voices-summary">
             <span className="lv-voice-chip"><i className="lv-role-dot" style={{ '--lv-role-color': roleColor('narrator') }}/>{roleDisplayName(narratorRole)} · {chip(narratorRole)}</span>
             <small className="lv-muted">{t('其余出场角色将在编剧完成后按「{engine}」自动分配。', { engine: defaultEngineLabel })}</small>
@@ -275,7 +334,7 @@ export function PlanSheet({ dialog, answer, narratorSetting, account, engines = 
         ) : chapterInScopeRoles.length > 0 && (
           <div className="lv-plan-voices-wrap">
             <div className="lv-inline lv-plan-voices">{visibleRoles.map(role =>
-              <span key={role.id} className="lv-voice-chip"><i className="lv-role-dot" style={{ '--lv-role-color': roleColor(role.id) }}/>{roleDisplayName(role)} · {chip(role)}</span>)}</div>
+              <span key={role.id} className="lv-voice-chip"><i className="lv-role-dot" style={{ '--lv-role-color': roleColor(role.id) }}/>{roleDisplayName(role)} · {chipLabel(role)}</span>)}</div>
             {hiddenRoleCount > 0 && (
               <button type="button" className="lv-link lv-plan-voices-toggle" onClick={() => setShowAllRoles(prev => !prev)}>
                 {showAllRoles ? t('收起角色列表') : t('展开全部 {count} 个本章角色', { count: chapterInScopeRoles.length })}
@@ -352,6 +411,14 @@ export function PlanSheet({ dialog, answer, narratorSetting, account, engines = 
           {plan.estimate.provisional ? t('清洗完成后，编剧次数可能调整。') : ''}</p>
       </>}
     </div>}
+    {plan.purpose === 'cast' && <p className="lv-muted">{t('本阶段仅识别人物与台词，不消耗语音合成额度；完成后将核对角色音色与实际合成费用再开始合成。')}</p>}
+    {plan.batch && plan.purpose === 'generate' && (
+      <label className="lv-check">
+        <input type="checkbox" disabled={dialog.pending} checked={Boolean(options.autoConfirmed)}
+          onChange={e => answer({ autoConfirmed: e.target.checked })}/>
+        {' ' + t('自动分配新角色并直接合成（按本地授权预算上限预占，非网关实际扣费）')}
+      </label>
+    )}
     <footer className="lv-inline lv-plan-actions">{dialog.choices.map(([value, label], index) =>
       <button key={index} type="button" disabled={dialog.pending || (value === 'start' && (Boolean(plan.cloudBlockCode) || Boolean(synthBlock) || (Boolean(plan.localModelMissing) && !isCloudEditorial)))}
         className={value === 'start' ? 'lv-primary' : ''} onClick={() => choose(value)}>{displayText(label)}</button>)}</footer>

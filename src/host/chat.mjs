@@ -224,7 +224,18 @@ export function registerChat(ctx, { library, jobs, imports, errorCode, speech, r
       }
     }
     if (proposal.payload?.kind === 'script_patch') {
-      return library.consumeProposalAndApplyScriptPatch({ id, session })
+      const rawAllow = options?.allowCancelPaused
+      if (rawAllow !== undefined && rawAllow !== null && rawAllow !== false && rawAllow !== true && rawAllow !== 'clean' && rawAllow !== 'safe-synth') {
+        throw new Error('INVALID_INPUT')
+      }
+      const allowCancelPaused = rawAllow === 'safe-synth' ? 'safe-synth' : rawAllow === 'clean' ? 'clean' : rawAllow === true
+      return library.consumeProposalAndApplyScriptPatch({
+        id,
+        session,
+        allowCancelPaused,
+        ...(Array.isArray(options?.confirmedPausedJobIds) ? { confirmedPausedJobIds: options.confirmedPausedJobIds } : {}),
+        ...(Array.isArray(options?.confirmedPausedJobs) ? { confirmedPausedJobs: options.confirmedPausedJobs } : {}),
+      })
     }
     if (proposal.payload?.kind === 'lexicon_patch') {
       return library.consumeProposalAndApplyLexicon({ id, session })

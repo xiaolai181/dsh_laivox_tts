@@ -146,7 +146,6 @@
 .lv-ui .lv-choice { flex-wrap: wrap; }
 .lv-ui .lv-editor { display: grid; gap: .65rem; margin-top: .65rem; }
 .lv-ui .lv-script article { display: grid; gap: .25rem; padding: .6rem 0; border-bottom: 1px solid var(--lv-line); }
-.lv-ui .lv-script article:first-child { padding-top: 0; }
 .lv-ui .lv-script p { white-space: pre-wrap; line-height: 1.8; }
 .lv-ui .lv-script .lv-heading button { padding: .15rem .4rem; min-height: 30px; }
 .lv-ui .lv-script-controls { padding-top: .25rem; }

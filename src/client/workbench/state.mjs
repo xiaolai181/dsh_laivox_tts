@@ -111,6 +111,8 @@ export function createWorkbenchMemory() {
     jobPartTexts: new Map(),
     studioViewByChapter: new Map(),
     stageViewByChapter: new Map(),
+    studioTabByChapter: new Map(),
+    scrollByView: new Map(),
     settings: { revision: 0, values: defaultSettings },
     options: null,
   }
@@ -124,7 +126,12 @@ export function roleDraftUpdate(draft, chapter, patch) {
   const baseline = draft?.baseline ?? new Map(chapter.roles.map(role => [role.id, role]))
   const patches = new Map(draft?.patches)
   const prior = patches.get(patch.id)
-  patches.set(patch.id, { ...prior, ...patch, ...(patch.voices ? { voices: { ...prior?.voices, ...patch.voices } } : {}) })
+  patches.set(patch.id, {
+    ...prior,
+    ...patch,
+    ...(patch.voices ? { voices: { ...prior?.voices, ...patch.voices } } : {}),
+    ...(patch.meta ? { meta: { ...prior?.meta, ...patch.meta } } : {}),
+  })
   return { patches, baseline }
 }
 
@@ -239,7 +246,42 @@ export function mergeRoles(chapter, draft) {
       if (voice) voices[engine] = voice
       else delete voices[engine]
     }
-    roles.set(patch.id, { id: patch.id, name: patch.name ?? saved?.name, gender: patch.gender ?? saved?.gender, age: patch.age ?? saved?.age ?? '', voices })
+    const meta = patch.meta ? { ...saved?.meta, ...patch.meta } : saved?.meta
+    if (patch.meta && typeof patch.meta === 'object') {
+      const metaFields = [
+        ['aliases', '别名'],
+        ['stableIdentity', '跨章稳定身份'],
+        ['personality', '性格与人设'],
+        ['qwenVoiceDesign', 'AI 声线特征描述'],
+        ['sampleText', '示例台词'],
+      ]
+      for (const [key, label] of metaFields) {
+        if (!Object.hasOwn(patch.meta, key) || patch.meta[key] === undefined) continue
+        const nextVal = patch.meta[key]
+        const baseVal = base?.meta?.[key]
+        const liveVal = saved?.meta?.[key]
+        const norm = v => key === 'aliases'
+          ? JSON.stringify(Array.isArray(v) ? v : [])
+          : String(v ?? '')
+        if (norm(liveVal) !== norm(baseVal) && norm(liveVal) !== norm(nextVal)) {
+          conflicts.push({
+            role: patch.id,
+            field: `meta.${key}`,
+            label,
+            value: key === 'aliases' ? (Array.isArray(nextVal) ? nextVal.join('、') : '') : String(nextVal ?? ''),
+            live: key === 'aliases' ? (Array.isArray(liveVal) ? liveVal.join('、') : '') : String(liveVal ?? ''),
+          })
+        }
+      }
+    }
+    roles.set(patch.id, {
+      id: patch.id,
+      name: patch.name ?? saved?.name,
+      gender: patch.gender ?? saved?.gender,
+      age: patch.age ?? saved?.age ?? '',
+      voices,
+      ...(meta !== undefined ? { meta } : {}),
+    })
   }
   return { roles: [...roles.values()], conflicts }
 }
@@ -251,7 +293,14 @@ export function resolveRoleConflict(draft, chapter, conflict, keep) {
   const saved = chapter.roles.find(role => role.id === conflict.role) ?? narrator
   const previous = { ...baseline.get(conflict.role) }
   if (conflict.field === 'create') patches.delete(conflict.role)
-  else if (['edge', 'laivox', 'override', 'locked'].includes(conflict.field) || isCustomEngineId(conflict.field)) {
+  else if (typeof conflict.field === 'string' && conflict.field.startsWith('meta.')) {
+    const key = conflict.field.slice(5)
+    previous.meta = { ...previous.meta, [key]: saved.meta?.[key] }
+    patch.meta = { ...patch.meta }
+    if (!keep) delete patch.meta[key]
+    if (!Object.keys(patch.meta).length) delete patch.meta
+    patches.set(patch.id, patch)
+  } else if (['edge', 'laivox', 'override', 'locked'].includes(conflict.field) || isCustomEngineId(conflict.field)) {
     const field = conflict.field
     previous.voices = { ...previous.voices, [field]: saved.voices?.[field] }
     patch.voices = { ...patch.voices }
@@ -271,6 +320,9 @@ export function resolveRoleConflict(draft, chapter, conflict, keep) {
 // A progress poll carries media without text. Keep text by `part.k` and instance
 // metadata by `(n, id, k)` so duplicate short lines never swap speaker identity.
 export function mergeProgress(view, progress, memory = null) {
+  if (!progress || typeof progress !== 'object') return view
+  if (view?.id && progress.id && view.id !== progress.id) return view
+  if (view?.book && progress.book && view.book !== progress.book) return view
   const before = Array.isArray(view?.media) ? view.media : []
   const jobId = progress?.playbackJob?.id ?? view?.playbackJob?.id ?? null
   const prevByK = new Map()
@@ -308,20 +360,54 @@ export function mergeProgress(view, progress, memory = null) {
     : progress?.media
   const media = Array.isArray(rawMedia) ? hydrateMediaFromCache(memory, jobId, rawMedia) : rawMedia
   if (memory && jobId && Array.isArray(media)) rememberJobPartTexts(memory, jobId, media)
-  const sameDiffScope = view?.rev === progress?.rev
+
+  const hasExplicitBaseline = Object.hasOwn(progress, 'hasCompleteBaseline')
+  const nextBaseline = hasExplicitBaseline
+    ? (typeof progress.hasCompleteBaseline === 'boolean' ? progress.hasCompleteBaseline : null)
+    : null
+  const nextBaselineJobId = Object.hasOwn(progress, 'baselineJobId')
+    ? progress.baselineJobId
+    : (nextBaseline === true ? (view?.baselineJobId ?? null) : null)
+  const baselineExplicitlyNotTrue = nextBaseline !== true
+
+  const hasExplicitContext = Object.hasOwn(progress, 'book')
+    && Object.hasOwn(progress, 'audioClearedAt')
+    && Object.hasOwn(progress, 'planMode')
+    && Object.hasOwn(progress, 'planEngine')
+  const sameDiffScope = hasExplicitContext
+    && view?.id === progress?.id
+    && (view?.book ?? null) === (progress.book ?? null)
+    && view?.rev === progress?.rev
     && view?.rolesRev === progress?.rolesRev
     && (view?.playbackJob?.id ?? null) === (progress?.playbackJob?.id ?? null)
+    && (view?.audioClearedAt ?? 0) === (progress.audioClearedAt ?? 0)
+    && (view?.planMode ?? null) === (progress.planMode ?? null)
+    && (view?.planEngine ?? null) === (progress.planEngine ?? null)
+    && (view?.hasCompleteBaseline ?? null) === (nextBaseline ?? null)
+    && (view?.baselineJobId ?? null) === (nextBaselineJobId ?? null)
     && Boolean(view?.voiceDirty) === Boolean(progress?.voiceDirty)
-  const keepAudioDiff = progress?.audioDiff === null && view?.audioDiff && sameDiffScope
-  const keepStaleReason = progress?.staleReason === undefined && view?.staleReason !== undefined && progress?.playbackStale !== false
+
+  const keepAudioDiff = progress?.audioDiff === null
+    && view?.audioDiff
+    && sameDiffScope
+    && !baselineExplicitlyNotTrue
+  const nextPlaybackStale = baselineExplicitlyNotTrue ? false : progress?.playbackStale
+  const nextAccepted = baselineExplicitlyNotTrue ? false : progress?.accepted
+  const keepStaleReason = progress?.staleReason === undefined
+    && view?.staleReason !== undefined
+    && nextPlaybackStale !== false
+    && !baselineExplicitlyNotTrue
   const keepPlaybackRoles = progress?.playbackRoles === undefined && sameJob && Array.isArray(view?.playbackRoles)
   return {
     ...view,
     ...progress,
+    hasCompleteBaseline: nextBaseline,
+    baselineJobId: nextBaselineJobId,
+    ...(baselineExplicitlyNotTrue ? { playbackStale: false, accepted: false, staleReason: null } : {}),
     ...(media === undefined ? {} : { media }),
     ...(keepAudioDiff ? { audioDiff: view.audioDiff } : {}),
     ...(keepPlaybackRoles ? { playbackRoles: view.playbackRoles } : {}),
-    ...(progress?.playbackStale === false
+    ...(nextPlaybackStale === false
       ? { staleReason: null }
       : keepStaleReason
         ? { staleReason: view.staleReason }
@@ -356,12 +442,22 @@ export function loadStagedVoices(libraryId = 'local', storage = typeof globalThi
     return Array.isArray(parsed)
       ? parsed
         .filter(item => item && typeof item.bookId === 'string' && typeof item.roleId === 'string')
-        .map(item => ({
-          ...item,
-          entryId: typeof item.entryId === 'string' && item.entryId
-            ? item.entryId
-            : `legacy-${item.bookId}-${item.roleId}-${item.seq ?? 0}-${item.createdAt ?? 0}`,
-        }))
+        .map(item => {
+          const targetKind = item.targetKind === 'reading' ? 'reading' : 'role'
+          return {
+            ...item,
+            targetKind,
+            blockedReason: typeof item.blockedReason === 'string' && item.blockedReason
+              ? item.blockedReason
+              : (item.conflict ? 'conflict' : (item.needsPausedConfirm ? 'dangerous' : 'active')),
+            needsUserAction: Boolean(item.needsUserAction || item.conflict || item.needsPausedConfirm),
+            entryId: typeof item.entryId === 'string' && item.entryId
+              ? item.entryId
+              : targetKind === 'reading'
+                ? `legacy-${item.bookId}-reading-${item.roleId}-${item.seq ?? 0}-${item.createdAt ?? 0}`
+                : `legacy-${item.bookId}-${item.roleId}-${item.seq ?? 0}-${item.createdAt ?? 0}`,
+          }
+        })
       : []
   } catch {
     return []
@@ -383,9 +479,11 @@ function createStagedEntryId() {
 export function upsertStagedVoice(entries, entry) {
   const list = Array.isArray(entries) ? entries : []
   const nextSeq = (list.reduce((m, item) => Math.max(m, Number.isSafeInteger(item?.seq) ? item.seq : 0), 0)) + 1
+  const targetKind = entry.targetKind === 'reading' ? 'reading' : 'role'
   const normalized = {
     entryId: typeof entry.entryId === 'string' && entry.entryId ? entry.entryId : createStagedEntryId(),
     bookId: entry.bookId,
+    targetKind,
     roleId: entry.roleId,
     roleName: entry.roleName ?? entry.roleId,
     voicePatch: entry.voicePatch,
@@ -394,22 +492,33 @@ export function upsertStagedVoice(entries, entry) {
     blockingJobIds: Array.isArray(entry.blockingJobIds) ? [...new Set(entry.blockingJobIds.filter(Boolean))] : [],
     needsPausedConfirm: Boolean(entry.needsPausedConfirm),
     conflict: Boolean(entry.conflict),
+    blockedReason: typeof entry.blockedReason === 'string' && entry.blockedReason
+      ? entry.blockedReason
+      : (entry.conflict ? 'conflict' : (entry.needsPausedConfirm ? 'dangerous' : 'active')),
+    needsUserAction: Boolean(entry.needsUserAction || entry.conflict || entry.needsPausedConfirm),
     seq: Number.isSafeInteger(entry.seq) ? entry.seq : nextSeq,
     createdAt: Date.now(),
   }
-  const rest = list.filter(item => !(item.bookId === normalized.bookId && item.roleId === normalized.roleId))
+  const rest = list.filter(item => !((item.targetKind === 'reading' ? 'reading' : 'role') === targetKind && item.bookId === normalized.bookId && item.roleId === normalized.roleId))
   return [...rest, normalized]
 }
 
-export function markStagedVoiceState(entries, bookId, patch) {
-  return (Array.isArray(entries) ? entries : []).map(item =>
-    item.bookId === bookId ? { ...item, ...patch } : item,
-  )
+export function markStagedVoiceState(entries, bookId, patch, targetKind = null) {
+  const normKind = targetKind === 'reading' ? 'reading' : (targetKind === 'role' ? 'role' : null)
+  return (Array.isArray(entries) ? entries : []).map(item => {
+    const itemKind = item.targetKind === 'reading' ? 'reading' : 'role'
+    if (item.bookId !== bookId) return item
+    if (normKind && itemKind !== normKind) return item
+    return { ...item, ...patch }
+  })
 }
 
-export function removeStagedVoice(entries, bookId, roleId, entryIdOrSeq = null) {
+export function removeStagedVoice(entries, bookId, roleId, entryIdOrSeq = null, targetKind = null) {
+  const normKind = targetKind === 'reading' ? 'reading' : (targetKind === 'role' ? 'role' : null)
   return (Array.isArray(entries) ? entries : []).filter(item => {
+    const itemKind = item.targetKind === 'reading' ? 'reading' : 'role'
     if (item.bookId !== bookId || item.roleId !== roleId) return true
+    if (normKind && itemKind !== normKind) return true
     if (typeof entryIdOrSeq === 'string' && entryIdOrSeq) {
       return item.entryId !== entryIdOrSeq
     }

@@ -19,6 +19,8 @@ import { Icon } from '../components/Icon.jsx'
 import { Overlay } from '../components/Overlay.jsx'
 import { previewChannel } from '../player/previewChannel.mjs'
 import { hasKnownSynthQuotaBlock } from '../workbench/laivoxCapabilities.mjs'
+import { deriveRoleVoiceState, roleVoiceBadgeLabel } from '../../domain/version-states.mjs'
+import { buildReassignAutoPatch, buildRestoreAutoPatch } from '../../domain/book-voice-config.mjs'
 
 const AGE_LABELS = { child: '儿童', teen: '少年', young: '青年', middle: '中年', elder: '老年' }
 const hasProfileDetail = role => Boolean(
@@ -237,7 +239,7 @@ export function RoleBoard({
     }
     const mine = ++previewToken.current
     setPreview({ key, phase: 'loading' })
-    try { await channel.play(key, [signal => getAudio(eff.engine, eff.voiceId, signal)]) }
+    try { await channel.play(key, [signal => getAudio(eff.engine, eff.voiceId, signal)], { restorePlayback: true }) }
     catch (error) { if (mine === previewToken.current) notify(deferText(() => explain(error))) }
     finally { if (mine === previewToken.current) setPreview(null) }
   }
@@ -366,9 +368,12 @@ export function RoleBoard({
     setForm(cur => cur ? { ...cur, aliases: (cur.aliases ?? []).filter(item => item !== aliasToRemove) } : cur)
   }
 
+  const roleDraftOnlyEdits = Boolean(roleDraft) && [...roleDraft.patches.values()].every(item => !item?.create)
+  const formBlockedByRoleDraft = Boolean(roleDraft) && (Boolean(form?.create) || !roleDraftOnlyEdits)
+
   async function submitForm(event) {
     event.preventDefault()
-    if (!valid || busy || roleDraft || !saveProfile) return
+    if (!valid || busy || formBlockedByRoleDraft || !saveProfile) return
     const { original, aliasInput, aliases, personality, stableIdentity, qwenVoiceDesign, ...patch } = form
     let nextAliases = Array.isArray(aliases) ? [...aliases] : []
     if (typeof aliasInput === 'string' && aliasInput.trim()) {
@@ -503,13 +508,7 @@ export function RoleBoard({
     if (!targets.length || bulkBusy || Boolean(roleDraft)) return
     setBulkBusy(true)
     try {
-      const patches = targets.map(role => {
-        const voices = { override: null }
-        for (const legacyEng of Object.keys(role.voices ?? {})) {
-          if (legacyEng && legacyEng !== 'override' && legacyEng !== 'locked') voices[legacyEng] = ''
-        }
-        return { id: role.id, voices }
-      })
+      const patches = targets.map(role => ({ id: role.id, voices: buildRestoreAutoPatch(role.voices) }))
       if (typeof saveRolesBatch === 'function') {
         await saveRolesBatch(patches)
       } else {
@@ -518,6 +517,30 @@ export function RoleBoard({
       setSelectedIds(new Set())
     } catch (error) {
       notify(deferText(() => t('部分角色未能恢复默认：{detail}', { detail: explain(error) })))
+    } finally {
+      setBulkBusy(false)
+    }
+  }
+  const reassignablePatches = useMemo(
+    () => buildReassignAutoPatch(roles, engine, { includeLocked: false }),
+    [roles, engine],
+  )
+  async function reassignAutoRoles() {
+    if (!reassignablePatches.length || bulkBusy || Boolean(roleDraft)) return
+    const choice = await decide({
+      title: deferText(() => t('重新自动分配未锁定角色？')),
+      text: deferText(() => t('将清除 {count} 个未锁定角色的已确认自动音色并重新分配；手动指定和已锁定的角色保持不变。', { count: reassignablePatches.length })),
+      choices: [['reassign', deferText(() => t('重新自动分配'))], [null, deferText(() => t('取消'))]],
+    })
+    if (choice !== 'reassign') return
+    setBulkBusy(true)
+    try {
+      if (typeof saveRolesBatch === 'function') {
+        await saveRolesBatch(reassignablePatches)
+      }
+      notify(deferText(() => t('已清除 {count} 个角色的自动绑定，将在下次核对或制作时重新分配', { count: reassignablePatches.length })))
+    } catch (error) {
+      notify(deferText(() => explain(error)))
     } finally {
       setBulkBusy(false)
     }
@@ -652,12 +675,18 @@ export function RoleBoard({
     })
   }
   const renderRoleBadges = role => {
-    if (role.id === 'narrator') return null
     const chips = []
-    if (role.gender === 'male') chips.push(<span key="g" className="lv-attr-chip lv-attr-chip--male">{'♂ ' + t('男')}</span>)
-    else if (role.gender === 'female') chips.push(<span key="g" className="lv-attr-chip lv-attr-chip--female">{'♀ ' + t('女')}</span>)
-    if (AGE_LABELS[role.age]) chips.push(<span key="a" className="lv-attr-chip lv-attr-chip--age">{t(AGE_LABELS[role.age])}</span>)
-    if (role.meta?.cloudCharacterId) chips.push(<span key="c" className="lv-attr-chip lv-attr-chip--cloud">{t('云端档案')}</span>)
+    if (role.id !== 'narrator') {
+      if (role.gender === 'male') chips.push(<span key="g" className="lv-attr-chip lv-attr-chip--male">{'♂ ' + t('男')}</span>)
+      else if (role.gender === 'female') chips.push(<span key="g" className="lv-attr-chip lv-attr-chip--female">{'♀ ' + t('女')}</span>)
+      if (AGE_LABELS[role.age]) chips.push(<span key="a" className="lv-attr-chip lv-attr-chip--age">{t(AGE_LABELS[role.age])}</span>)
+      if (role.meta?.cloudCharacterId) chips.push(<span key="c" className="lv-attr-chip lv-attr-chip--cloud">{t('云端档案')}</span>)
+    }
+    const aff = Array.isArray(chapter?.audioDiff?.affectedRoleIds) ? chapter.audioDiff.affectedRoleIds : []
+    const audioDirty = Boolean(chapter?.playbackStale && !chapter?.accepted && aff.includes(role.id))
+    const updating = Boolean(chapter?.operation && ['queued', 'running'].includes(chapter.operation.state) && audioDirty)
+    const stateLabel = roleVoiceBadgeLabel(deriveRoleVoiceState({ audioDirty, updating }))
+    if (stateLabel) chips.push(<span key="vs" className="lv-status-pill" data-tone="warn">{t(stateLabel)}</span>)
     if (!chips.length) return null
     return <span className="lv-role-badges">{chips}</span>
   }
@@ -733,6 +762,9 @@ export function RoleBoard({
         <button type="button" className="lv-primary" disabled={busy || bulkBusy || Boolean(roleDraft)} onClick={() => setPickingBulk(true)}>{t('批量跨平台混配 ({count})', { count: selectedIds.size })}</button>
         <button type="button" className="lv-subtle" disabled={busy || bulkBusy || Boolean(roleDraft)} onClick={() => void applyBulkReset()}>{t('批量恢复默认')}</button>
       </>}
+      {selectedIds.size === 0 && reassignablePatches.length > 0 && !roleDraft && (
+        <button type="button" className="lv-subtle" disabled={busy || bulkBusy || working} onClick={() => void reassignAutoRoles()}>{t('重新自动分配')}</button>
+      )}
     </div>}
     <div className="lv-role-grid">{filtered.slice(shown * 24, (shown + 1) * 24).map(role => {
       const eff = resolveEffective(role)
@@ -870,11 +902,11 @@ export function RoleBoard({
           <small className="lv-muted">{t('用于选音参考与后续章节云端精编。')}</small>
         </label>
         {form.name.trim() && !valid && <small className="lv-error">{t("书中已有同名角色。")}</small>}
-        {roleDraft && <small className="lv-error">{t('先保存或放弃角色修改')}</small>}
+        {formBlockedByRoleDraft && <small className="lv-error">{t('先保存或放弃角色修改')}</small>}
         {formProblem && <small role="alert" className="lv-error">{formProblem}</small>}
         {formPending && <small role="status">{t('重试会先确认上一次提交的结果；之后改动的内容要在确认后再保存一次。')}</small>}
         <div className="lv-inline"><button type="button" onClick={closeForm}>{t("取消")}</button>
-          <button className="lv-primary" disabled={!valid || busy || Boolean(roleDraft)}>{formPending ? t('重试') : t('保存')}</button></div>
+          <button className="lv-primary" disabled={!valid || busy || formBlockedByRoleDraft}>{formPending ? t('重试') : t('保存')}</button></div>
       </form>
     </Overlay>}
     {picking && pickingRole && <VoicePicker
@@ -897,7 +929,7 @@ export function RoleBoard({
       onSwitchRole={nextRoleId => {
         const nextRole = roles.find(r => r.id === nextRoleId)
         if (!nextRole) return
-        const nextEff = effective(nextRole)
+        const nextEff = resolveEffective(nextRole)
         setPicking({ id: nextRole.id, engine: nextEff?.mode === 'pinned' ? nextEff.engine : engine })
       }}
       sampleLines={groups.filter(g => g.roleId === picking.id && g.text).slice(0, 2).map(g => g.text)}

@@ -41,6 +41,10 @@ export function SaveBar({ w, save, blocked }) {
   const changes=useMemo(()=>draftChanges(w),[w.chapter,w.draft,w.scriptDraft,w.roleDraft])
   if (!w.dirty || !w.chapter) return null
   const staleScript = scriptDraftStale(w)
+  const pendingChapterSave = Boolean(w.pendingSaveIds?.has?.(w.chapter.id))
+  const hasChapterDraft = Boolean(textEdits(w.draft) || w.scriptDraft)
+  const waitOtherChapter = Boolean(w.roleDraft && w.pendingRoleBooks?.has?.(w.chapter.book))
+  const pendingSave = pendingChapterSave || (waitOtherChapter && !hasChapterDraft)
   const saveBlocked = staleScript && !textEdits(w.draft) && !w.roleDraft
   const types=[textEdits(w.draft)?t('正文'):'',!staleScript && w.scriptDraft?t('台词'):'',w.roleDraft?t('配音'):''].filter(Boolean)
   const view = productionView(w.chapter, w.options, { keyMissing: w.options.engine === 'laivox' && w.keyInfo?.configured === false, engines: w.engines })
@@ -52,6 +56,13 @@ export function SaveBar({ w, save, blocked }) {
     if (choice === 'all' || choice === 'text') w.editDraft({})
     if (choice === 'all' || choice === 'script') w.editScript(null)
     if (choice === 'all' || choice === 'roles') w.discardRoles()
+    if (choice === 'all' || (choice === 'text' && !w.scriptDraft) || (choice === 'script' && !textEdits(w.draft))) {
+      w.clearPendingSave?.(w.chapter.id)
+      w.dismissPendingAttention?.(`chapter:${w.chapter.id}`)
+    }
+    if (choice === 'all' || choice === 'roles') {
+      if (w.chapter?.book) w.dismissPendingAttention?.(`book:${w.chapter.book}`)
+    }
   }
   async function discard() {
     if (kinds.length > 1) {
@@ -61,6 +72,67 @@ export function SaveBar({ w, save, blocked }) {
     }
     if (await w.decide({ title: deferText(() => t('放弃未保存的修改？')), text: deferText(() => t('这次修改会丢失，无法恢复。')), choices: [['discard', deferText(() => t('放弃修改'))], [null, deferText(() => t('继续编辑'))]], destructive: true }) !== 'discard') return
     applyDiscard(kinds[0] || 'all')
+  }
+  if (pendingSave) {
+    if (saveBlocked) {
+      return <div className="lv-save-bar" role="region" aria-label={t("未保存修改")}>
+        <span>{t('本章已有新结果。可以恢复仍对得上的修改，或放弃草稿。')}</span>
+        <button disabled={w.busy} onClick={() => void discard()}>{t("放弃")}</button>
+        <button className="lv-save-action" disabled>{t('停止制作并立即应用')}</button>
+      </div>
+    }
+    const op = w.chapter.operation
+    const opFaultPaused = op?.state === 'paused' && Boolean(op.error || op.laivoxPause || op.uncertain)
+    const isPaidEngine = engineId => {
+      if (!engineId || engineId === 'edge') return false
+      if (engineId === 'laivox') return true
+      const meta = (w.engines ?? []).find(item => item?.id === engineId)
+      if (!meta) return true
+      return meta.isLocal !== true
+    }
+    const activeRoles = Array.isArray(w.chapter.roles) ? w.chapter.roles : []
+    const activeMode = op?.mode ?? w.options?.mode ?? 'reading'
+    const activeEngine = op?.engine ?? w.options?.engine ?? ''
+    const usedRoleIds = activeMode === 'reading'
+      ? ['narrator']
+      : (w.chapter.editorial?.version === 3 && Array.isArray(w.chapter.editorial.lines) && w.chapter.editorial.lines.length
+          ? [...new Set(w.chapter.editorial.lines.map(l => l?.roleId ?? 'narrator').filter(Boolean))]
+          : (w.chapter.editorial?.annotations && typeof w.chapter.editorial.annotations === 'object'
+              ? (() => {
+                  const segs = segmentChapter(w.chapter.text ?? '', w.chapter.editorial.removed, segmentVersion(w.chapter.editorial))
+                  return [...new Set(segs.map(seg => w.chapter.editorial.annotations?.[seg.id]?.roleId ?? 'narrator').filter(Boolean))]
+                })()
+              : ['narrator']))
+    const roleUsesPaid = role => {
+      const ovEngine = role?.voices?.override?.engine
+      if (ovEngine) return isPaidEngine(ovEngine)
+      const abEngine = activeEngine ? role?.voices?.autoBindings?.[activeEngine]?.engine : ''
+      if (abEngine) return isPaidEngine(abEngine)
+      return false
+    }
+    const usesPaidInActiveJob = Boolean(
+      isPaidEngine(op?.engine)
+      || (activeMode === 'reading'
+          ? (isPaidEngine(w.chapter.readingVoices?.override?.engine) || (activeEngine && isPaidEngine(w.chapter.readingVoices?.autoBindings?.[activeEngine]?.engine)))
+          : activeRoles.some(r => usedRoleIds.includes(r?.id) && roleUsesPaid(r))),
+    )
+    const hasTextDiff = w.draft?.text !== undefined && w.draft.text !== w.chapter.text
+    const scriptDiffCount = Math.max(0, changes.count - textEdits(w.draft) - (w.roleDraft?.patches.size ?? 0))
+    const hasContentEdit = Boolean(hasTextDiff || (!staleScript && scriptDiffCount > 0))
+    const roleOnlyStaged = !pendingChapterSave && waitOtherChapter
+    const pendingText = roleOnlyStaged
+      ? t('有章节正在制作，角色修改已暂存，可等待完成或点击右侧停止并立即应用')
+      : opFaultPaused
+        ? t('制作已暂停，处理任务或点击右侧停止并立即应用修改')
+        : usesPaidInActiveJob && hasContentEdit
+          ? t('修改已暂存（当前仍按旧内容合成，可停止并立即改用新内容）')
+          : t('修改已暂存，本章制作结束后自动应用')
+    return <div className="lv-save-bar" role="region" aria-label={t("未保存修改")}>
+      <span>{pendingText}</span>
+      <button disabled={w.busy} onClick={() => void discard()}>{t("放弃")}</button>
+      {waitOtherChapter && <button disabled={w.busy} onClick={() => void save(w.chapter)}>{t('重试保存')}</button>}
+      <button className="lv-save-action" disabled={w.busy} onClick={() => void save(w.chapter, { forceStop: true })}>{t('停止制作并立即应用')}</button>
+    </div>
   }
   return <div className="lv-save-bar" role="region" aria-label={t("未保存修改")}><span>{saveBlocked ? t('本章已有新结果。可以恢复仍对得上的修改，或放弃草稿。') : t('{types}有 {count} 处修改未保存', { types: types.join(t('、')), count: changes.count })}{changes.groups>0 && !w.roleDraft ? t(" · 约 {v1} 段台词受影响", { v1: changes.groups }) : ''}{consequence && <small>{consequence}</small>}</span>
     <button disabled={w.busy} onClick={() => void discard()}>{t("放弃")}</button>

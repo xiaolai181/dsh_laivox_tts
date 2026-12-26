@@ -13,10 +13,31 @@ import { normalizeInstruct } from '../../domain/voice-direction.mjs'
 import { retentionCutoff } from '../snippets.mjs'
 import { normalizeGender, ROLE_AGES, VOICE_RULE_LATEST } from '../../domain/voice-assignment.mjs'
 import { SAMPLE_MIGRATION_PREFIX } from '../../domain/samples.mjs'
-import { completeAudioJobWhere, completeJobOrder } from './complete-job-sql.mjs'
+import { buildCompleteBaselineWhere, completeAudioJobWhere, completeJobOrder, isCompleteBaselineJob } from './complete-job-sql.mjs'
+import { isJobAfterAudioClear, resolveAudioClearedAt } from '../redo-salt.mjs'
 import { computeReadingCacheKey, narratorVoiceFingerprint } from '../reading-cache.mjs'
 import { buildPreviewExcerpt, computeProgressPercent, extractSpeakerLines, matchChapterByQuery, matchRoleIds, resolvePlaybackCutoff, UNHEARD_OPENING } from '../../domain/companion.mjs'
 import { BOOK_NOTES_LIMIT, NOTE_BODY_LIMIT, NOTE_QUOTE_LIMIT, NOTE_SPEAKER_LIMIT } from '../../domain/notes.mjs'
+import { computePartsContentSignature, computePlanSignature } from '../../domain/audio-diff.mjs'
+import {
+  NON_ENGINE_VOICE_KEYS,
+  allocateDistinctRoleName,
+  isEngineVoiceKey,
+  isGenericRoleName,
+  matchCloudRole,
+  readAutoBinding,
+  roleIdentityKey,
+  sanitizeAutoBindings,
+  sanitizeHistoryCandidates,
+  sanitizeReadingVoices,
+} from '../../domain/book-voice-config.mjs'
+import {
+  computeFinalTargetStateDigest,
+  computeReplacementConfigDigest,
+  mergeRoleAliases,
+  projectCandidateRoleOps,
+  projectPresetVoiceMap,
+} from '../../domain/candidate-projection.mjs'
 
 function libraryErrorCode(error) {
   const code = typeof error?.code === 'string' ? error.code : ''
@@ -42,7 +63,7 @@ try {
   process.exit(0)
 }
 const version = db.prepare('PRAGMA user_version').get().user_version
-if (version > 24) {
+if (version > 25) {
   parentPort.postMessage({ error: 'LIBRARY_VERSION_UNSUPPORTED' })
   process.exit(0)
 }
@@ -402,6 +423,165 @@ if (version < 24) {
     'PRAGMA user_version=24',
   ].join(';'))
 }
+// v25: book-level single-reader voices, mode-scoped freshness tracking,
+// offline historical candidate aggregation (never marked confirmed), and
+// default_engine backfill when unambiguous. Zero network, audio bytes intact.
+if (version < 25) {
+  const has = (table, name) => db.prepare(`PRAGMA table_info(${table})`).all().some(column => column.name === name)
+  if (!has('books', 'reading_voices')) db.exec('ALTER TABLE books ADD COLUMN reading_voices TEXT')
+  db.exec(`CREATE TABLE IF NOT EXISTS chapter_mode_freshness(
+    chapter TEXT NOT NULL REFERENCES chapters ON DELETE CASCADE,
+    mode TEXT NOT NULL CHECK(mode IN ('reading', 'multi')),
+    target_engine TEXT,
+    desired_plan_sig TEXT,
+    completed_plan_sig TEXT,
+    completed_job_id TEXT,
+    dirty INTEGER NOT NULL DEFAULT 0,
+    dirty_rev INTEGER NOT NULL DEFAULT 0,
+    accepted_plan_sig TEXT,
+    accepted_job_id TEXT,
+    PRIMARY KEY(chapter, mode)
+  )`)
+  const safeParse = raw => {
+    if (!raw) return null
+    try { return JSON.parse(raw) } catch { return null }
+  }
+  const booksList = db.prepare('SELECT id, default_engine, EXISTS(SELECT 1 FROM chat_readings WHERE book=books.id) AS isSnippet FROM books').all()
+  const upsertReadingVoices = db.prepare('UPDATE books SET reading_voices=? WHERE id=?')
+  const setBookEngine = db.prepare('UPDATE books SET default_engine=? WHERE id=? AND default_engine IS NULL')
+  const readNarratorVoices = db.prepare("SELECT voices FROM roles WHERE book=? AND id='narrator'")
+  const bookCompletedJobs = db.prepare(`
+    SELECT j.spec, j.progress FROM jobs j JOIN chapters c ON c.id=j.chapter
+    WHERE c.book=? AND j.state='completed'
+      AND json_extract(j.spec,'$.purpose')='generate'
+      AND json_extract(j.spec,'$.only') IS NULL
+      AND coalesce(json_array_length(j.spec,'$.ranges'), 0) = 0
+      AND coalesce(json_array_length(j.spec,'$.partIds'), 0) = 0
+      AND coalesce(json_extract(j.spec,'$.retake'), 0) = 0
+      AND coalesce(json_array_length(j.progress,'$.ranges'), 0) = 0
+      AND coalesce(json_array_length(j.progress,'$.partIds'), 0) = 0
+  `)
+  const readBookRoles = db.prepare('SELECT id, voices FROM roles WHERE book=?')
+  const updateRoleVoices = db.prepare('UPDATE roles SET voices=? WHERE book=? AND id=?')
+
+  for (const bk of booksList) {
+    // 1. 克隆旧 narrator 音色槽至 books.reading_voices（仅保留合法音色槽，不含 meta）
+    const curBook = db.prepare('SELECT reading_voices FROM books WHERE id=?').get(bk.id)
+    if (!curBook?.reading_voices) {
+      const narRow = readNarratorVoices.get(bk.id)
+      const cleaned = sanitizeReadingVoices(safeParse(narRow?.voices))
+      if (Object.keys(cleaned).length) upsertReadingVoices.run(JSON.stringify(cleaned), bk.id)
+    }
+
+    const completed = bookCompletedJobs.all(bk.id)
+    // 2. 老书 default_engine IS NULL 且非对话片段：全部完整生成任务引擎唯一一致才回填
+    if (!bk.default_engine && !bk.isSnippet && completed.length) {
+      const engines = new Set()
+      for (const row of completed) {
+        const sp = safeParse(row.spec)
+        if (typeof sp?.engine === 'string' && sp.engine.trim()) engines.add(sp.engine.trim())
+      }
+      if (engines.size === 1) setBookEngine.run([...engines][0], bk.id)
+    }
+
+    // 3. 离线从完整历史多角色 job.progress.parts 聚合唯一历史候选（不宣称已确认）
+    const seen = new Map() // roleId -> Map(contextEngine -> Set(voiceKey))
+    for (const row of completed) {
+      const sp = safeParse(row.spec)
+      if (sp?.mode !== 'multi' || !sp?.engine) continue
+      const ctxEngine = String(sp.engine).trim()
+      const parts = safeParse(row.progress)?.parts
+      if (!Array.isArray(parts)) continue
+      for (const part of parts) {
+        if (!part || typeof part.roleId !== 'string' || !part.roleId || part.roleId === 'narrator') continue
+        const pVoice = typeof part.voiceId === 'string' ? part.voiceId.trim() : ''
+        const pEngine = typeof part.engine === 'string' && part.engine.trim() ? part.engine.trim() : ctxEngine
+        if (!pVoice) continue
+        if (!seen.has(part.roleId)) seen.set(part.roleId, new Map())
+        const byCtx = seen.get(part.roleId)
+        if (!byCtx.has(ctxEngine)) byCtx.set(ctxEngine, new Set())
+        byCtx.get(ctxEngine).add(`${pEngine}\0${pVoice}`)
+      }
+    }
+    if (seen.size) {
+      for (const role of readBookRoles.all(bk.id)) {
+        const byCtx = seen.get(role.id)
+        if (!byCtx) continue
+        const voices = safeParse(role.voices) ?? {}
+        if (voices.override?.engine && voices.override?.voiceId) continue
+        let dirty = false
+        const candidates = { ...(sanitizeHistoryCandidates(voices.historyCandidates) ?? {}) }
+        for (const [ctxEngine, comboSet] of byCtx.entries()) {
+          if (comboSet.size !== 1) continue
+          if (typeof voices[ctxEngine] === 'string' && voices[ctxEngine].trim()) continue
+          if (readAutoBinding(voices, ctxEngine)) continue
+          const [eng, vid] = [...comboSet][0].split('\0')
+          if (!candidates[ctxEngine]) {
+            candidates[ctxEngine] = { engine: eng, voiceId: vid, confirmed: false, source: 'history' }
+            dirty = true
+          }
+        }
+        if (dirty) {
+          voices.historyCandidates = candidates
+          updateRoleVoices.run(JSON.stringify(voices), bk.id, role.id)
+        }
+      }
+    }
+  }
+
+  // 4. 迁移 chapter_mode_freshness（仅涉及有音频、标脏或有接受态的章节）
+  const candChapters = db.prepare(`
+    SELECT c.id, c.rev, c.voice_dirty AS voiceDirty, c.accepted_plan_sig AS acceptedPlanSig, c.accepted_job_id AS acceptedJobId,
+      EXISTS(SELECT 1 FROM audio WHERE chapter=c.id) AS hasAudio
+    FROM chapters c
+    WHERE EXISTS(SELECT 1 FROM audio WHERE chapter=c.id) OR c.voice_dirty=1 OR c.accepted_plan_sig IS NOT NULL
+  `).all()
+  const latestModeJob = db.prepare(`
+    SELECT j.id, j.rev, j.spec, j.progress FROM jobs j
+    WHERE j.chapter=? AND j.state='completed'
+      AND json_extract(j.spec,'$.purpose')='generate'
+      AND json_extract(j.spec,'$.mode')=?
+      AND json_extract(j.spec,'$.only') IS NULL
+      AND coalesce(json_array_length(j.spec,'$.ranges'), 0) = 0
+      AND coalesce(json_array_length(j.spec,'$.partIds'), 0) = 0
+      AND coalesce(json_extract(j.spec,'$.retake'), 0) = 0
+      AND coalesce(json_array_length(j.progress,'$.ranges'), 0) = 0
+      AND coalesce(json_array_length(j.progress,'$.partIds'), 0) = 0
+    ORDER BY coalesce(j.completed_at, j.created) DESC, j.rowid DESC LIMIT 1
+  `)
+  const acceptedJobLookup = db.prepare("SELECT json_extract(spec,'$.mode') AS mode FROM jobs WHERE id=?")
+  const insertFreshness = db.prepare(`
+    INSERT OR IGNORE INTO chapter_mode_freshness(
+      chapter, mode, target_engine, desired_plan_sig, completed_plan_sig, completed_job_id,
+      dirty, dirty_rev, accepted_plan_sig, accepted_job_id
+    ) VALUES(?,?,?,?,?,?,?,0,?,?)
+  `)
+  for (const ch of candChapters) {
+    const accMode = ch.acceptedJobId ? acceptedJobLookup.get(ch.acceptedJobId)?.mode : null
+    let wroteAny = false
+    for (const mode of ['reading', 'multi']) {
+      const job = latestModeJob.get(ch.id, mode)
+      if (!job && accMode !== mode) continue
+      const sp = job ? safeParse(job.spec) : null
+      const prog = job ? safeParse(job.progress) : null
+      const sig = job && Array.isArray(prog?.parts) && prog.parts.length
+        ? computePlanSignature({ playableJobId: job.id, plannedParts: prog.parts })
+        : null
+      const isAcc = accMode === mode && Boolean(ch.acceptedPlanSig)
+      const isDirty = ch.voiceDirty ? 1 : (job && job.rev !== ch.rev ? 1 : 0)
+      insertFreshness.run(
+        ch.id, mode, sp?.engine ?? null, null, sig, job?.id ?? null,
+        isDirty, isAcc ? ch.acceptedPlanSig : null, isAcc ? ch.acceptedJobId : null,
+      )
+      wroteAny = true
+    }
+    if (!wroteAny && (ch.voiceDirty || ch.acceptedPlanSig)) {
+      insertFreshness.run(ch.id, 'multi', null, null, null, null, 1, null, null)
+    }
+  }
+
+  db.exec('PRAGMA user_version=25')
+}
 // One-time idempotent migration without bumping user_version: enable default
 // loudness normalization for untouched legacy settings while preserving any
 // explicit user customization or later opt-out.
@@ -446,6 +626,7 @@ const all = (query, ...args) => db.prepare(query).all(...args)
 const run = (query, ...args) => db.prepare(query).run(...args)
 const json = JSON.stringify
 const parse = value => value == null ? null : JSON.parse(value)
+const unpack = row => row && ({ ...row, spec: parse(row.spec), progress: parse(row.progress) })
 const fault = (message, details) => Object.assign(new Error(message), { details })
 
 function operation({ id, kind, digest }) {
@@ -536,69 +717,613 @@ function recordGrant(grant) {
   return operationGrant({ id: grant.operationId })
 }
 
-function assertIdle(book, chapter, affectedChapterIds = null) {
+function summarizeLedger(ledger) {
+  const caps = ledger?.budgetByEngine && typeof ledger.budgetByEngine === 'object' ? ledger.budgetByEngine : {}
+  const settled = {}
+  const reserved = {}
+  const uncertain = {}
+  const remaining = {}
+  for (const entry of Object.values(ledger?.entries ?? {})) {
+    if (!entry || entry.state === 'released') continue
+    const target = entry.state === 'settled' ? settled : entry.state === 'uncertain' ? uncertain : reserved
+    const usage = entry.actualUsage ?? entry.engineUsage ?? {}
+    for (const [eng, raw] of Object.entries(usage)) {
+      const amount = Number.isFinite(raw) && raw > 0 ? Math.trunc(raw) : 0
+      if (!amount) continue
+      target[eng] = (target[eng] ?? 0) + amount
+    }
+  }
+  for (const [eng, rawCap] of Object.entries(caps)) {
+    const cap = Number.isFinite(rawCap) && rawCap >= 0 ? Math.trunc(rawCap) : 0
+    remaining[eng] = Math.max(0, cap - (settled[eng] ?? 0) - (reserved[eng] ?? 0) - (uncertain[eng] ?? 0))
+  }
+  return { settled, reserved, uncertain, remaining }
+}
+
+function readLedgerState(parentOperationId) {
+  const row = get('SELECT state,revision,progress_json FROM operation_state WHERE operation_id=?', parentOperationId)
+  if (!row) throw fault('OPERATION_NOT_FOUND')
+  const progress = parse(row.progress_json) ?? {}
+  const ledger = progress.budgetLedger && typeof progress.budgetLedger === 'object'
+    ? progress.budgetLedger
+    : { budgetByEngine: {}, approvedEngines: [], entries: {} }
+  ledger.entries ??= {}
+  ledger.approvedEngines ??= []
+  ledger.budgetByEngine ??= {}
+  return { row, progress, ledger }
+}
+
+function initBatchBudget({ operationId, budgetByEngine = {}, approvedEngines = [] } = {}) {
+  if (typeof operationId !== 'string' || !operationId) throw fault('INVALID_INPUT')
+  const { row, progress } = readLedgerState(operationId)
+  const cleanCaps = {}
+  for (const [eng, cap] of Object.entries(budgetByEngine ?? {})) {
+    if (typeof eng === 'string' && eng && Number.isFinite(cap) && cap >= 0) cleanCaps[eng] = Math.trunc(cap)
+  }
+  const cleanEngines = [...new Set((Array.isArray(approvedEngines) ? approvedEngines : []).filter(e => typeof e === 'string' && e))]
+  const nextLedger = {
+    budgetByEngine: cleanCaps,
+    approvedEngines: cleanEngines,
+    entries: progress.budgetLedger?.entries ?? {},
+  }
+  progress.budgetLedger = nextLedger
+  run('UPDATE operation_state SET progress_json=?, revision=revision+1, updated_at=? WHERE operation_id=?',
+    json(progress), Date.now(), operationId)
+  return { ok: true, revision: row.revision + 1, ...summarizeLedger(nextLedger) }
+}
+
+function reserveBatchBudget({ parentOperationId, jobId, scopeRev = 1, engineUsage = {} } = {}) {
+  if (typeof parentOperationId !== 'string' || !parentOperationId || typeof jobId !== 'string' || !jobId || !Number.isSafeInteger(scopeRev) || scopeRev < 1) {
+    throw fault('INVALID_INPUT')
+  }
+  const { row, progress, ledger } = readLedgerState(parentOperationId)
+  const key = `${jobId}:${scopeRev}`
+  const existingGrant = get('SELECT range_json FROM job_grants WHERE job_id=? AND scope_rev=? AND operation_id=?', jobId, scopeRev, parentOperationId)
+  if (ledger.entries[key] || existingGrant) {
+    const entry = ledger.entries[key] ?? parse(existingGrant?.range_json)
+    return { ok: true, idempotent: true, state: entry?.state ?? 'reserved', ...summarizeLedger(ledger) }
+  }
+  const cleanUsage = {}
+  for (const [eng, raw] of Object.entries(engineUsage ?? {})) {
+    if (typeof eng !== 'string' || !eng || eng === 'edge') continue
+    const amount = Number.isFinite(raw) && raw > 0 ? Math.trunc(raw) : 0
+    if (amount > 0) cleanUsage[eng] = amount
+  }
+  const approvedSet = new Set(ledger.approvedEngines)
+  const totals = summarizeLedger(ledger)
+  for (const [eng, delta] of Object.entries(cleanUsage)) {
+    if (approvedSet.size > 0 && !approvedSet.has(eng)) {
+      return { ok: false, reason: 'ENGINE_NOT_AUTHORIZED', engine: eng, remaining: totals.remaining }
+    }
+    if (Object.hasOwn(ledger.budgetByEngine, eng)) {
+      const cap = ledger.budgetByEngine[eng]
+      const used = (totals.settled[eng] ?? 0) + (totals.reserved[eng] ?? 0) + (totals.uncertain[eng] ?? 0)
+      if (used + delta > cap) {
+        return { ok: false, reason: 'BUDGET_EXCEEDED', engine: eng, needed: delta, remaining: totals.remaining }
+      }
+    }
+  }
+  const now = Date.now()
+  const entry = { jobId, scopeRev, state: 'reserved', engineUsage: cleanUsage, updatedAt: now }
+  ledger.entries[key] = entry
+  progress.budgetLedger = ledger
+  run(
+    `INSERT INTO job_grants(job_id,scope_rev,operation_id,range_json,created_at) VALUES(?,?,?,?,?)
+     ON CONFLICT(job_id,scope_rev) DO UPDATE SET range_json=excluded.range_json`,
+    jobId, scopeRev, parentOperationId, json(entry), now,
+  )
+  run('UPDATE operation_state SET progress_json=?, revision=revision+1, updated_at=? WHERE operation_id=?',
+    json(progress), now, parentOperationId)
+  return { ok: true, idempotent: false, state: 'reserved', revision: row.revision + 1, ...summarizeLedger(ledger) }
+}
+
+function transitionBatchBudgetEntry(parentOperationId, jobId, scopeRev, nextState, actualUsage = null) {
+  if (typeof parentOperationId !== 'string' || !parentOperationId || typeof jobId !== 'string' || !jobId || !Number.isSafeInteger(scopeRev) || scopeRev < 1) {
+    throw fault('INVALID_INPUT')
+  }
+  const { row, progress, ledger } = readLedgerState(parentOperationId)
+  const key = `${jobId}:${scopeRev}`
+  const entry = ledger.entries[key]
+  if (!entry) return { ok: false, reason: 'ENTRY_NOT_FOUND', ...summarizeLedger(ledger) }
+  if (nextState === 'released' && entry.state !== 'reserved') {
+    return { ok: false, reason: 'CANNOT_RELEASE_STATE', state: entry.state, ...summarizeLedger(ledger) }
+  }
+  if (nextState === 'uncertain' && entry.state === 'settled') {
+    return { ok: true, state: 'settled', ...summarizeLedger(ledger) }
+  }
+  if (nextState === 'settled' && entry.state === 'released') {
+    return { ok: false, reason: 'ALREADY_RELEASED', state: entry.state, ...summarizeLedger(ledger) }
+  }
+  const now = Date.now()
+  entry.state = nextState
+  entry.updatedAt = now
+  if (actualUsage && typeof actualUsage === 'object') entry.actualUsage = actualUsage
+  ledger.entries[key] = entry
+  progress.budgetLedger = ledger
+  run('UPDATE job_grants SET range_json=? WHERE job_id=? AND scope_rev=?', json(entry), jobId, scopeRev)
+  run('UPDATE operation_state SET progress_json=?, revision=revision+1, updated_at=? WHERE operation_id=?',
+    json(progress), now, parentOperationId)
+  return { ok: true, state: nextState, revision: row.revision + 1, ...summarizeLedger(ledger) }
+}
+
+function recoverBatchBudgetLedger({ parentOperationId } = {}) {
+  if (typeof parentOperationId !== 'string' || !parentOperationId) throw fault('INVALID_INPUT')
+  const { progress, ledger } = readLedgerState(parentOperationId)
+  const rows = all('SELECT job_id, scope_rev, range_json FROM job_grants WHERE operation_id=? ORDER BY created_at, scope_rev', parentOperationId)
+  let changed = false
+  for (const r of rows) {
+    const key = `${r.job_id}:${r.scope_rev}`
+    const parsed = parse(r.range_json)
+    if (parsed && typeof parsed === 'object' && parsed.state && !ledger.entries[key]) {
+      ledger.entries[key] = parsed
+      changed = true
+    }
+  }
+  if (changed) {
+    progress.budgetLedger = ledger
+    run('UPDATE operation_state SET progress_json=?, revision=revision+1, updated_at=? WHERE operation_id=?',
+      json(progress), Date.now(), parentOperationId)
+  }
+  return { ok: true, entries: ledger.entries, budgetByEngine: ledger.budgetByEngine, approvedEngines: ledger.approvedEngines, ...summarizeLedger(ledger) }
+}
+
+function parseAllowCancelPausedPolicy(value) {
+  if (value === undefined || value === null || value === false) return false
+  if (value === true || value === 'clean' || value === 'safe-synth') return value
+  throw fault('INVALID_INPUT')
+}
+
+function hasRowUncertain(row) {
+  if (!row) return false
+  if (row.uncertain || row.partUncertain || row.error === 'UNCERTAIN_RESULT') return true
+  if (row.progress) {
+    const p = typeof row.progress === 'string' ? parse(row.progress) : row.progress
+    if (p?.error === 'UNCERTAIN_RESULT' || p?.uncertain || p?.parts?.some?.(part => part?.uncertain)) return true
+  }
+  return false
+}
+
+function blockingJobSnapshot(row) {
+  return { ...snapshotPausedJobRow(row), chapter: row.chapter, rev: row.rev, purpose: row.purpose ?? 'generate' }
+}
+
+function snapshotPausedJobRow(row) {
+  const uncertain = hasRowUncertain(row)
+  const aiDispatch = row.aiDispatch != null && row.aiDispatch !== 0 && row.aiDispatch !== false && row.aiDispatch !== ''
+  const partsOpen = Boolean(row.partsOpen)
+  return {
+    id: row.id,
+    chapter: row.chapter ?? null,
+    rev: Number.isSafeInteger(row.rev) ? row.rev : null,
+    state: row.state ?? null,
+    purpose: typeof row.purpose === 'string' && row.purpose ? row.purpose : null,
+    mode: typeof row.mode === 'string' && row.mode ? row.mode : null,
+    engine: typeof row.engine === 'string' && row.engine ? row.engine : null,
+    stage: typeof row.stage === 'string' && row.stage ? row.stage : null,
+    partsOpen,
+    aiDispatch,
+    scope: row.scope === 'scoped' ? 'scoped' : 'chapter',
+    error: typeof row.error === 'string' && row.error ? row.error : null,
+    laivoxPause: Boolean(row.laivoxPause),
+    uncertain,
+  }
+}
+
+const GUARD_JOB_COLS = `SELECT j.id,j.chapter,j.rev,j.state,j.created,j.rowid AS _rowid,c.title,j.progress,
+  json_extract(j.spec,'$.engine') engine,
+  json_extract(j.spec,'$.mode') mode,
+  json_extract(j.spec,'$.purpose') purpose,
+  json_extract(j.progress,'$.stage') stage,
+  json_extract(j.progress,'$.partsOpen') partsOpen,
+  json_extract(j.progress,'$.aiDispatch') aiDispatch,
+  json_extract(j.progress,'$.error') error,
+  json_extract(j.progress,'$.laivoxPause') laivoxPause,
+  json_extract(j.progress,'$.uncertain') uncertain,
+  CASE WHEN json_extract(j.spec,'$.only') IS NOT NULL
+    OR (json_type(j.spec,'$.ranges')='array' AND json_array_length(j.spec,'$.ranges')>0)
+    OR (json_type(j.spec,'$.partIds')='array' AND json_array_length(j.spec,'$.partIds')>0)
+    OR (json_type(j.progress,'$.ranges')='array' AND json_array_length(j.progress,'$.ranges')>0)
+    OR (json_type(j.progress,'$.partIds')='array' AND json_array_length(j.progress,'$.partIds')>0)
+    THEN 'scoped' ELSE 'chapter' END scope`
+
+const AI_GUARD_STAGES = new Set(['cleaning', 'metadata', 'scripting'])
+
+function isSnapshotSafeSynthPaused(snap) {
+  if (!snap) return false
+  if (snap.state !== 'paused' && snap.state !== 'partial') return false
+  if (snap.purpose !== 'generate') return false
+  if (snap.mode !== 'reading' && snap.mode !== 'multi') return false
+  if (snap.stage !== 'synthesizing') return false
+  if (snap.partsOpen || snap.aiDispatch || snap.uncertain) return false
+  if (snap.error === 'UNCERTAIN_RESULT') return false
+  return true
+}
+
+function isSnapshotExplicitDanger(snap) {
+  if (!snap) return true
+  if (snap.uncertain || snap.error === 'UNCERTAIN_RESULT') return true
+  if (snap.aiDispatch || snap.partsOpen) return true
+  if (snap.stage && AI_GUARD_STAGES.has(snap.stage)) return true
+  if (snap.purpose && snap.purpose !== 'generate') return true
+  return false
+}
+
+function isSnapshotDangerousBlocking(snap) {
+  if (!snap) return true
+  if (isSnapshotExplicitDanger(snap)) return true
+  if (!snap.purpose || snap.purpose !== 'generate') return true
+  if (snap.mode !== 'reading' && snap.mode !== 'multi') return true
+  if (snap.state === 'paused' || snap.state === 'partial') {
+    return snap.stage !== 'synthesizing'
+  }
+  return false
+}
+
+function isRowFault(row) {
+  return Boolean(
+    row.state === 'partial'
+    || (typeof row.error === 'string' && row.error !== '')
+    || row.laivoxPause
+    || hasRowUncertain(row),
+  )
+}
+
+function jobMatchesChangedScope(row, { mode = null, changedRoles = null, preservedEnginesByRole = null, changedReadingEngines = null } = {}) {
+  if ((mode === 'reading' || mode === 'multi') && !row.mode) {
+    return { affected: true, unknownMode: true }
+  }
+  if (mode === 'reading' && changedReadingEngines instanceof Set && changedReadingEngines.size > 0) {
+    if (typeof row.engine === 'string' && row.engine && !changedReadingEngines.has(row.engine)) {
+      return { affected: false, unknownMode: false }
+    }
+  }
+  if (mode === 'multi' && changedRoles instanceof Set && changedRoles.size > 0) {
+    const progress = parse(row.progress)
+    const parts = Array.isArray(progress?.parts) ? progress.parts : null
+    let relevantRoles = changedRoles
+    if (parts && parts.length > 0 && parts.every(p => typeof p?.roleId === 'string' && p.roleId)) {
+      const hit = new Set()
+      for (const p of parts) {
+        if (changedRoles.has(p.roleId)) hit.add(p.roleId)
+      }
+      if (hit.size === 0) return { affected: false, unknownMode: false }
+      relevantRoles = hit
+    }
+    if (preservedEnginesByRole instanceof Map && typeof row.engine === 'string' && row.engine) {
+      let allPreserved = true
+      for (const rId of relevantRoles) {
+        if (!preservedEnginesByRole.get(rId)?.has(row.engine)) {
+          allPreserved = false
+          break
+        }
+      }
+      if (allPreserved) return { affected: false, unknownMode: false }
+    }
+  }
+  return { affected: true, unknownMode: false }
+}
+
+function hasPausedSnapshotChanged(liveSnapshots, confirmedPausedJobIds, confirmedPausedJobs) {
+  if (Array.isArray(confirmedPausedJobs) && confirmedPausedJobs.length > 0) {
+    const byId = new Map()
+    for (const item of confirmedPausedJobs) {
+      if (item && typeof item.id === 'string' && item.id) byId.set(item.id, item)
+    }
+    if (byId.size !== liveSnapshots.length) return true
+    for (const live of liveSnapshots) {
+      const prev = byId.get(live.id)
+      if (!prev) return true
+      if ((prev.state ?? null) !== (live.state ?? null)) return true
+      if ((prev.mode ?? null) !== (live.mode ?? null)) return true
+      if ((prev.engine ?? null) !== (live.engine ?? null)) return true
+      if ((prev.error || null) !== (live.error || null)) return true
+      if (Boolean(prev.laivoxPause) !== Boolean(live.laivoxPause)) return true
+      if (Boolean(prev.uncertain) !== Boolean(live.uncertain)) return true
+      if (Object.hasOwn(prev, 'purpose') && (prev.purpose ?? null) !== (live.purpose ?? null)) return true
+      if (Object.hasOwn(prev, 'stage') && (prev.stage ?? null) !== (live.stage ?? null)) return true
+      if (Object.hasOwn(prev, 'partsOpen') && Boolean(prev.partsOpen) !== Boolean(live.partsOpen)) return true
+      if (Object.hasOwn(prev, 'aiDispatch') && Boolean(prev.aiDispatch) !== Boolean(live.aiDispatch)) return true
+      if (Object.hasOwn(prev, 'rev') && (prev.rev ?? null) !== (live.rev ?? null)) return true
+      if (Object.hasOwn(prev, 'chapter') && (prev.chapter ?? null) !== (live.chapter ?? null)) return true
+      if (Object.hasOwn(prev, 'scope') && (prev.scope ?? 'chapter') !== (live.scope ?? 'chapter')) return true
+    }
+    return false
+  }
+  if (Array.isArray(confirmedPausedJobIds) && confirmedPausedJobIds.length > 0) {
+    const confirmedSet = new Set(confirmedPausedJobIds.filter(id => typeof id === 'string' && id))
+    if (confirmedSet.size !== liveSnapshots.length) return true
+    if (liveSnapshots.some(item => !confirmedSet.has(item.id))) return true
+  }
+  return false
+}
+
+function classifyGuardRows(allRows, { unknownModeCount = 0 } = {}) {
+  const snapshots = allRows.map(snapshotPausedJobRow)
+  const activeRows = []
+  const pausedRows = []
+  const pausedSnapshots = []
+  let faultCount = 0
+  let uncertainCount = 0
+  let nonGenActiveCount = 0
+  let explicitDangerCount = 0
+  let dangerousBlockingCount = 0
+  let dangerousPausedCount = 0
+  let safeSynthPausedCount = 0
+
+  for (let i = 0; i < allRows.length; i += 1) {
+    const row = allRows[i]
+    const snap = snapshots[i]
+    const isActive = row.state === 'queued' || row.state === 'running'
+    const isPausedLike = row.state === 'paused' || row.state === 'partial'
+    if (snap.uncertain) uncertainCount += 1
+    if (isSnapshotExplicitDanger(snap)) explicitDangerCount += 1
+    if (isSnapshotDangerousBlocking(snap)) dangerousBlockingCount += 1
+    if (isActive) {
+      activeRows.push(row)
+      if ((snap.purpose ?? 'generate') !== 'generate') nonGenActiveCount += 1
+    } else if (isPausedLike) {
+      pausedRows.push(row)
+      pausedSnapshots.push(snap)
+      if (isRowFault(row)) faultCount += 1
+      if (isSnapshotSafeSynthPaused(snap)) safeSynthPausedCount += 1
+      else dangerousPausedCount += 1
+    }
+  }
+
+  const total = allRows.length
+  const pausedOnly = total > 0 && activeRows.length === 0 && pausedRows.length === total
+  const hasUncertain = uncertainCount > 0
+  const hasExplicitDanger = explicitDangerCount > 0
+  const hasDangerousBlocking = dangerousBlockingCount > 0
+  const hasDangerousPaused = dangerousPausedCount > 0
+  const safeSynthPausedOnly = pausedOnly && !hasUncertain && !hasDangerousBlocking && !hasDangerousPaused && safeSynthPausedCount === pausedRows.length
+  const cleanPausedOnly = pausedOnly && faultCount === 0 && unknownModeCount === 0 && !hasUncertain && !hasExplicitDanger && !hasDangerousBlocking && !hasDangerousPaused
+  return {
+    total,
+    activeRows,
+    pausedRows,
+    pausedSnapshots,
+    safeSynthPausedCount,
+    dangerousBlockingCount,
+    uncertainCount,
+    pausedOnly,
+    hasUncertain,
+    hasExplicitDanger,
+    hasDangerousBlocking,
+    hasDangerousPaused,
+    safeSynthPausedOnly,
+    cleanPausedOnly,
+    nonGenActive: nonGenActiveCount > 0,
+    activeCount: activeRows.length,
+  }
+}
+
+function assertIdle(book, chapter, affectedChapterIds = null, { allowCancelPaused = false, confirmedPausedJobIds = null, confirmedPausedJobs = null } = {}) {
+  const policy = parseAllowCancelPausedPolicy(allowCancelPaused)
+  const stripInternal = ({ progress: _p, created: _c, _rowid: _r, ...rest }) => rest
   if (Array.isArray(affectedChapterIds)) {
-    if (!affectedChapterIds.length) return
+    if (!affectedChapterIds.length) return { autoCancelledPausedJobIds: [], autoCancelledPausedCount: 0 }
     const marks = affectedChapterIds.map(() => '?').join(',')
     const where = `FROM jobs j JOIN chapters c ON c.id=j.chapter WHERE c.book=? AND c.id IN (${marks}) AND j.state='running'`
-    const { total } = get('SELECT count(*) total ' + where, book, ...affectedChapterIds)
-    if (total) throw fault('TASKS_BLOCK_SAVE', {
-      book, chapter: null, total, jobs: all(`SELECT j.id,j.chapter,j.state,c.title,
-        json_extract(j.spec,'$.engine') engine, json_extract(j.spec,'$.mode') mode, json_extract(j.spec,'$.purpose') purpose `
-        + where + ' ORDER BY j.created DESC,j.rowid DESC LIMIT 10', book, ...affectedChapterIds),
-    })
-    return
+    const allRows = all(`${GUARD_JOB_COLS} ${where} ORDER BY j.created DESC,j.rowid DESC`, book, ...affectedChapterIds)
+    if (allRows.length) {
+      const cls = classifyGuardRows(allRows)
+      throw fault('TASKS_BLOCK_SAVE', {
+        book, chapter: null, total: cls.total,
+        pausedOnly: false, cleanPausedOnly: false, safeSynthPausedOnly: false,
+        hasUncertain: cls.hasUncertain,
+        hasDangerousPaused: cls.hasDangerousPaused,
+        hasDangerousBlocking: cls.hasDangerousBlocking,
+        allActiveGenerate: !cls.nonGenActive && !cls.hasUncertain,
+        allGenerateOrPaused: !cls.nonGenActive && !cls.hasUncertain,
+        blockingJobs: allRows.map(blockingJobSnapshot),
+        jobs: allRows.slice(0, 10).map(stripInternal),
+      })
+    }
+    return { autoCancelledPausedJobIds: [], autoCancelledPausedCount: 0 }
   }
   const column = chapter ? 'c.id' : 'c.book'
   const scope = chapter ?? book
-  const where = `FROM jobs j JOIN chapters c ON c.id=j.chapter WHERE ${column}=? AND j.state IN ('queued','running','paused')`
-  const { total } = get('SELECT count(*) total ' + where, scope)
-  if (total) throw fault('TASKS_BLOCK_SAVE', {
-    book, chapter, total, jobs: all(`SELECT j.id,j.chapter,j.state,c.title,
-      json_extract(j.spec,'$.engine') engine, json_extract(j.spec,'$.mode') mode, json_extract(j.spec,'$.purpose') purpose `
-      + where + ' ORDER BY j.created DESC,j.rowid DESC LIMIT 10', scope),
+  const where = `FROM jobs j JOIN chapters c ON c.id=j.chapter WHERE ${column}=? AND j.state IN ('queued','running','paused','partial')`
+  const allRows = all(`${GUARD_JOB_COLS} ${where} ORDER BY j.created DESC,j.rowid DESC`, scope)
+  if (!allRows.length) return { autoCancelledPausedJobIds: [], autoCancelledPausedCount: 0 }
+  const cls = classifyGuardRows(allRows)
+  const liveSnapshots = cls.pausedSnapshots
+  const allPausedIds = liveSnapshots.map(item => item.id)
+  const scopeChanged = cls.pausedOnly && hasPausedSnapshotChanged(liveSnapshots, confirmedPausedJobIds, confirmedPausedJobs)
+  const canAutoCancel = cls.pausedOnly && !scopeChanged && !cls.hasUncertain && Boolean(
+    policy === true
+    || (policy === 'clean' && cls.cleanPausedOnly && !cls.hasExplicitDanger && !cls.hasDangerousBlocking && !cls.hasDangerousPaused)
+    || (policy === 'safe-synth' && cls.safeSynthPausedOnly && !cls.hasDangerousBlocking),
+  )
+  if (canAutoCancel) {
+    return cancelJobIdsAtomicDetailed(allPausedIds)
+  }
+  throw fault('TASKS_BLOCK_SAVE', {
+    book, chapter, total: cls.total,
+    pausedOnly: cls.pausedOnly,
+    cleanPausedOnly: cls.cleanPausedOnly,
+    safeSynthPausedOnly: cls.safeSynthPausedOnly,
+    hasUncertain: cls.hasUncertain,
+    hasDangerousPaused: cls.hasDangerousPaused,
+    hasDangerousBlocking: cls.hasDangerousBlocking,
+    scopeChanged,
+    ...(liveSnapshots.length ? { pausedJobIds: allPausedIds, pausedJobsSnapshot: liveSnapshots } : {}),
+    blockingJobs: allRows.map(blockingJobSnapshot),
+    allActiveGenerate: cls.activeCount === cls.total && !cls.nonGenActive && !cls.hasUncertain,
+    allGenerateOrPaused: !cls.nonGenActive && !cls.hasUncertain,
+    jobs: allRows.slice(0, 10).map(stripInternal),
   })
 }
 
-function cancelVoicePausedJobs(affectedChapterIds) {
-  if (!Array.isArray(affectedChapterIds) || !affectedChapterIds.length) return 0
-  const marks = affectedChapterIds.map(() => '?').join(',')
-  return run(
-    `UPDATE jobs SET state='cancelled'
-     WHERE chapter IN (${marks})
-       AND state IN ('paused','partial')
-       AND json_extract(progress,'$.error') IN ('LAIVOX_VOICE_CHANGED','LAIVOX_VOICE_UNAVAILABLE')`,
-    ...affectedChapterIds,
-  ).changes
+function cancelJobIdsAtomicDetailed(jobIds) {
+  const unique = [...new Set((Array.isArray(jobIds) ? jobIds : []).filter(id => typeof id === 'string' && id))]
+  if (!unique.length) return { autoCancelledPausedJobIds: [], autoCancelledPausedCount: 0 }
+  const cancelledIds = []
+  for (let i = 0; i < unique.length; i += 200) {
+    const chunk = unique.slice(i, i + 200)
+    const marks = chunk.map(() => '?').join(',')
+    const rows = all(
+      `UPDATE jobs SET state='cancelled' WHERE id IN (${marks}) AND state IN ('paused','partial') RETURNING id`,
+      ...chunk,
+    )
+    for (const r of rows) if (r?.id) cancelledIds.push(r.id)
+  }
+  return { autoCancelledPausedJobIds: cancelledIds, autoCancelledPausedCount: cancelledIds.length }
 }
 
-function guardAffectedRoleTasks(book, affectedChapterIds, { allowCancelPaused = false } = {}) {
-  if (!Array.isArray(affectedChapterIds) || !affectedChapterIds.length) return
-  const marks = affectedChapterIds.map(() => '?').join(',')
-  const activeRows = all(`SELECT j.id,j.chapter,j.state,c.title,
-    json_extract(j.spec,'$.engine') engine, json_extract(j.spec,'$.mode') mode, json_extract(j.spec,'$.purpose') purpose
-    FROM jobs j JOIN chapters c ON c.id=j.chapter
-    WHERE c.book=? AND c.id IN (${marks}) AND j.state IN ('running','queued')
-    ORDER BY j.created DESC,j.rowid DESC LIMIT 10`, book, ...affectedChapterIds)
-  if (activeRows.length) {
-    throw fault('TASKS_BLOCK_SAVE', { book, chapter: null, total: activeRows.length, pausedOnly: false, jobs: activeRows })
+function cancelJobIdsAtomic(jobIds) {
+  return cancelJobIdsAtomicDetailed(jobIds).autoCancelledPausedCount
+}
+
+function cancelVoicePausedJobs(affectedChapterIds, { book = null, mode = null, excludeCastOnly = true, changedRoles = null } = {}) {
+  if (!Array.isArray(affectedChapterIds) || !affectedChapterIds.length) return 0
+  const ids = [...new Set(affectedChapterIds.filter(id => typeof id === 'string' && id))]
+  if (!ids.length) return 0
+  const marks = ids.map(() => '?').join(',')
+  const bookClause = typeof book === 'string' && book ? 'AND c.book=?' : ''
+  const bookArgs = typeof book === 'string' && book ? [book] : []
+  const modeClause = mode === 'reading' || mode === 'multi' ? "AND json_extract(j.spec,'$.mode')=?" : ''
+  const modeArgs = mode === 'reading' || mode === 'multi' ? [mode] : []
+  const purposeClause = excludeCastOnly ? "AND coalesce(json_extract(j.spec,'$.purpose'),'generate') != 'cast'" : ''
+  const rows = all(
+    `SELECT j.id, j.progress, json_extract(j.spec,'$.mode') mode, json_extract(j.spec,'$.engine') engine
+     FROM jobs j JOIN chapters c ON c.id=j.chapter
+     WHERE c.id IN (${marks}) ${bookClause} ${modeClause} ${purposeClause}
+       AND j.state IN ('paused','partial')
+       AND json_extract(j.progress,'$.error') IN ('LAIVOX_VOICE_CHANGED','LAIVOX_VOICE_UNAVAILABLE')`,
+    ...ids, ...bookArgs, ...modeArgs,
+  )
+  const matched = rows
+    .filter(row => jobMatchesChangedScope(row, { mode, changedRoles }).affected)
+    .map(row => row.id)
+  return cancelJobIdsAtomic(matched)
+}
+
+function guardAffectedTaskGroups(
+  book,
+  groups,
+  { allowCancelPaused = false, selfChapterId = null, confirmedPausedJobIds = null, confirmedPausedJobs = null } = {},
+) {
+  const policy = parseAllowCancelPausedPolicy(allowCancelPaused)
+  const validGroups = (Array.isArray(groups) ? groups : [])
+    .map(g => ({
+      chapterIds: [...new Set((Array.isArray(g?.chapterIds) ? g.chapterIds : []).filter(id => typeof id === 'string' && id))],
+      mode: g?.mode === 'reading' || g?.mode === 'multi' ? g.mode : null,
+      excludeCastOnly: g?.excludeCastOnly === true,
+      changedRoles: g?.changedRoles instanceof Set && g.changedRoles.size ? g.changedRoles : null,
+      preservedEnginesByRole: g?.preservedEnginesByRole instanceof Map && g.preservedEnginesByRole.size ? g.preservedEnginesByRole : null,
+      changedReadingEngines: g?.changedReadingEngines instanceof Set && g.changedReadingEngines.size ? g.changedReadingEngines : null,
+    }))
+    .filter(g => g.chapterIds.length > 0)
+  if (!validGroups.length) return { autoCancelledPausedJobIds: [], autoCancelledPausedCount: 0 }
+
+  const activeById = new Map()
+  const pausedById = new Map()
+  let unknownModeCount = 0
+
+  for (const g of validGroups) {
+    const marks = g.chapterIds.map(() => '?').join(',')
+    const modeFilter = g.mode
+      ? "AND (json_extract(j.spec,'$.mode')=? OR json_extract(j.spec,'$.mode') IS NULL)"
+      : ''
+    const modeArgs = g.mode ? [g.mode] : []
+    const purposeFilter = g.excludeCastOnly ? "AND coalesce(json_extract(j.spec,'$.purpose'),'generate') != 'cast'" : ''
+
+    const activeRows = all(
+      `${GUARD_JOB_COLS} FROM jobs j JOIN chapters c ON c.id=j.chapter
+       WHERE c.book=? AND c.id IN (${marks}) AND j.state IN ('running','queued') ${modeFilter} ${purposeFilter}
+       ORDER BY j.created DESC,j.rowid DESC`,
+      book, ...g.chapterIds, ...modeArgs,
+    )
+    for (const row of activeRows) {
+      const match = jobMatchesChangedScope(row, g)
+      if (!match.affected) continue
+      if (!activeById.has(row.id)) activeById.set(row.id, row)
+    }
+
+    const pausedRows = all(
+      `${GUARD_JOB_COLS} FROM jobs j JOIN chapters c ON c.id=j.chapter
+       WHERE c.book=? AND c.id IN (${marks}) ${modeFilter} ${purposeFilter}
+         AND j.state IN ('paused','partial')
+       ORDER BY j.created DESC,j.rowid DESC`,
+      book, ...g.chapterIds, ...modeArgs,
+    )
+    for (const row of pausedRows) {
+      const match = jobMatchesChangedScope(row, g)
+      if (!match.affected) continue
+      if (match.unknownMode) unknownModeCount += 1
+      if (!pausedById.has(row.id)) pausedById.set(row.id, row)
+    }
   }
-  const pausedRows = all(`SELECT j.id,j.chapter,j.state,c.title,
-    json_extract(j.spec,'$.engine') engine, json_extract(j.spec,'$.mode') mode, json_extract(j.spec,'$.purpose') purpose
-    FROM jobs j JOIN chapters c ON c.id=j.chapter
-    WHERE c.book=? AND c.id IN (${marks})
-      AND (
-        j.state = 'paused'
-        OR (j.state = 'partial' AND json_extract(j.progress,'$.error') IN ('LAIVOX_VOICE_CHANGED','LAIVOX_VOICE_UNAVAILABLE'))
-      )
-    ORDER BY j.created DESC,j.rowid DESC LIMIT 10`, book, ...affectedChapterIds)
-  if (pausedRows.length && !allowCancelPaused) {
-    throw fault('TASKS_BLOCK_SAVE', { book, chapter: null, total: pausedRows.length, pausedOnly: true, jobs: pausedRows })
+
+  const sortDesc = (a, b) => (b.created - a.created) || (b._rowid - a._rowid)
+  const stripInternal = ({ progress: _p, created: _c, _rowid: _r, ...rest }) => rest
+
+  if (activeById.size > 0) {
+    const blockers = [...activeById.values(), ...pausedById.values()].sort(sortDesc)
+    const cls = classifyGuardRows(blockers, { unknownModeCount })
+    const pausedJobsSnapshot = cls.pausedSnapshots
+    const selfHit = selfChapterId ? blockers.filter(r => r.chapter === selfChapterId).length : 0
+    throw fault('TASKS_BLOCK_SAVE', {
+      book, chapter: null, total: blockers.length,
+      pausedOnly: false, cleanPausedOnly: false, safeSynthPausedOnly: false,
+      allRoleDeferrable: !cls.hasDangerousBlocking,
+      blocksSelfChapter: selfHit > 0,
+      hasUncertain: cls.hasUncertain,
+      hasDangerousPaused: cls.hasDangerousPaused,
+      hasDangerousBlocking: cls.hasDangerousBlocking,
+      ...(pausedJobsSnapshot.length ? { pausedJobsSnapshot, pausedJobIds: pausedJobsSnapshot.map(j => j.id) } : {}),
+      blockingJobs: blockers.map(blockingJobSnapshot),
+      jobs: blockers.slice(0, 10).map(stripInternal),
+    })
   }
-  if (pausedRows.length && allowCancelPaused) {
-    cancelVoicePausedJobs(affectedChapterIds)
-    run(`UPDATE jobs SET state='cancelled' WHERE chapter IN (${marks}) AND state='paused'`, ...affectedChapterIds)
+
+  if (pausedById.size === 0) return { autoCancelledPausedJobIds: [], autoCancelledPausedCount: 0 }
+
+  const allPaused = [...pausedById.values()].sort(sortDesc)
+  const cls = classifyGuardRows(allPaused, { unknownModeCount })
+  const liveSnapshots = cls.pausedSnapshots
+  const allPausedIds = liveSnapshots.map(item => item.id)
+  const selfHit = selfChapterId ? allPaused.filter(r => r.chapter === selfChapterId).length : 0
+  const scopeChanged = hasPausedSnapshotChanged(liveSnapshots, confirmedPausedJobIds, confirmedPausedJobs)
+  const canAutoCancel = !scopeChanged && !cls.hasUncertain && Boolean(
+    policy === true
+    || (policy === 'clean' && cls.cleanPausedOnly && !cls.hasExplicitDanger && !cls.hasDangerousBlocking && !cls.hasDangerousPaused)
+    || (policy === 'safe-synth' && cls.safeSynthPausedOnly && !cls.hasDangerousBlocking),
+  )
+
+  if (!canAutoCancel) {
+    throw fault('TASKS_BLOCK_SAVE', {
+      book, chapter: null, total: allPaused.length,
+      pausedOnly: true,
+      cleanPausedOnly: cls.cleanPausedOnly,
+      safeSynthPausedOnly: cls.safeSynthPausedOnly,
+      allRoleDeferrable: !cls.hasDangerousBlocking,
+      blocksSelfChapter: selfHit > 0,
+      hasUncertain: cls.hasUncertain,
+      hasDangerousPaused: cls.hasDangerousPaused,
+      hasDangerousBlocking: cls.hasDangerousBlocking,
+      scopeChanged,
+      pausedJobIds: allPausedIds,
+      pausedJobsSnapshot: liveSnapshots,
+      blockingJobs: allPaused.map(blockingJobSnapshot),
+      jobs: allPaused.slice(0, 10).map(stripInternal),
+    })
   }
+  return cancelJobIdsAtomicDetailed(allPausedIds)
+}
+
+function guardAffectedRoleTasks(
+  book,
+  affectedChapterIds,
+  { allowCancelPaused = false, mode = null, selfChapterId = null, excludeCastOnly = false, confirmedPausedJobIds = null, confirmedPausedJobs = null, changedRoles = null, preservedEnginesByRole = null, changedReadingEngines = null } = {},
+) {
+  return guardAffectedTaskGroups(
+    book,
+    [{ chapterIds: affectedChapterIds, mode, excludeCastOnly, changedRoles, preservedEnginesByRole, changedReadingEngines }],
+    { allowCancelPaused, selfChapterId, confirmedPausedJobIds, confirmedPausedJobs },
+  )
 }
 
 function activeJobsForBook(book) {
@@ -619,14 +1344,14 @@ function setVoiceRule({ book, rule, baseRolesRev } = {}) {
   run('UPDATE books SET voice_rule=?,roles_rev=roles_rev+1 WHERE id=?', rule, book)
   // Same book-wide revision as a gender or age change, so existing audio reads as
   // out of date. Chapters whose voices did not move still reuse their audio.
-  run('UPDATE chapters SET rev=rev+1 WHERE book=?', book)
+  invalidateDesiredAudio({ book, modes: ['reading', 'multi'], bumpChapterRev: true })
   return { voiceRule: rule, rolesRev: row.roles_rev + 1 }
 }
 
 function setBookPreferences({ book, defaultEngine, editorialProvider } = {}) {
   if (typeof book !== 'string' || !book.trim()) throw fault('INVALID_INPUT')
   const bookId = book.trim()
-  const row = get('SELECT id, default_engine, editorial_provider FROM books WHERE id=?', bookId)
+  const row = get('SELECT id, default_engine, editorial_provider, reading_voices FROM books WHERE id=?', bookId)
   if (!row) throw fault('BOOK_NOT_FOUND')
   let nextEngine = row.default_engine ?? null
   if (defaultEngine !== undefined) {
@@ -642,7 +1367,12 @@ function setBookPreferences({ book, defaultEngine, editorialProvider } = {}) {
   }
   run('UPDATE books SET default_engine=?, editorial_provider=? WHERE id=?', nextEngine, nextEditorial, bookId)
   if ((row.default_engine ?? null) !== nextEngine) {
-    run('UPDATE chapters SET voice_dirty=1 WHERE book=? AND EXISTS(SELECT 1 FROM audio WHERE chapter=chapters.id)', bookId)
+    const hasReadingOverride = Boolean(sanitizeReadingVoices(parse(row.reading_voices))?.override?.engine)
+    invalidateDesiredAudio({
+      book: bookId,
+      modes: hasReadingOverride ? ['multi'] : ['reading', 'multi'],
+      targetEngine: nextEngine,
+    })
   }
   return { book: bookId, defaultEngine: nextEngine, editorialProvider: nextEditorial }
 }
@@ -663,47 +1393,713 @@ function partKeys(progress) {
   return keys
 }
 
+function localLaivoxRevisions() {
+  const rows = all("SELECT value FROM audit_meta WHERE name LIKE 'laivox_voice_revisions:%'")
+  const merged = {}
+  for (const row of rows) {
+    const parsed = parse(row?.value)
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) continue
+    for (const [id, rev] of Object.entries(parsed)) {
+      if (typeof id === 'string' && id && typeof rev === 'string' && rev) merged[id] = rev
+    }
+  }
+  return merged
+}
+
 function findCachedModeJobs(chapterId) {
-  const ch = get('SELECT id,book,rev,text,editorial FROM chapters WHERE id=?', chapterId)
+  const ch = get(`SELECT c.id,c.book,c.rev,c.text,c.editorial,c.playback,b.reading_voices AS readingVoices
+    FROM chapters c JOIN books b ON b.id=c.book WHERE c.id=?`, chapterId)
   if (!ch) return { reading: null, multi: null }
+  const clearedAt = resolveAudioClearedAt(parse(ch.playback))
+  const clearGuard = clearedAt > 0 ? 'AND j.created > ? AND coalesce(j.completed_at, j.created) > ?' : ''
+  const clearArgs = clearedAt > 0 ? [clearedAt, clearedAt] : []
   const editorial = parse(ch.editorial)
-  const narratorRole = get("SELECT id,name,gender,voices FROM roles WHERE book=? AND id='narrator'", ch.book)
-  if (narratorRole) narratorRole.voices = parse(narratorRole.voices)
+  const readingVoices = sanitizeReadingVoices(parse(ch.readingVoices))
+  const readingRole = { id: narrator.id, name: narrator.name, gender: '', voices: readingVoices }
   const currentSettings = settings().values
+  const localRevs = localLaivoxRevisions()
+  const multiBaselineWhere = buildCompleteBaselineWhere('j', { chapterExpr: '?', modeExpr: "'multi'" })
   const multiRow = get(
     `SELECT j.id,j.rev,j.spec,j.progress FROM jobs j
-     WHERE ${completeAudioJobWhere} AND j.state='completed'
-       AND j.rev=? AND json_extract(j.spec,'$.mode')='multi'
+     WHERE ${multiBaselineWhere}
+       AND j.rev=? ${clearGuard}
      ORDER BY ${completeJobOrder} LIMIT 1`,
-    chapterId, ch.rev,
+    chapterId, ch.rev, ...clearArgs,
   )
   const multiSpec = multiRow ? parse(multiRow.spec) : null
-  const multi = multiRow ? { jobId: multiRow.id, engine: multiSpec?.engine ?? null, rev: multiRow.rev } : null
+  const multi = multiRow ? { jobId: multiRow.id, engine: multiSpec?.engine ?? null, rev: multiRow.rev, redoSalt: multiSpec?.redoSalt ?? null } : null
 
+  const readingBaselineWhere = buildCompleteBaselineWhere('j', { chapterExpr: '?', modeExpr: "'reading'" })
   const readingCandidates = all(
     `SELECT j.id,j.rev,j.spec,j.progress FROM jobs j
-     WHERE ${completeAudioJobWhere} AND j.state='completed'
-       AND json_extract(j.spec,'$.mode')='reading'
+     WHERE ${readingBaselineWhere} ${clearGuard}
      ORDER BY CASE WHEN j.rev=? THEN 0 ELSE 1 END, ${completeJobOrder} LIMIT 8`,
-    chapterId, ch.rev,
+    chapterId, ...clearArgs, ch.rev,
   )
   let reading = null
   for (const row of readingCandidates) {
     const sp = parse(row.spec)
     if (!sp) continue
+    const eng = sp.engine || 'edge'
+    const ov = readingVoices.override
+    const leg = typeof readingVoices[eng] === 'string' ? readingVoices[eng].trim() : ''
+    const bound = readAutoBinding(readingVoices, eng)
+    const effectiveEngine = ov?.engine || (leg ? eng : bound?.engine || eng)
+    const effectiveVoiceId = ov?.voiceId || leg || bound?.voiceId
+      || (effectiveEngine === 'laivox' ? (currentSettings?.laivoxNarratorDefault?.voiceId ?? 'narrator_female') : '')
+    const needsRevision = effectiveEngine === 'laivox'
+    const voiceRevision = needsRevision && effectiveVoiceId ? (localRevs[effectiveVoiceId] ?? null) : null
     const expectedKey = computeReadingCacheKey(
       ch.text,
       editorial?.removed ?? [],
-      narratorVoiceFingerprint(sp.engine, narratorRole, currentSettings, null),
+      narratorVoiceFingerprint(sp.engine, readingRole, currentSettings, null, voiceRevision ? { voiceRevision } : {}),
+      sp.redoSalt ?? null,
     )
     const storedKey = typeof sp.readingKey === 'string' && sp.readingKey ? sp.readingKey : null
     const matches = storedKey ? storedKey === expectedKey : row.rev === ch.rev
     if (matches) {
-      reading = { jobId: row.id, engine: sp.engine ?? null, rev: row.rev }
+      reading = { jobId: row.id, engine: sp.engine ?? null, rev: row.rev, redoSalt: sp.redoSalt ?? null }
       break
     }
   }
   return { reading, multi }
+}
+
+function listCompleteAudioJobs({ chapter, limit = 5 } = {}) {
+  if (typeof chapter !== 'string' || !chapter) throw fault('INVALID_INPUT')
+  const max = Number.isSafeInteger(limit) && limit > 0 ? Math.min(20, limit) : 5
+  const row = get('SELECT playback FROM chapters WHERE id=?', chapter)
+  if (!row) return []
+  const clearedAt = resolveAudioClearedAt(parse(row.playback))
+  return all(
+    `SELECT j.* FROM jobs j
+     WHERE j.chapter=? AND json_extract(j.spec,'$.purpose')='generate'
+       AND coalesce(json_extract(j.spec,'$.retake'), 0) = 0
+       AND j.state<>'cancelled' AND json_extract(j.progress,'$.partsOpen') IS NOT 1
+       AND json_array_length(j.progress,'$.parts')>0
+       AND NOT EXISTS (SELECT 1 FROM json_each(j.progress,'$.parts') p
+         WHERE NOT EXISTS (SELECT 1 FROM audio a WHERE a.chapter=j.chapter AND a.key=json_extract(p.value,'$.key')))
+       ${clearedAt > 0 ? 'AND j.created > ? AND coalesce(j.completed_at, j.created) > ?' : ''}
+     ORDER BY ${completeJobOrder} LIMIT ?`,
+    ...(clearedAt > 0 ? [chapter, clearedAt, clearedAt, max] : [chapter, max]),
+  )
+}
+
+function resolveBookmarkStart(prevBookmark, chapterId) {
+  if (!prevBookmark || typeof prevBookmark !== 'object') return null
+  if (Number.isSafeInteger(prevBookmark.start) && prevBookmark.start >= 0) return prevBookmark.start
+  if (typeof prevBookmark.job === 'string' && prevBookmark.job && Number.isSafeInteger(prevBookmark.n) && prevBookmark.n >= 0) {
+    const jobRow = get('SELECT progress FROM jobs WHERE id=? AND chapter=?', prevBookmark.job, chapterId)
+    const parts = parse(jobRow?.progress)?.parts
+    const start = parts?.[prevBookmark.n]?.start
+    if (Number.isSafeInteger(start) && start >= 0) return start
+  }
+  return null
+}
+
+const SAFE_PLAYBACK_MUTABLE_KEYS = new Set(['n', 'offset', 'at', 'start', 'bookmark', 'rate', 'volume'])
+
+function inspectChapterAudioScope({ chapter } = {}) {
+  if (typeof chapter !== 'string' || !chapter) throw fault('INVALID_INPUT')
+  const row = get('SELECT id, book, rev, playback, playback_rev AS playbackRev FROM chapters WHERE id=?', chapter)
+  if (!row) throw fault('CHAPTER_NOT_FOUND')
+  const playback = parse(row.playback) ?? null
+  const audioClearedAt = resolveAudioClearedAt(playback)
+  const audioKeyRows = all('SELECT key FROM audio WHERE chapter=? ORDER BY key ASC', chapter)
+  const audioKeys = audioKeyRows.map(item => item.key)
+  const takeCount = get('SELECT count(*) total FROM audio_takes WHERE chapter=?', chapter)?.total ?? 0
+  const completeJobs = listCompleteAudioJobs({ chapter, limit: 20 })
+  const completeJobIds = completeJobs.map(item => item.id).sort()
+  const modes = [...new Set(completeJobs.map(item => parse(item.spec)?.mode).filter(m => m === 'reading' || m === 'multi'))].sort()
+  const hasOldAudio = audioKeys.length > 0 || takeCount > 0
+  const scopeDigest = createHash('sha256')
+    .update(json({ audioKeys, takeCount, audioClearedAt, completeJobIds }))
+    .digest('hex')
+  return {
+    chapter,
+    book: row.book,
+    rev: row.rev,
+    hasOldAudio,
+    audioCount: audioKeys.length,
+    takeCount,
+    audioClearedAt,
+    modes,
+    completeJobIds,
+    scopeDigest,
+    playbackRev: row.playbackRev,
+    playback,
+  }
+}
+
+function inspectChapterGuardBlocking({ chapter } = {}) {
+  if (typeof chapter !== 'string' || !chapter) throw fault('INVALID_INPUT')
+  const row = get('SELECT id, book FROM chapters WHERE id=?', chapter)
+  if (!row) throw fault('CHAPTER_NOT_FOUND')
+  const rows = all(`${GUARD_JOB_COLS} FROM jobs j JOIN chapters c ON c.id=j.chapter
+    WHERE j.chapter=? AND j.state IN ('queued','running','paused','partial')
+    ORDER BY j.created DESC, j.rowid DESC`, chapter)
+  const classified = classifyGuardRows(rows)
+  return {
+    book: row.book,
+    chapter,
+    total: rows.length,
+    activeCount: classified.activeRows.length,
+    pausedCount: classified.pausedRows.length,
+    safeSynthPausedCount: classified.safeSynthPausedCount,
+    dangerousBlockingCount: classified.dangerousBlockingCount,
+    uncertainCount: classified.uncertainCount,
+    pausedOnly: classified.pausedOnly,
+    cleanPausedOnly: classified.cleanPausedOnly,
+    safeSynthPausedOnly: classified.safeSynthPausedOnly,
+    hasUncertain: classified.hasUncertain,
+    hasDangerousPaused: classified.hasDangerousPaused,
+    hasDangerousBlocking: classified.hasDangerousBlocking,
+    ...(classified.pausedSnapshots.length ? {
+      pausedJobIds: classified.pausedSnapshots.map(item => item.id),
+      pausedJobsSnapshot: classified.pausedSnapshots,
+    } : {}),
+    blockingJobs: rows.map(blockingJobSnapshot),
+    jobs: rows.map(item => ({
+      ...snapshotPausedJobRow(item),
+      title: item.title ?? '',
+    })),
+  }
+}
+
+function assertReplacementPlaybackCompatible(expectedPlayback, livePlayback, expectedPlaybackRev, livePlaybackRev) {
+  if (!Number.isSafeInteger(expectedPlaybackRev) || expectedPlaybackRev < 0) {
+    throw fault('PLAYBACK_CONFLICT', { playbackRev: livePlaybackRev })
+  }
+  if (livePlaybackRev === expectedPlaybackRev) return
+  if (expectedPlayback === undefined) {
+    throw fault('PLAYBACK_CONFLICT', { playbackRev: livePlaybackRev })
+  }
+  const prev = expectedPlayback && typeof expectedPlayback === 'object' && !Array.isArray(expectedPlayback) ? expectedPlayback : {}
+  const live = livePlayback && typeof livePlayback === 'object' && !Array.isArray(livePlayback) ? livePlayback : {}
+  const allKeys = new Set([...Object.keys(prev), ...Object.keys(live)])
+  for (const key of allKeys) {
+    if (SAFE_PLAYBACK_MUTABLE_KEYS.has(key)) continue
+    const prevVal = Object.hasOwn(prev, key) ? prev[key] : undefined
+    const liveVal = Object.hasOwn(live, key) ? live[key] : undefined
+    if (json(prevVal ?? null) !== json(liveVal ?? null)) {
+      throw fault('PLAYBACK_CONFLICT', { playbackRev: livePlaybackRev, changedKey: key })
+    }
+  }
+  if (resolveAudioClearedAt(prev) !== resolveAudioClearedAt(live)) {
+    throw fault('PLAYBACK_CONFLICT', { playbackRev: livePlaybackRev, changedKey: 'audioClearedAt' })
+  }
+  const prevJob = typeof prev.job === 'string' && prev.job ? prev.job : null
+  const liveJob = typeof live.job === 'string' && live.job ? live.job : null
+  if (prevJob !== liveJob) {
+    throw fault('PLAYBACK_CONFLICT', { playbackRev: livePlaybackRev, changedKey: 'job' })
+  }
+  if (live.bookmark && typeof live.bookmark === 'object' && typeof live.bookmark.job === 'string' && live.bookmark.job) {
+    if (prevJob && live.bookmark.job !== prevJob) {
+      throw fault('PLAYBACK_CONFLICT', { playbackRev: livePlaybackRev, changedKey: 'bookmark.job' })
+    }
+  }
+}
+
+function replaceChapterAudio({
+  chapter,
+  base = null,
+  candidate = null,
+  oldAudioAuthorization = null,
+  job = null,
+  rolePatches = null,
+  expectedConfigDigest = null,
+  expectedFinalRolesDigest = null,
+  usedRoleIds = null,
+  allowCancelPaused = 'safe-synth',
+  confirmedPausedJobIds = null,
+  confirmedPausedJobs = null,
+  bookmarkStartOverride = undefined,
+} = {}) {
+  if (typeof chapter !== 'string' || !chapter || !base || typeof base !== 'object' || !job || typeof job !== 'object') {
+    throw fault('INVALID_INPUT')
+  }
+  if (typeof job.id !== 'string' || !job.id || !job.spec || typeof job.spec !== 'object' || Array.isArray(job.spec)) {
+    throw fault('INVALID_INPUT')
+  }
+  const policy = parseAllowCancelPausedPolicy(allowCancelPaused)
+  const current = get('SELECT c.*, b.roles_rev AS rolesRev, b.default_engine AS bookDefaultEngine FROM chapters c JOIN books b ON b.id=c.book WHERE c.id=?', chapter)
+  if (!current) throw fault('CHAPTER_NOT_FOUND')
+  const currentEditorial = parse(current.editorial)
+  const currentEditorialResultJob = currentEditorial?.resultJob ?? null
+  if (
+    current.rev !== base.rev
+    || current.rolesRev !== base.rolesRev
+    || (Object.hasOwn(base, 'editorialResultJob') && currentEditorialResultJob !== (base.editorialResultJob ?? null))
+  ) {
+    throw fault('VERSION_CONFLICT', {
+      id: chapter,
+      rev: current.rev,
+      rolesRev: current.rolesRev,
+      editorialResultJob: currentEditorialResultJob,
+    })
+  }
+
+  const livePlayback = parse(current.playback) ?? {}
+  assertReplacementPlaybackCompatible(base.playbackSnapshot, livePlayback, base.playbackRev, current.playback_rev)
+
+  const liveAudioScope = inspectChapterAudioScope({ chapter })
+  if (!oldAudioAuthorization || typeof oldAudioAuthorization !== 'object') {
+    throw fault('INVALID_INPUT')
+  }
+  if (liveAudioScope.hasOldAudio && oldAudioAuthorization.confirmed !== true) {
+    throw fault('CONFIRMATION_REQUIRED', { oldAudioSnapshot: liveAudioScope })
+  }
+  if (
+    typeof oldAudioAuthorization.scopeDigest !== 'string'
+    || !Number.isSafeInteger(oldAudioAuthorization.audioClearedAt)
+    || Boolean(oldAudioAuthorization.hasOldAudio) !== liveAudioScope.hasOldAudio
+    || oldAudioAuthorization.scopeDigest !== liveAudioScope.scopeDigest
+    || oldAudioAuthorization.audioClearedAt !== liveAudioScope.audioClearedAt
+  ) {
+    throw fault('PLAN_SIGNATURE_MISMATCH', { latestOldAudio: liveAudioScope })
+  }
+
+  // 在任何写库或取消任务前，先行校验候选、无 revision 配置摘要，并纯内存计算全部角色变动与跨章受影响范围
+  let cand = null
+  let candEditorial = null
+  let effectivePreset = null
+  let presetRow = null
+  let presetObj = null
+  let roleOpsProjected = null
+  let presetProjected = null
+  const currentBookRoles = all('SELECT id,name,gender,age,voices,meta FROM roles WHERE book=? ORDER BY rowid', current.book)
+    .map(r => ({ ...r, voices: parse(r.voices) ?? {}, meta: parse(r.meta) }))
+
+  if (candidate && typeof candidate === 'object') {
+    const candidateVersionId = typeof candidate.versionId === 'string' ? candidate.versionId : ''
+    if (!candidateVersionId) throw fault('INVALID_INPUT')
+    cand = get("SELECT * FROM chapter_script_versions WHERE chapter=? AND slot='candidate'", chapter)
+    if (!cand) throw fault('CANDIDATE_NOT_FOUND')
+    if (cand.version_id !== candidateVersionId) {
+      throw fault('CANDIDATE_REPLACED', { currentVersionId: cand.version_id })
+    }
+    if (hashTextSha256(current.text) !== cand.text_sha256) {
+      throw fault('CANDIDATE_STALE')
+    }
+    const forceOverwriteEdits = candidate.forceOverwriteEdits === true
+    const currentEditorialSig = candidate.currentEditorialSig ?? null
+    if (!forceOverwriteEdits && cand.base_editorial_sig && currentEditorialSig !== null && cand.base_editorial_sig !== currentEditorialSig) {
+      throw fault('CANDIDATE_BASE_MODIFIED', { candidateVersionId: cand.version_id })
+    }
+    candEditorial = parse(cand.editorial_json)
+    effectivePreset = candidate.presetId || candEditorial?._pendingPresetId || null
+    const roleOps = parse(cand.role_ops_json) ?? []
+    roleOpsProjected = projectCandidateRoleOps({
+      bookRoles: currentBookRoles,
+      roleOps,
+      editorial: candEditorial,
+      narrator,
+    })
+    if (effectivePreset && typeof effectivePreset === 'string' && effectivePreset.trim()) {
+      presetRow = get('SELECT * FROM presets WHERE id=?', effectivePreset.trim())
+      if (presetRow) {
+        presetObj = presetProjection(presetRow)
+        const effectiveDefaultEngine = current.bookDefaultEngine ?? settings().values?.engine ?? presetObj.defaultEngine ?? 'edge'
+        presetProjected = projectPresetVoiceMap({
+          roles: roleOpsProjected.roles,
+          voiceMap: presetObj.voiceMap,
+          overwriteVoices: false,
+          defaultEngine: effectiveDefaultEngine,
+          narrator,
+        })
+      }
+    }
+  }
+
+  if (typeof expectedConfigDigest === 'string' && expectedConfigDigest) {
+    const liveSettings = settings()?.values ?? {}
+    const liveLexicon = listEffectiveLexicon({ book: current.book }) ?? []
+    const liveConfigDigest = computeReplacementConfigDigest({
+      presetId: presetObj?.id ?? (typeof effectivePreset === 'string' && effectivePreset.trim() ? effectivePreset.trim() : null),
+      presetVoiceMap: presetObj?.voiceMap ?? null,
+      trimSilence: Boolean(liveSettings?.audioDsp?.trimSilence),
+      lexiconRules: liveLexicon,
+    })
+    if (liveConfigDigest !== expectedConfigDigest) {
+      throw fault('PLAN_SIGNATURE_MISMATCH', { reason: 'config_changed' })
+    }
+  }
+
+  const normalizedPatches = Array.isArray(rolePatches)
+    ? rolePatches.filter(p => p && typeof p.id === 'string' && p.id)
+    : []
+
+  // 汇总所有角色变化（候选 roleOps + preset + 服务端 rolePatches）对其他章节的影响，确保单次聚合任务守卫
+  const rolesBeforeById = new Map(currentBookRoles.map(r => [r.id, r]))
+  const rolesAfterPresetById = new Map(((presetProjected?.roles ?? roleOpsProjected?.roles) ?? currentBookRoles).map(r => [r.id, r]))
+  let otherBookWide = false
+  const otherChangedRoles = new Set()
+  const otherPreservedEnginesByRole = new Map()
+  const notePreserved = (rid, eng) => {
+    if (!rid || !eng) return
+    let set = otherPreservedEnginesByRole.get(rid)
+    if (!set) {
+      set = new Set()
+      otherPreservedEnginesByRole.set(rid, set)
+    }
+    set.add(eng)
+  }
+
+  if (roleOpsProjected) {
+    for (const upd of roleOpsProjected.roleUpdates) {
+      const prev = rolesBeforeById.get(upd.id)
+      if (prev && (prev.gender !== upd.gender || prev.age !== upd.age)) {
+        const hasFixedVoice = Boolean(prev.voices?.override?.voiceId)
+          || Boolean(prev.voices?.autoBindings && Object.keys(prev.voices.autoBindings).length > 0)
+        if (!hasFixedVoice) otherChangedRoles.add(upd.id)
+      }
+    }
+  }
+  if (presetProjected && presetProjected.appliedVoices > 0) {
+    if (presetProjected.touchedNarrator) otherBookWide = true
+    for (const rid of presetProjected.touchedRoleIds) otherChangedRoles.add(rid)
+  }
+  for (const patch of normalizedPatches) {
+    const baseRole = rolesAfterPresetById.get(patch.id) ?? (patch.id === narrator.id ? narrator : null)
+    if (!baseRole) throw fault('VERSION_CONFLICT')
+    if (baseRole.voices?.locked === true && patch.voices && Object.keys(patch.voices).length > 0) {
+      throw fault('VERSION_CONFLICT')
+    }
+    const prevVoices = baseRole.voices ?? {}
+    const nextVoices = { ...prevVoices }
+    for (const [k, v] of Object.entries(patch.voices ?? {})) {
+      if (k === 'autoBindings') {
+        if (v === null) delete nextVoices.autoBindings
+        else if (v && typeof v === 'object' && !Array.isArray(v)) {
+          const nextMap = { ...(sanitizeAutoBindings(nextVoices.autoBindings) ?? {}) }
+          for (const [ctxEng, entry] of Object.entries(v)) {
+            if (entry === null) delete nextMap[ctxEng]
+            else {
+              const cleaned = sanitizeAutoBindings({ [ctxEng]: entry })
+              if (cleaned?.[ctxEng]) nextMap[ctxEng] = cleaned[ctxEng]
+            }
+          }
+          if (Object.keys(nextMap).length) nextVoices.autoBindings = nextMap
+          else delete nextVoices.autoBindings
+        }
+      } else if (v) {
+        nextVoices[k] = v
+      } else {
+        delete nextVoices[k]
+      }
+    }
+    const stripLock = v => {
+      if (!v || typeof v !== 'object') return {}
+      const { locked: _l, ...rest } = v
+      return rest
+    }
+    if (json(stripLock(nextVoices)) !== json(stripLock(prevVoices))) {
+      if (patch.id === narrator.id) {
+        otherBookWide = true
+      } else {
+        otherChangedRoles.add(patch.id)
+      }
+      const beforeOv = prevVoices.override
+      const nextOv = nextVoices.override
+      if (
+        !beforeOv
+        && nextOv?.engine
+        && nextOv?.voiceId
+        && typeof prevVoices[nextOv.engine] === 'string'
+        && prevVoices[nextOv.engine] === nextOv.voiceId
+        && !nextVoices[nextOv.engine]
+      ) {
+        notePreserved(patch.id, nextOv.engine)
+      }
+      if (!nextOv && beforeOv?.engine && beforeOv?.voiceId) {
+        if (typeof nextVoices[beforeOv.engine] === 'string' && nextVoices[beforeOv.engine] === beforeOv.voiceId) {
+          notePreserved(patch.id, beforeOv.engine)
+        }
+      }
+      for (const [k, val] of Object.entries(prevVoices)) {
+        if (!isEngineVoiceKey(k) || typeof val !== 'string' || !val) continue
+        if (nextVoices[k] === val && (!nextOv || nextOv.engine === k)) {
+          if (beforeOv && beforeOv.engine !== k) continue
+          if (nextOv && nextOv.engine === k && nextOv.voiceId !== val) continue
+          notePreserved(patch.id, k)
+        }
+      }
+    }
+  }
+
+  let affectedOtherChapterIds = []
+  let affectsOtherReading = false
+  if (otherBookWide) {
+    const bookReadingRow = get('SELECT reading_voices FROM books WHERE id=?', current.book)
+    affectsOtherReading = !bookReadingRow?.reading_voices
+    affectedOtherChapterIds = all('SELECT id FROM chapters WHERE book=? AND id<>?', current.book, chapter).map(r => r.id)
+  } else if (otherChangedRoles.size > 0) {
+    const needles = [...otherChangedRoles].map(roleId => '"roleId":' + JSON.stringify(roleId))
+    const roleClause = needles.map(() => "instr(ifnull(editorial,''), ?) > 0").join(' OR ')
+    affectedOtherChapterIds = all(
+      `SELECT id FROM chapters WHERE book=? AND id<>? AND (${roleClause})`,
+      current.book, chapter, ...needles,
+    ).map(r => r.id)
+  }
+
+  const guardResult = affectedOtherChapterIds.length > 0
+    ? guardAffectedTaskGroups(
+        current.book,
+        [
+          { chapterIds: [chapter], mode: null, excludeCastOnly: false },
+          {
+            chapterIds: affectedOtherChapterIds,
+            mode: affectsOtherReading ? null : 'multi',
+            excludeCastOnly: false,
+            changedRoles: otherBookWide ? null : (otherChangedRoles.size ? otherChangedRoles : null),
+            preservedEnginesByRole: otherPreservedEnginesByRole.size ? otherPreservedEnginesByRole : null,
+          },
+        ],
+        {
+          allowCancelPaused: policy,
+          selfChapterId: chapter,
+          confirmedPausedJobIds,
+          confirmedPausedJobs,
+        },
+      )
+    : assertIdle(current.book, chapter, null, {
+        allowCancelPaused: policy,
+        confirmedPausedJobIds,
+        confirmedPausedJobs,
+      })
+
+  // 先在清理旧音频前从最新 playback（含同轨刚写入的书签）解析出绝对字符偏移书签
+  const nextBookmarkStart = Number.isSafeInteger(bookmarkStartOverride) && bookmarkStartOverride >= 0
+    ? bookmarkStartOverride
+    : resolveBookmarkStart(livePlayback.bookmark, chapter)
+
+  let adoptedInfo = null
+  let workingRev = current.rev
+  let anyRoleTableChanged = false
+  let finalEditorialForDigest = currentEditorial
+
+  if (cand && roleOpsProjected) {
+    if (currentEditorial) {
+      const prevWithNames = { ...currentEditorial, roleNames: { ...collectBookRoleNames(current.book), ...(currentEditorial.roleNames ?? {}) } }
+      run(`INSERT INTO chapter_script_versions(
+          chapter,slot,version_id,job_id,base_rev,base_roles_rev,base_editorial_sig,
+          text_sha256,provider,editorial_json,role_ops_json,stats_json,audio_job_id,created
+        ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+        ON CONFLICT(chapter,slot) DO UPDATE SET
+          version_id=excluded.version_id,
+          job_id=excluded.job_id,
+          base_rev=excluded.base_rev,
+          base_roles_rev=excluded.base_roles_rev,
+          base_editorial_sig=excluded.base_editorial_sig,
+          text_sha256=excluded.text_sha256,
+          provider=excluded.provider,
+          editorial_json=excluded.editorial_json,
+          role_ops_json=excluded.role_ops_json,
+          stats_json=excluded.stats_json,
+          audio_job_id=NULL,
+          created=excluded.created`,
+      chapter, 'previous', randomUUID(), currentEditorial.resultJob ?? null,
+      current.rev, current.rolesRev, candidate.currentEditorialSig ?? null,
+      cand.text_sha256, currentEditorial.provider ?? 'builtin',
+      json(prevWithNames), '[]', '{}',
+      null, Date.now())
+    }
+    for (const ins of roleOpsProjected.roleInserts) {
+      run('INSERT INTO roles(book,id,name,gender,age,voices,meta) VALUES(?,?,?,?,?,?,?) ON CONFLICT(book,id) DO NOTHING',
+        current.book, ins.id, ins.name, ins.gender, ins.age, json(ins.voices ?? {}), ins.meta == null ? null : json(ins.meta))
+    }
+    for (const upd of roleOpsProjected.roleUpdates) {
+      run('UPDATE roles SET gender=?,age=?,meta=? WHERE book=? AND id=?',
+        upd.gender, upd.age, upd.meta == null ? null : json(upd.meta), current.book, upd.id)
+    }
+    if (roleOpsProjected.rolesChanged) anyRoleTableChanged = true
+
+    if (presetProjected && presetProjected.appliedVoices > 0) {
+      for (const write of presetProjected.plannedWrites) {
+        run(`INSERT INTO roles(book,id,name,gender,age,voices) VALUES(?,?,?,?,?,?)
+          ON CONFLICT(book,id) DO UPDATE SET voices=excluded.voices`,
+        current.book, write.id, write.name, write.gender, write.age, json(write.voices))
+      }
+      anyRoleTableChanged = true
+    }
+
+    const nextEditorial = {
+      ...roleOpsProjected.editorial,
+      resultJob: cand.job_id ?? roleOpsProjected.editorial?.resultJob ?? null,
+    }
+    delete nextEditorial._pendingPresetId
+    delete nextEditorial.roleNames
+    finalEditorialForDigest = nextEditorial
+
+    const updatedCand = run('UPDATE chapters SET rev=rev+1, editorial=?, accepted_plan_sig=NULL, accepted_job_id=NULL WHERE id=? AND rev=?',
+      json(nextEditorial), chapter, workingRev)
+    if (updatedCand.changes !== 1) throw fault('VERSION_CONFLICT')
+    workingRev += 1
+    remapReviewMarks(chapter, nextEditorial)
+    run("DELETE FROM chapter_script_versions WHERE chapter=? AND slot='candidate'", chapter)
+    adoptedInfo = {
+      candidateVersionId: cand.version_id,
+      editorialResultJob: nextEditorial.resultJob ?? null,
+      roleRemap: roleOpsProjected.roleRemap,
+      rolesChanged: roleOpsProjected.rolesChanged,
+    }
+  }
+
+  if (normalizedPatches.length > 0) {
+    const patchRes = applyRoles(current.book, normalizedPatches)
+    if (patchRes.changed) anyRoleTableChanged = true
+  }
+
+  if (anyRoleTableChanged) {
+    run('UPDATE books SET roles_rev=roles_rev+1 WHERE id=?', current.book)
+    if (affectedOtherChapterIds.length > 0) {
+      const marks = affectedOtherChapterIds.map(() => '?').join(',')
+      run(
+        `UPDATE chapters SET rev=rev+1, accepted_plan_sig=NULL, accepted_job_id=NULL WHERE book=? AND id IN (${marks})`,
+        current.book, ...affectedOtherChapterIds,
+      )
+      invalidateDesiredAudio({ chapterIds: affectedOtherChapterIds, modes: affectsOtherReading ? ['reading', 'multi'] : ['multi'], bumpChapterRev: false })
+    }
+  }
+
+  if (typeof expectedFinalRolesDigest === 'string' && expectedFinalRolesDigest) {
+    const persistedRoles = all('SELECT id,name,gender,age,voices,meta FROM roles WHERE book=? ORDER BY rowid', current.book)
+      .map(r => ({ ...r, voices: parse(r.voices) ?? {}, meta: parse(r.meta) }))
+    const scopeSet = Array.isArray(usedRoleIds) && usedRoleIds.length ? new Set(usedRoleIds) : null
+    const actualFinalDigest = computeFinalTargetStateDigest({
+      roles: persistedRoles,
+      editorial: finalEditorialForDigest,
+      usedRoleIds: scopeSet,
+    })
+    if (actualFinalDigest !== expectedFinalRolesDigest) {
+      throw fault('VERSION_CONFLICT', { reason: 'target_state_mismatch' })
+    }
+  }
+
+  const clearedKeys = all('SELECT key FROM audio WHERE chapter=? ORDER BY key ASC', chapter).map(r => r.key)
+  const clearedTakesCount = get('SELECT count(*) total FROM audio_takes WHERE chapter=?', chapter)?.total ?? 0
+  const prevClearedAt = resolveAudioClearedAt(livePlayback)
+  const audioClearedAt = Math.max(Date.now(), prevClearedAt + 1)
+  const nextPlayback = { audioClearedAt }
+  if (Number.isFinite(livePlayback.rate)) nextPlayback.rate = livePlayback.rate
+  if (Number.isFinite(livePlayback.volume)) nextPlayback.volume = livePlayback.volume
+  if (nextBookmarkStart !== null) nextPlayback.bookmark = { start: nextBookmarkStart }
+
+  const clearedRow = get(
+    `UPDATE chapters SET rev=rev+1, playback=?, playback_rev=playback_rev+1,
+      voice_dirty=0, accepted_plan_sig=NULL, accepted_job_id=NULL
+     WHERE id=? AND rev=? AND playback_rev=?
+     RETURNING rev, playback_rev AS playbackRev`,
+    json(nextPlayback), chapter, workingRev, current.playback_rev,
+  )
+  if (!clearedRow) throw fault('PLAYBACK_CONFLICT', { chapter })
+
+  run('DELETE FROM audio WHERE chapter=?', chapter)
+  run('DELETE FROM audio_takes WHERE chapter=?', chapter)
+  run('DELETE FROM chapter_mode_freshness WHERE chapter=?', chapter)
+  run('DELETE FROM part_audio_index WHERE chapter=?', chapter)
+  run("UPDATE chapter_script_versions SET audio_job_id=NULL WHERE chapter=? AND slot='previous'", chapter)
+
+  const finalRev = clearedRow.rev
+  const finalPlaybackRev = clearedRow.playbackRev
+  const finalRolesRev = get('SELECT roles_rev FROM books WHERE id=?', current.book)?.roles_rev ?? current.rolesRev
+
+  const cleanSpec = {
+    ...job.spec,
+    purpose: 'generate',
+    reuse: false,
+    retake: false,
+    modeDirtyRev: 0,
+    frozenRolesRev: Number.isSafeInteger(finalRolesRev) ? finalRolesRev : null,
+  }
+  delete cleanSpec.redoSalt
+  const cleanTargetEngine = typeof cleanSpec.engine === 'string' && cleanSpec.engine.trim() ? cleanSpec.engine.trim() : null
+  const cleanTargetMode = cleanSpec.mode === 'reading' ? 'reading' : 'multi'
+  if (cleanTargetEngine) {
+    run(
+      `INSERT INTO chapter_mode_freshness(chapter, mode, target_engine, desired_plan_sig, dirty, dirty_rev)
+       VALUES(?, ?, ?, NULL, 0, 0)
+       ON CONFLICT(chapter, mode) DO UPDATE SET
+         target_engine=excluded.target_engine,
+         desired_plan_sig=NULL`,
+      chapter, cleanTargetMode, cleanTargetEngine,
+    )
+  }
+  const jobCreated = Math.max(Date.now(), audioClearedAt + 1)
+  const priority = Number.isSafeInteger(job.priority) ? job.priority : 0
+  const session = typeof job.session === 'string' && job.session ? job.session : null
+  const insertedRow = get(
+    `INSERT INTO jobs(id,chapter,rev,session,state,spec,progress,created,priority)
+     VALUES(?,?,?,?,'queued',?,'{}',?,?) RETURNING *`,
+    job.id, chapter, finalRev, session, json(cleanSpec), jobCreated, priority,
+  )
+  if (!insertedRow) throw fault('VERSION_CONFLICT')
+
+  return {
+    ok: true,
+    chapter,
+    jobId: insertedRow.id,
+    job: unpack(insertedRow),
+    rev: finalRev,
+    rolesRev: finalRolesRev,
+    playbackRev: finalPlaybackRev,
+    audioClearedAt,
+    adopted: adoptedInfo,
+    clearedKeys,
+    clearedAudioCount: clearedKeys.length,
+    clearedTakesCount,
+    autoCancelledPausedJobIds: guardResult.autoCancelledPausedJobIds,
+    autoCancelledPausedCount: guardResult.autoCancelledPausedCount,
+  }
+}
+
+function clearAudioScope({ chapter = null, book = null, expectedPlaybackRevByChapter = null, bookmarkStarts = null } = {}) {
+  const hasChapter = typeof chapter === 'string' && chapter.length > 0
+  const hasBook = typeof book === 'string' && book.length > 0
+  if (hasChapter === hasBook) throw fault('INVALID_INPUT')
+  const rows = hasChapter
+    ? all('SELECT id, book, playback, playback_rev AS playbackRev FROM chapters WHERE id=?', chapter)
+    : all('SELECT id, book, playback, playback_rev AS playbackRev FROM chapters WHERE book=?', book)
+  if (hasChapter && !rows.length) throw fault('CHAPTER_NOT_FOUND')
+  const expectedMap = expectedPlaybackRevByChapter && typeof expectedPlaybackRevByChapter === 'object' ? expectedPlaybackRevByChapter : null
+  const overrideStarts = bookmarkStarts && typeof bookmarkStarts === 'object' ? bookmarkStarts : null
+  if (expectedMap) {
+    for (const ch of rows) {
+      if (Object.hasOwn(expectedMap, ch.id) && Number.isSafeInteger(expectedMap[ch.id]) && ch.playbackRev !== expectedMap[ch.id]) {
+        throw fault('PLAYBACK_CONFLICT', { chapter: ch.id, playbackRev: ch.playbackRev })
+      }
+    }
+  }
+  const clearedChapterIds = []
+  const now = Date.now()
+  for (const ch of rows) {
+    const prev = parse(ch.playback) ?? {}
+    const prevClearedAt = resolveAudioClearedAt(prev)
+    const audioClearedAt = Math.max(now, prevClearedAt + 1)
+    const nextPlayback = { audioClearedAt }
+    if (Number.isFinite(prev.rate)) nextPlayback.rate = prev.rate
+    if (Number.isFinite(prev.volume)) nextPlayback.volume = prev.volume
+    const nextStart = overrideStarts && Object.hasOwn(overrideStarts, ch.id)
+      ? (Number.isSafeInteger(overrideStarts[ch.id]) && overrideStarts[ch.id] >= 0 ? overrideStarts[ch.id] : null)
+      : resolveBookmarkStart(prev.bookmark, ch.id)
+    if (nextStart !== null) nextPlayback.bookmark = { start: nextStart }
+    const updated = get(
+      `UPDATE chapters SET rev=rev+1, playback=?, playback_rev=playback_rev+1,
+        voice_dirty=0, accepted_plan_sig=NULL, accepted_job_id=NULL
+       WHERE id=? AND playback_rev=? RETURNING id`,
+      json(nextPlayback), ch.id, ch.playbackRev,
+    )
+    if (!updated) throw fault('PLAYBACK_CONFLICT', { chapter: ch.id })
+    clearedChapterIds.push(ch.id)
+  }
+  if (clearedChapterIds.length) {
+    const placeholders = clearedChapterIds.map(() => '?').join(',')
+    run(`UPDATE jobs SET state='cancelled' WHERE chapter IN (${placeholders}) AND state IN ('queued','paused','running')`, ...clearedChapterIds)
+    run(`DELETE FROM audio WHERE chapter IN (${placeholders})`, ...clearedChapterIds)
+    run(`DELETE FROM audio_takes WHERE chapter IN (${placeholders})`, ...clearedChapterIds)
+    run(`DELETE FROM chapter_mode_freshness WHERE chapter IN (${placeholders})`, ...clearedChapterIds)
+  }
+  return { ok: true, chapter: hasChapter ? chapter : null, book: hasBook ? book : null, clearedChapterIds }
 }
 
 function cachedModeJobs(args) {
@@ -712,7 +2108,7 @@ function cachedModeJobs(args) {
   return findCachedModeJobs(chapterId)
 }
 
-function switchPlaybackMode({ id, mode, expectedRevision, jobId = null, position = null } = {}) {
+function switchPlaybackMode({ id, mode, expectedRevision, jobId = null, position = null, switchId = null } = {}) {
   if (typeof id !== 'string' || !id || !['reading', 'multi'].includes(mode)) throw fault('INVALID_INPUT')
   const cached = findCachedModeJobs(id)
   const hit = cached[mode]
@@ -724,6 +2120,8 @@ function switchPlaybackMode({ id, mode, expectedRevision, jobId = null, position
     throw fault('PLAYBACK_CONFLICT', { playbackRev: row.playbackRev })
   }
   const prev = parse(row.playback) ?? {}
+  if (switchId) prev.switchId = switchId
+  else delete prev.switchId
   const now = Date.now()
   const n = Number.isSafeInteger(position?.n) && position.n >= 0 ? position.n : (Number.isSafeInteger(prev.n) ? prev.n : 0)
   const offset = Number.isFinite(position?.offset) && position.offset >= 0 ? position.offset : (Number.isFinite(prev.offset) ? prev.offset : 0)
@@ -783,9 +2181,15 @@ function staleAudio({ apply = false, skipBooks = [], onlyBook = null, listBooks 
       for (const key of partKeys(job?.progress)) current.add(key)
     }
     const cachedModes = findCachedModeJobs(chapter.id)
-    if (cachedModes.reading?.jobId) {
-      const cachedJob = get('SELECT progress FROM jobs WHERE id=? AND chapter=?', cachedModes.reading.jobId, chapter.id)
+    for (const cachedId of [cachedModes.reading?.jobId, cachedModes.multi?.jobId]) {
+      if (!cachedId) continue
+      const cachedJob = get('SELECT progress FROM jobs WHERE id=? AND chapter=?', cachedId, chapter.id)
       for (const key of partKeys(cachedJob?.progress)) current.add(key)
+    }
+    if (!purgeHistoryVersions) {
+      for (const completeRow of listCompleteAudioJobs({ chapter: chapter.id, limit: 5 })) {
+        for (const key of partKeys(completeRow?.progress)) current.add(key)
+      }
     }
     const stale = all('SELECT key,bytes FROM audio WHERE chapter=?', chapter.id).filter(row => !current.has(row.key))
     if (!stale.length) continue
@@ -893,21 +2297,28 @@ function listPartAudioHistory({ chapter, partId, currentKey = null } = {}) {
   return rows.map(row => ({ ...row, current: Boolean(currentKey && row.key === currentKey) }))
 }
 
-function setChapterVoiceDirty({ chapterIds = null, book = null, dirty = true } = {}) {
-  const flag = dirty ? 1 : 0
+function setChapterVoiceDirty({ chapterIds = null, book = null, dirty = true, modes = ['reading', 'multi'] } = {}) {
+  const modeList = [...new Set((Array.isArray(modes) ? modes : [modes]).filter(m => m === 'reading' || m === 'multi'))]
+  const targetModes = modeList.length ? modeList : ['reading', 'multi']
+  let ids = []
   if (Array.isArray(chapterIds) && chapterIds.length) {
-    const ids = [...new Set(chapterIds.filter(id => typeof id === 'string' && id))]
-    if (!ids.length) return { updated: 0 }
-    const marks = ids.map(() => '?').join(',')
-    return { updated: run(`UPDATE chapters SET voice_dirty=? WHERE id IN (${marks})`, flag, ...ids).changes }
+    ids = [...new Set(chapterIds.filter(id => typeof id === 'string' && id))]
+  } else if (typeof book === 'string' && book) {
+    ids = all('SELECT id FROM chapters WHERE book=? AND EXISTS(SELECT 1 FROM audio WHERE chapter=chapters.id)', book).map(r => r.id)
   }
-  if (typeof book === 'string' && book) {
-    return { updated: run('UPDATE chapters SET voice_dirty=? WHERE book=? AND EXISTS(SELECT 1 FROM audio WHERE chapter=chapters.id)', flag, book).changes }
+  if (!ids.length) return { updated: 0 }
+  if (dirty) {
+    invalidateDesiredAudio({ chapterIds: ids, modes: targetModes, bumpChapterRev: false, alwaysMarkDirty: true })
+    return { updated: ids.length }
   }
-  return { updated: 0 }
+  const marks = ids.map(() => '?').join(',')
+  const modeMarks = targetModes.map(() => '?').join(',')
+  run(`UPDATE chapter_mode_freshness SET dirty=0, accepted_plan_sig=NULL, accepted_job_id=NULL WHERE chapter IN (${marks}) AND mode IN (${modeMarks})`, ...ids, ...targetModes)
+  for (const cid of ids) syncChapterDirtyProjection(cid)
+  return { updated: ids.length }
 }
 
-function markRoleRefreshDirty({ book, roleId } = {}) {
+function markRoleRefreshDirty({ book, roleId, mode = 'multi' } = {}) {
   if (typeof book !== 'string' || !book || typeof roleId !== 'string' || !roleId) throw fault('INVALID_INPUT')
   const roleRow = get('SELECT name FROM roles WHERE book=? AND id=?', book, roleId)
   const roleName = roleRow?.name ?? (roleId === narrator.id ? narrator.name : roleId)
@@ -915,34 +2326,368 @@ function markRoleRefreshDirty({ book, roleId } = {}) {
     ? all('SELECT id FROM chapters WHERE book=?', book).map(r => r.id)
     : all("SELECT id FROM chapters WHERE book=? AND instr(ifnull(editorial,''), ?) > 0", book, '"roleId":' + JSON.stringify(roleId)).map(r => r.id)
   if (affectedChapterIds.length) {
-    const marks = affectedChapterIds.map(() => '?').join(',')
-    run(`UPDATE chapters SET voice_dirty=1 WHERE id IN (${marks})`, ...affectedChapterIds)
-    cancelVoicePausedJobs(affectedChapterIds)
+    const targetMode = mode === 'reading' ? 'reading' : 'multi'
+    let targetModes
+    if (targetMode === 'reading') {
+      targetModes = ['reading']
+    } else if (roleId === narrator.id) {
+      const bookRow = get('SELECT reading_voices AS readingVoices FROM books WHERE id=?', book)
+      const readingVoices = sanitizeReadingVoices(parse(bookRow?.readingVoices))
+      targetModes = readingVoices?.override?.voiceId ? ['multi'] : ['multi', 'reading']
+    } else {
+      targetModes = ['multi']
+    }
+    invalidateDesiredAudio({
+      chapterIds: affectedChapterIds,
+      modes: targetModes,
+      bumpChapterRev: false,
+      alwaysMarkDirty: true,
+      desiredPlanSig: 'parts:force-refresh:' + randomUUID(),
+    })
+    const changedRoles = targetMode === 'multi' && roleId !== narrator.id ? new Set([roleId]) : null
+    cancelVoicePausedJobs(affectedChapterIds, { book, mode: targetMode, excludeCastOnly: true, changedRoles })
   }
   return { affectedChapterIds, roleName }
 }
 
-function acceptChapterAudio({ chapter, planSig = null, playableJobId = null } = {}) {
+function invalidateDesiredAudio({ book = null, chapterIds = null, modes = ['reading', 'multi'], bumpChapterRev = false, targetEngine = undefined, alwaysMarkDirty = false, desiredPlanSig = null } = {}) {
+  const modeList = [...new Set((Array.isArray(modes) ? modes : [modes]).filter(m => m === 'reading' || m === 'multi'))]
+  if (!modeList.length) return { updated: 0 }
+  let ids = []
+  if (Array.isArray(chapterIds)) {
+    ids = [...new Set(chapterIds.filter(id => typeof id === 'string' && id))]
+  } else if (typeof book === 'string' && book) {
+    ids = all('SELECT id FROM chapters WHERE book=?', book).map(r => r.id)
+  }
+  if (!ids.length) return { updated: 0 }
+  const marks = ids.map(() => '?').join(',')
+  if (bumpChapterRev) {
+    run(`UPDATE chapters SET rev=rev+1, voice_dirty=1, accepted_plan_sig=NULL, accepted_job_id=NULL WHERE id IN (${marks})`, ...ids)
+  } else if (alwaysMarkDirty) {
+    run(`UPDATE chapters SET voice_dirty=1, accepted_plan_sig=NULL, accepted_job_id=NULL WHERE id IN (${marks})`, ...ids)
+  } else {
+    run(`UPDATE chapters SET voice_dirty=1, accepted_plan_sig=NULL, accepted_job_id=NULL WHERE id IN (${marks}) AND EXISTS(SELECT 1 FROM audio WHERE chapter=chapters.id)`, ...ids)
+  }
+  const updateEngine = targetEngine !== undefined
+  const cleanEngine = typeof targetEngine === 'string' && targetEngine.trim().length > 0 ? targetEngine.trim() : null
+  const cleanDesiredSig = typeof desiredPlanSig === 'string' && desiredPlanSig.trim().length > 0 ? desiredPlanSig.trim() : null
+  const upsert = db.prepare(`
+    INSERT INTO chapter_mode_freshness(chapter, mode, target_engine, desired_plan_sig, dirty, dirty_rev, accepted_plan_sig, accepted_job_id)
+    VALUES(?, ?, ?, ?, 1, 1, NULL, NULL)
+    ON CONFLICT(chapter, mode) DO UPDATE SET
+      target_engine=CASE WHEN ?=1 THEN excluded.target_engine ELSE chapter_mode_freshness.target_engine END,
+      desired_plan_sig=excluded.desired_plan_sig,
+      dirty=1,
+      dirty_rev=chapter_mode_freshness.dirty_rev+1,
+      accepted_plan_sig=NULL,
+      accepted_job_id=NULL
+  `)
+  let updated = 0
+  for (const cid of ids) {
+    for (const mode of modeList) {
+      updated += upsert.run(cid, mode, cleanEngine, cleanDesiredSig, updateEngine ? 1 : 0).changes
+    }
+  }
+  return { updated, chapterIds: ids }
+}
+
+function chapterModeFreshness({ chapter, mode = null } = {}) {
+  if (typeof chapter !== 'string' || !chapter) throw fault('INVALID_INPUT')
+  if (mode === 'reading' || mode === 'multi') {
+    const row = get('SELECT * FROM chapter_mode_freshness WHERE chapter=? AND mode=?', chapter, mode)
+    return row ? { ...row, dirty: Boolean(row.dirty) } : null
+  }
+  return all('SELECT * FROM chapter_mode_freshness WHERE chapter=?', chapter).map(row => ({ ...row, dirty: Boolean(row.dirty) }))
+}
+
+function setChapterModeFreshness({ chapter, mode, targetEngine = undefined, desiredPlanSig = undefined } = {}) {
+  if (typeof chapter !== 'string' || !chapter || !['reading', 'multi'].includes(mode)) throw fault('INVALID_INPUT')
+  const cur = get('SELECT * FROM chapter_mode_freshness WHERE chapter=? AND mode=?', chapter, mode)
+  const nextEngine = targetEngine === undefined ? (cur?.target_engine ?? null) : (typeof targetEngine === 'string' && targetEngine.trim() ? targetEngine.trim() : null)
+  const nextDesired = desiredPlanSig === undefined ? (cur?.desired_plan_sig ?? null) : (typeof desiredPlanSig === 'string' && desiredPlanSig.trim() ? desiredPlanSig.trim() : null)
+  run(`INSERT INTO chapter_mode_freshness(chapter, mode, target_engine, desired_plan_sig, dirty, dirty_rev)
+    VALUES(?, ?, ?, ?, 0, 0)
+    ON CONFLICT(chapter, mode) DO UPDATE SET
+      target_engine=excluded.target_engine,
+      desired_plan_sig=excluded.desired_plan_sig`, chapter, mode, nextEngine, nextDesired)
+  return { ok: true, chapter, mode, targetEngine: nextEngine, desiredPlanSig: nextDesired }
+}
+
+function resolveAuthoritativeTargetEngine({ mode, readingVoices = null, freshness = null, bookDefaultEngine = null, settingsEngine = null } = {}) {
+  if (mode === 'reading') {
+    const overrideEngine = typeof readingVoices?.override?.engine === 'string' && readingVoices.override.engine.trim()
+      ? readingVoices.override.engine.trim()
+      : null
+    if (overrideEngine) return overrideEngine
+  }
+  const freshEngine = typeof freshness?.target_engine === 'string' && freshness.target_engine.trim()
+    ? freshness.target_engine.trim()
+    : null
+  if (freshEngine) return freshEngine
+  const bookEngine = typeof bookDefaultEngine === 'string' && bookDefaultEngine.trim()
+    ? bookDefaultEngine.trim()
+    : null
+  if (bookEngine) return bookEngine
+  const cfgEngine = typeof settingsEngine === 'string' && settingsEngine.trim()
+    ? settingsEngine.trim()
+    : null
+  return cfgEngine || 'edge'
+}
+
+function clearModeDirtyIfCurrent({ chapter, mode, engine, partsSig, expectedRev, expectedRolesRev = null, expectedDirtyRev } = {}) {
+  if (
+    typeof chapter !== 'string' || !chapter
+    || !['reading', 'multi'].includes(mode)
+    || typeof engine !== 'string' || !engine.trim()
+    || typeof partsSig !== 'string' || !partsSig.trim()
+    || !Number.isSafeInteger(expectedRev)
+    || !Number.isSafeInteger(expectedDirtyRev)
+  ) {
+    throw fault('INVALID_INPUT')
+  }
+  const chap = get(
+    `SELECT c.id, c.rev, b.roles_rev AS rolesRev, b.default_engine AS bookDefaultEngine, b.reading_voices AS readingVoices
+     FROM chapters c JOIN books b ON b.id=c.book WHERE c.id=?`,
+    chapter,
+  )
+  if (!chap) return { ok: false, stale: true }
+  const freshness = get('SELECT * FROM chapter_mode_freshness WHERE chapter=? AND mode=?', chapter, mode)
+  const currentDirtyRev = Number.isSafeInteger(freshness?.dirty_rev) ? freshness.dirty_rev : 0
+  if (chap.rev !== expectedRev || currentDirtyRev !== expectedDirtyRev) {
+    return { ok: false, stale: true }
+  }
+  if (mode === 'multi' && Number.isSafeInteger(expectedRolesRev) && chap.rolesRev !== expectedRolesRev) {
+    return { ok: false, stale: true }
+  }
+  const cleanEngine = engine.trim()
+  const cleanPartsSig = partsSig.trim()
+  const authoritativeTargetEngine = resolveAuthoritativeTargetEngine({
+    mode,
+    readingVoices: sanitizeReadingVoices(parse(chap.readingVoices)),
+    freshness,
+    bookDefaultEngine: chap.bookDefaultEngine,
+    settingsEngine: settings().values?.engine,
+  })
+  const desiredSig = typeof freshness?.desired_plan_sig === 'string' && freshness.desired_plan_sig.trim()
+    ? freshness.desired_plan_sig.trim()
+    : null
+  if (cleanEngine !== authoritativeTargetEngine || (desiredSig && desiredSig.startsWith('parts:') && desiredSig !== cleanPartsSig)) {
+    return { ok: false, targetMismatch: true, authoritativeTargetEngine }
+  }
+  run(
+    `INSERT INTO chapter_mode_freshness(chapter, mode, target_engine, desired_plan_sig, dirty, dirty_rev, accepted_plan_sig, accepted_job_id)
+     VALUES(?, ?, ?, ?, 0, 0, NULL, NULL)
+     ON CONFLICT(chapter, mode) DO UPDATE SET
+       target_engine=excluded.target_engine,
+       desired_plan_sig=excluded.desired_plan_sig,
+       dirty=0,
+       accepted_plan_sig=NULL,
+       accepted_job_id=NULL`,
+    chapter, mode, cleanEngine, cleanPartsSig,
+  )
+  syncChapterDirtyProjection(chapter)
+  return { ok: true, cleared: true }
+}
+
+function syncChapterDirtyProjection(chapterId) {
+  const baselineWhere = buildCompleteBaselineWhere('j', {
+    chapterExpr: 'c.id',
+    modeExpr: 'f.mode',
+    clearedAtExpr: "json_extract(c.playback,'$.audioClearedAt')",
+    allowVoiceUpdateOnly: true,
+  })
+  const row = get(
+    `SELECT EXISTS(
+       SELECT 1 FROM chapter_mode_freshness f
+       JOIN chapters c ON c.id=f.chapter
+       WHERE f.chapter=? AND f.dirty=1
+         AND EXISTS(SELECT 1 FROM jobs j WHERE ${baselineWhere})
+     ) AS anyDirty`,
+    chapterId,
+  )
+  if (!row?.anyDirty) {
+    run('UPDATE chapters SET voice_dirty=0, accepted_plan_sig=NULL, accepted_job_id=NULL WHERE id=?', chapterId)
+  } else {
+    run('UPDATE chapters SET voice_dirty=1 WHERE id=?', chapterId)
+  }
+}
+
+function completeJob({ id, progress, completedAt = Date.now() } = {}) {
+  const job = get('SELECT id, chapter, rev, spec, created, completed_at FROM jobs WHERE id=?', id)
+  if (!job) throw fault('JOB_NOT_FOUND')
+  const chap = get(
+    `SELECT c.id, c.book, c.rev, c.playback, b.roles_rev AS rolesRev, b.default_engine AS bookDefaultEngine, b.reading_voices AS readingVoices
+     FROM chapters c JOIN books b ON b.id=c.book WHERE c.id=?`,
+    job.chapter,
+  )
+  const clearedAt = resolveAudioClearedAt(parse(chap?.playback))
+  const safeCompletedAt = Math.max(completedAt, clearedAt + 1)
+  run('UPDATE jobs SET state=?,progress=?,completed_at=coalesce(completed_at,?) WHERE id=?', 'completed', json(progress), safeCompletedAt, id)
+  const spec = parse(job.spec) ?? {}
+  if (spec.purpose !== 'generate') return { ok: true }
+  if (!chap) return { ok: true, clearedDirty: false }
+  const readyKeys = new Set(all('SELECT key FROM audio WHERE chapter=?', job.chapter).map(r => r.key))
+  const completedJobObj = {
+    id,
+    chapter: job.chapter,
+    state: 'completed',
+    spec,
+    progress,
+    created: job.created,
+    completed_at: safeCompletedAt,
+  }
+  if (!isCompleteBaselineJob(completedJobObj, readyKeys, {
+    chapterId: job.chapter,
+    audioClearedAt: clearedAt,
+    allowVoiceUpdateOnly: true,
+  })) {
+    return { ok: true, clearedDirty: false }
+  }
+  const mode = spec.mode === 'reading' ? 'reading' : 'multi'
+  const hasModeDirtyRev = Number.isSafeInteger(spec.modeDirtyRev)
+  const hasFrozenRolesRev = Number.isSafeInteger(spec.frozenRolesRev)
+  const chapRevMatches = (mode === 'reading' && hasModeDirtyRev) || chap.rev === job.rev
+  if (!chapRevMatches) return { ok: true, clearedDirty: false }
+  const specEngine = typeof spec.engine === 'string' && spec.engine.trim() ? spec.engine.trim() : null
+  const readingPartEngine = mode === 'reading' && Array.isArray(progress?.parts)
+    ? (progress.parts.find(p => typeof p?.engine === 'string' && p.engine.trim())?.engine?.trim() ?? null)
+    : null
+  const engine = readingPartEngine || specEngine
+  const completedPlanSig = computePlanSignature({ playableJobId: id, plannedParts: progress.parts })
+  const completedPartsSig = computePartsContentSignature(progress.parts)
+  const freshness = get('SELECT * FROM chapter_mode_freshness WHERE chapter=? AND mode=?', job.chapter, mode)
+  const authoritativeTargetEngine = resolveAuthoritativeTargetEngine({
+    mode,
+    readingVoices: sanitizeReadingVoices(parse(chap.readingVoices)),
+    freshness,
+    bookDefaultEngine: chap.bookDefaultEngine,
+    settingsEngine: settings().values?.engine,
+  })
+  const engineMatches = !engine || engine === authoritativeTargetEngine
+  const revMatches = !hasModeDirtyRev || (freshness?.dirty_rev ?? 0) === spec.modeDirtyRev
+  const rolesRevMatches = mode !== 'multi' || !hasFrozenRolesRev || chap.rolesRev === spec.frozenRolesRev
+  const desiredSig = typeof freshness?.desired_plan_sig === 'string' && freshness.desired_plan_sig.trim()
+    ? freshness.desired_plan_sig.trim()
+    : null
+  const desiredIsPartsSig = Boolean(desiredSig && desiredSig.startsWith('parts:'))
+  let sigMatches
+  if (hasModeDirtyRev) {
+    sigMatches = !desiredIsPartsSig || desiredSig === completedPartsSig
+  } else if (freshness?.dirty) {
+    sigMatches = desiredIsPartsSig && desiredSig === completedPartsSig
+  } else {
+    sigMatches = !desiredSig || (desiredIsPartsSig ? desiredSig === completedPartsSig : desiredSig === completedPlanSig)
+  }
+  const canClear = Boolean(engineMatches && revMatches && rolesRevMatches && sigMatches)
+  if (canClear) {
+    run(`INSERT INTO chapter_mode_freshness(chapter, mode, target_engine, desired_plan_sig, completed_plan_sig, completed_job_id, dirty, dirty_rev, accepted_plan_sig, accepted_job_id)
+      VALUES(?, ?, ?, ?, ?, ?, 0, 0, NULL, NULL)
+      ON CONFLICT(chapter, mode) DO UPDATE SET
+        target_engine=coalesce(excluded.target_engine, chapter_mode_freshness.target_engine),
+        desired_plan_sig=excluded.desired_plan_sig,
+        completed_plan_sig=excluded.completed_plan_sig,
+        completed_job_id=excluded.completed_job_id,
+        dirty=0,
+        accepted_plan_sig=NULL,
+        accepted_job_id=NULL`,
+    job.chapter, mode, engine, completedPartsSig, completedPlanSig, id)
+    syncChapterDirtyProjection(job.chapter)
+  }
+  return { ok: true, clearedDirty: canClear }
+}
+
+function acceptChapterAudio({ chapter, planSig = null, playableJobId = null, mode = null } = {}) {
   if (typeof chapter !== 'string' || !chapter) throw fault('INVALID_INPUT')
   const row = get('SELECT id FROM chapters WHERE id=?', chapter)
   if (!row) throw fault('CHAPTER_NOT_FOUND')
   const nextSig = typeof planSig === 'string' && planSig.trim() ? planSig.trim() : null
   const nextJob = nextSig && typeof playableJobId === 'string' && playableJobId.trim() ? playableJobId.trim() : null
-  run('UPDATE chapters SET accepted_plan_sig=?, accepted_job_id=? WHERE id=?', nextSig, nextJob, chapter)
+  const targetMode = mode === 'reading' || mode === 'multi'
+    ? mode
+    : (nextJob ? get("SELECT json_extract(spec,'$.mode') AS mode FROM jobs WHERE id=?", nextJob)?.mode : null)
+  if (targetMode === 'reading' || targetMode === 'multi') {
+    run(`INSERT INTO chapter_mode_freshness(chapter, mode, dirty, dirty_rev, accepted_plan_sig, accepted_job_id)
+      VALUES(?, ?, 0, 0, ?, ?)
+      ON CONFLICT(chapter, mode) DO UPDATE SET
+        accepted_plan_sig=excluded.accepted_plan_sig,
+        accepted_job_id=excluded.accepted_job_id`, chapter, targetMode, nextSig, nextJob)
+    if (nextSig) {
+      run('UPDATE chapters SET accepted_plan_sig=?, accepted_job_id=? WHERE id=?', nextSig, nextJob, chapter)
+    } else {
+      const otherAccepted = get('SELECT accepted_plan_sig AS sig, accepted_job_id AS jobId FROM chapter_mode_freshness WHERE chapter=? AND accepted_plan_sig IS NOT NULL LIMIT 1', chapter)
+      run('UPDATE chapters SET accepted_plan_sig=?, accepted_job_id=? WHERE id=?', otherAccepted?.sig ?? null, otherAccepted?.jobId ?? null, chapter)
+    }
+  } else {
+    run('UPDATE chapters SET accepted_plan_sig=?, accepted_job_id=? WHERE id=?', nextSig, nextJob, chapter)
+  }
   return { ok: true, acceptedPlanSig: nextSig, acceptedJobId: nextJob }
 }
 
-function applyCachedCompletedJob({ chapter, rev, jobId, spec, progress } = {}) {
+function applyCachedCompletedJob({ chapter, rev, jobId, spec, progress, expectedDirtyRev = null, expectedRolesRev = null } = {}) {
   if (typeof chapter !== 'string' || !chapter || typeof jobId !== 'string' || !jobId) throw fault('INVALID_INPUT')
-  const chap = get('SELECT rev, playback FROM chapters WHERE id=?', chapter)
+  const chap = get(
+    `SELECT c.rev, c.playback, b.roles_rev AS rolesRev, b.default_engine AS bookDefaultEngine, b.reading_voices AS readingVoices
+     FROM chapters c JOIN books b ON b.id=c.book WHERE c.id=?`,
+    chapter,
+  )
   if (!chap || chap.rev !== rev) throw fault('VERSION_CONFLICT')
+  const mode = spec?.mode === 'reading' ? 'reading' : 'multi'
+  const parts = Array.isArray(progress?.parts) ? progress.parts : []
+  const specEngine = typeof spec?.engine === 'string' && spec.engine.trim() ? spec.engine.trim() : null
+  const effectiveEngine = mode === 'reading'
+    ? (parts.find(p => typeof p?.engine === 'string' && p.engine.trim())?.engine?.trim() || specEngine)
+    : specEngine
+  const freshness = get('SELECT * FROM chapter_mode_freshness WHERE chapter=? AND mode=?', chapter, mode)
+  const currentDirtyRev = Number.isSafeInteger(freshness?.dirty_rev) ? freshness.dirty_rev : 0
+  if (Number.isSafeInteger(expectedDirtyRev) && currentDirtyRev !== expectedDirtyRev) {
+    throw fault('VERSION_CONFLICT')
+  }
+  if (mode === 'multi' && Number.isSafeInteger(expectedRolesRev) && chap.rolesRev !== expectedRolesRev) {
+    throw fault('VERSION_CONFLICT')
+  }
+  const authoritativeTargetEngine = resolveAuthoritativeTargetEngine({
+    mode,
+    readingVoices: sanitizeReadingVoices(parse(chap.readingVoices)),
+    freshness,
+    bookDefaultEngine: chap.bookDefaultEngine,
+    settingsEngine: settings().values?.engine,
+  })
+  if (effectiveEngine && effectiveEngine !== authoritativeTargetEngine) {
+    throw fault('VERSION_CONFLICT', { reason: 'target_engine_mismatch', authoritativeTargetEngine })
+  }
+  const completedPlanSig = parts.length ? computePlanSignature({ playableJobId: jobId, plannedParts: parts }) : null
+  const completedPartsSig = parts.length ? computePartsContentSignature(parts) : null
+  const desiredSig = typeof freshness?.desired_plan_sig === 'string' && freshness.desired_plan_sig.trim()
+    ? freshness.desired_plan_sig.trim()
+    : null
+  const isStrictDesiredTarget = Boolean(
+    freshness?.dirty
+    && desiredSig
+    && desiredSig.startsWith('parts:')
+    && !desiredSig.startsWith('parts:force-refresh:'),
+  )
+  if (isStrictDesiredTarget && desiredSig !== completedPartsSig) {
+    throw fault('VERSION_CONFLICT', { reason: 'desired_plan_sig_mismatch' })
+  }
   const prevPlayback = parse(chap.playback)
   const switchedAt = Number(prevPlayback?.modeSwitchedAt)
-  const now = Math.max(Date.now(), Number.isFinite(switchedAt) ? switchedAt + 1 : 0)
+  const clearedAt = resolveAudioClearedAt(prevPlayback)
+  const now = Math.max(Date.now(), Number.isFinite(switchedAt) ? switchedAt + 1 : 0, clearedAt + 1)
   run(`INSERT INTO jobs(id,chapter,rev,session,state,spec,progress,created,completed_at,priority)
     VALUES(?,?,?,NULL,'completed',?,?,?,?,0)`,
   jobId, chapter, rev, json(spec), json(progress), now, now)
-  run('UPDATE chapters SET voice_dirty=0, accepted_plan_sig=NULL, accepted_job_id=NULL WHERE id=?', chapter)
+  run(`INSERT INTO chapter_mode_freshness(chapter, mode, target_engine, desired_plan_sig, completed_plan_sig, completed_job_id, dirty, dirty_rev, accepted_plan_sig, accepted_job_id)
+    VALUES(?, ?, ?, ?, ?, ?, 0, 0, NULL, NULL)
+    ON CONFLICT(chapter, mode) DO UPDATE SET
+      target_engine=coalesce(excluded.target_engine, chapter_mode_freshness.target_engine),
+      desired_plan_sig=excluded.desired_plan_sig,
+      completed_plan_sig=excluded.completed_plan_sig,
+      completed_job_id=excluded.completed_job_id,
+      dirty=0,
+      accepted_plan_sig=NULL,
+      accepted_job_id=NULL`,
+  chapter, mode, effectiveEngine ?? authoritativeTargetEngine, completedPartsSig, completedPlanSig, jobId)
+  syncChapterDirtyProjection(chapter)
   return { ok: true, jobId, rev }
 }
 
@@ -975,19 +2720,37 @@ function syncLaivoxVoiceRevisions({ account = 'default', revisions = {} } = {}) 
   const changedSet = new Set(changedVoiceIds)
   let dirtyChapters = 0
   const affectedChapters = new Set()
-  const booksWithAudio = all('SELECT DISTINCT book FROM chapters c WHERE EXISTS(SELECT 1 FROM audio WHERE chapter=c.id)')
-  for (const { book } of booksWithAudio) {
+  const readingAffected = new Set()
+  const multiAffected = new Set()
+  const voiceHitsChange = (voices) => {
+    if (!voices || typeof voices !== 'object') return false
+    if (voices.override?.engine === 'laivox' && changedSet.has(voices.override.voiceId)) return true
+    if (typeof voices.laivox === 'string' && changedSet.has(voices.laivox)) return true
+    if (voices.autoBindings && typeof voices.autoBindings === 'object') {
+      for (const binding of Object.values(voices.autoBindings)) {
+        if (binding?.confirmed === true && binding.engine === 'laivox' && changedSet.has(binding.voiceId)) return true
+      }
+    }
+    return false
+  }
+  const booksWithAudio = all('SELECT DISTINCT c.book, b.reading_voices AS readingVoices FROM chapters c JOIN books b ON b.id=c.book WHERE EXISTS(SELECT 1 FROM audio WHERE chapter=c.id)')
+  for (const { book, readingVoices } of booksWithAudio) {
+    const rVoices = parse(readingVoices) ?? {}
+    if (voiceHitsChange(rVoices)) {
+      for (const ch of all('SELECT id FROM chapters WHERE book=? AND EXISTS(SELECT 1 FROM audio WHERE chapter=chapters.id)', book)) {
+        readingAffected.add(ch.id)
+        affectedChapters.add(ch.id)
+      }
+    }
     const bookRoles = all('SELECT id, voices FROM roles WHERE book=?', book)
     const hitRoleIds = new Set()
     for (const role of bookRoles) {
-      const v = parse(role.voices) ?? {}
-      const ovHit = v.override?.engine === 'laivox' && changedSet.has(v.override.voiceId)
-      const legHit = typeof v.laivox === 'string' && changedSet.has(v.laivox)
-      if (ovHit || legHit) hitRoleIds.add(role.id)
+      if (voiceHitsChange(parse(role.voices) ?? {})) hitRoleIds.add(role.id)
     }
     if (!hitRoleIds.size) continue
     if (hitRoleIds.has(narrator.id)) {
       for (const ch of all('SELECT id FROM chapters WHERE book=? AND EXISTS(SELECT 1 FROM audio WHERE chapter=chapters.id)', book)) {
+        multiAffected.add(ch.id)
         affectedChapters.add(ch.id)
       }
       continue
@@ -996,12 +2759,10 @@ function syncLaivoxVoiceRevisions({ account = 'default', revisions = {} } = {}) 
     const clause = needles.map(() => "instr(ifnull(editorial,''), ?) > 0").join(' OR ')
     const matched = all(`SELECT id FROM chapters WHERE book=? AND EXISTS(SELECT 1 FROM audio WHERE chapter=chapters.id) AND (${clause})`,
       book, ...needles)
-    for (const ch of matched) affectedChapters.add(ch.id)
-  }
-  if (affectedChapters.size) {
-    const ids = [...affectedChapters]
-    const marks = ids.map(() => '?').join(',')
-    dirtyChapters = run(`UPDATE chapters SET voice_dirty=1 WHERE id IN (${marks})`, ...ids).changes
+    for (const ch of matched) {
+      multiAffected.add(ch.id)
+      affectedChapters.add(ch.id)
+    }
   }
   // 同样检查全局默认旁白是否命中已变更的 revision
   const cfg = settings().values
@@ -1011,12 +2772,23 @@ function syncLaivoxVoiceRevisions({ account = 'default', revisions = {} } = {}) 
       AND NOT EXISTS(SELECT 1 FROM roles r WHERE r.book=c.book AND r.id='narrator'
         AND (json_extract(r.voices,'$.override.voiceId') IS NOT NULL OR json_extract(r.voices,'$.laivox') IS NOT NULL))`)
     for (const row of rows) {
-      if (!affectedChapters.has(row.id)) {
+      multiAffected.add(row.id)
+      affectedChapters.add(row.id)
+    }
+    const readingRows = all(`SELECT c.id, b.reading_voices AS readingVoices FROM chapters c JOIN books b ON b.id=c.book
+      WHERE EXISTS(SELECT 1 FROM audio WHERE chapter=c.id)`)
+    for (const row of readingRows) {
+      const rv = parse(row.readingVoices) ?? {}
+      const hasBound = Boolean(rv.override?.voiceId || (typeof rv.laivox === 'string' && rv.laivox) || readAutoBinding(rv, 'laivox'))
+      if (!hasBound) {
+        readingAffected.add(row.id)
         affectedChapters.add(row.id)
-        dirtyChapters += run('UPDATE chapters SET voice_dirty=1 WHERE id=?', row.id).changes
       }
     }
   }
+  if (readingAffected.size) invalidateDesiredAudio({ chapterIds: [...readingAffected], modes: ['reading'] })
+  if (multiAffected.size) invalidateDesiredAudio({ chapterIds: [...multiAffected], modes: ['multi'] })
+  dirtyChapters = affectedChapters.size
   return { changedVoiceIds, dirtyChapters, affectedChapterIds: [...affectedChapters] }
 }
 
@@ -1214,7 +2986,8 @@ function promoteQuickTake({ id, book = null, bookTitle = '', chapterTitle = '' }
   } else {
     targetBook = randomUUID()
     const bTitle = titleOf(bookTitle, firstTitle(item.text))
-    run('INSERT INTO books(id,title,fingerprint,created,voice_rule,editorial_provider) VALUES(?,?,NULL,?,?,NULL)', targetBook, bTitle, now, VOICE_RULE_LATEST)
+    const defEngine = typeof settings().values?.engine === 'string' && settings().values.engine.trim() ? settings().values.engine.trim() : 'edge'
+    run('INSERT INTO books(id,title,fingerprint,created,voice_rule,default_engine,editorial_provider) VALUES(?,?,NULL,?,?,?,NULL)', targetBook, bTitle, now, VOICE_RULE_LATEST, defEngine)
   }
 
   const chapterId = randomUUID()
@@ -1339,7 +3112,8 @@ function appendChapters({ book, bookTitle, chapters } = {}) {
     title = row.title
   } else {
     id = randomUUID()
-    run('INSERT INTO books(id,title,fingerprint,created,voice_rule,editorial_provider) VALUES(?,?,?,?,?,NULL)', id, title, null, Date.now(), VOICE_RULE_LATEST)
+    const defEngine = typeof settings().values?.engine === 'string' && settings().values.engine.trim() ? settings().values.engine.trim() : 'edge'
+    run('INSERT INTO books(id,title,fingerprint,created,voice_rule,default_engine,editorial_provider) VALUES(?,?,?,?,?,?,NULL)', id, title, null, Date.now(), VOICE_RULE_LATEST, defEngine)
   }
   const digest = text => createHash('sha256').update(text).digest('hex')
   // Only chapters with the same title and length are read in full.
@@ -1476,8 +3250,13 @@ function seedSamples({ packId, markOnly = false, books = [], now = Date.now() } 
   for (let index = 0; index < books.length; index++) {
     const entry = books[index]
     const created = now - index
-    run('INSERT INTO books(id,title,fingerprint,created,roles_rev,voice_rule,editorial_provider) VALUES(?,?,NULL,?,?,?,NULL)',
-      entry.book.id, entry.book.title, created, entry.book.rolesRev ?? 0, entry.book.voiceRule)
+    const defEngine = typeof entry.book.defaultEngine === 'string' && entry.book.defaultEngine.trim()
+      ? entry.book.defaultEngine.trim()
+      : (typeof entry.job?.spec?.engine === 'string' && entry.job.spec.engine.trim()
+        ? entry.job.spec.engine.trim()
+        : (typeof settings().values?.engine === 'string' && settings().values.engine.trim() ? settings().values.engine.trim() : 'edge'))
+    run('INSERT INTO books(id,title,fingerprint,created,roles_rev,voice_rule,default_engine,editorial_provider) VALUES(?,?,NULL,?,?,?,?,NULL)',
+      entry.book.id, entry.book.title, created, entry.book.rolesRev ?? 0, entry.book.voiceRule, defEngine)
     for (const role of entry.roles ?? []) {
       run('INSERT INTO roles(book,id,name,gender,age,voices) VALUES(?,?,?,?,?,?)',
         entry.book.id, role.id, role.name, role.gender ?? '', role.age ?? '', json(role.voices ?? {}))
@@ -1505,6 +3284,7 @@ function applyRoles(book, patches) {
   const roles = new Map(all('SELECT id,name,gender,age,voices,meta FROM roles WHERE book=? ORDER BY rowid', book)
     .map(role => [role.id, { ...role, voices: parse(role.voices), meta: parse(role.meta) }]))
   const changed = new Map()
+  const preservedEnginesByRole = new Map()
   const seen = new Set()
   // 'book' widens every chapter (gender, age, or the narrator, who is in all of
   // them). A set names the roles whose own voice changed or who were just
@@ -1533,8 +3313,33 @@ function applyRoles(book, patches) {
     if (!name || name.length > 48 || !['female', 'male', ''].includes(gender) || !['', ...ROLE_AGES].includes(age)) throw fault('INVALID_INPUT')
     const voices = { ...original?.voices }
     for (const [engine, voice] of Object.entries(patch.voices ?? {})) {
-      if (voice) voices[engine] = voice
-      else delete voices[engine]
+      if (engine === 'autoBindings') {
+        if (voice === null) {
+          delete voices.autoBindings
+        } else if (voice && typeof voice === 'object' && !Array.isArray(voice)) {
+          const nextMap = { ...(sanitizeAutoBindings(voices.autoBindings) ?? {}) }
+          for (const [ctxEng, entry] of Object.entries(voice)) {
+            if (entry === null) delete nextMap[ctxEng]
+            else {
+              const cleaned = sanitizeAutoBindings({ [ctxEng]: entry })
+              if (cleaned?.[ctxEng]) nextMap[ctxEng] = cleaned[ctxEng]
+            }
+          }
+          if (Object.keys(nextMap).length) voices.autoBindings = nextMap
+          else delete voices.autoBindings
+        }
+      } else if (engine === 'historyCandidates') {
+        if (voice === null) delete voices.historyCandidates
+        else {
+          const cleaned = sanitizeHistoryCandidates(voice)
+          if (cleaned) voices.historyCandidates = cleaned
+          else delete voices.historyCandidates
+        }
+      } else if (voice) {
+        voices[engine] = voice
+      } else {
+        delete voices[engine]
+      }
     }
     let nextMeta = original?.meta ?? null
     if (patch.meta !== undefined) {
@@ -1572,8 +3377,26 @@ function applyRoles(book, patches) {
         return rest
       }
       const voicesChanged = json(stripLock(next.voices)) !== json(stripLock(before?.voices))
+      const beforeOv = before?.voices?.override
+      const nextOv = next.voices?.override
+      if (
+        !beforeOv
+        && nextOv?.engine
+        && nextOv?.voiceId
+        && typeof before?.voices?.[nextOv.engine] === 'string'
+        && before.voices[nextOv.engine] === nextOv.voiceId
+        && !next.voices?.[nextOv.engine]
+      ) {
+        let engSet = preservedEnginesByRole.get(next.id)
+        if (!engSet) {
+          engSet = new Set()
+          preservedEnginesByRole.set(next.id, engSet)
+        }
+        engSet.add(nextOv.engine)
+      }
       const profileChanged = Boolean(before) && (next.gender !== before.gender || next.age !== before.age)
       const hasUnifiedOverride = Boolean(next.voices?.override?.voiceId)
+      const hasConfirmedAuto = Boolean(next.voices?.autoBindings && Object.keys(next.voices.autoBindings).length > 0)
       if (before && patch.id !== narrator.id && next.name !== before.name && !voicesChanged && !profileChanged) {
         renamed.push({ id: next.id, from: before.name, to: next.name })
       }
@@ -1583,8 +3406,8 @@ function applyRoles(book, patches) {
           noteChangedName(next.name)
         }
       } else if (profileChanged) {
-        // 非旁白改性别/年龄：仅在跨引擎统一显式绑定 override 时不影响有效音色；否则仅标脏引用该角色的章节
-        if (!hasUnifiedOverride) {
+        // 非旁白改性别/年龄：已有手动 override 或已确认 autoBindings 时不影响有效音色，不误标脏
+        if (!hasUnifiedOverride && !hasConfirmedAuto) {
           affected.add(patch.id)
           noteChangedName(next.name)
         }
@@ -1607,15 +3430,18 @@ function applyRoles(book, patches) {
     book, role.id, role.name, role.gender, role.age ?? '', json(role.voices), role.meta == null ? null : json(role.meta))
   }
   const scope = bookWide ? 'book' : affected.size ? { roles: affected } : 'none'
-  return { roles: [...roles.values()], changed: changed.size > 0, scope, renamed, changedRoleNames }
+  return { roles: [...roles.values()], changed: changed.size > 0, scope, renamed, changedRoleNames, preservedEnginesByRole }
 }
 
-function saveProduction({ id, book, base, patch, newId, newBookId, legacy, allowUpgrade = false, allowCancelPaused = false }) {
+function saveProduction({ id, book, base, patch, newId, newBookId, legacy, allowUpgrade = false, allowCancelPaused = false, confirmedPausedJobIds = null, confirmedPausedJobs = null }) {
   if (!id) {
     if (typeof patch.text !== 'string') throw fault('INVALID_INPUT')
     const title = titleOf(patch.title, firstTitle(patch.text))
     const bookId = book ?? newBookId
-    if (!book) run('INSERT INTO books(id,title,fingerprint,created,voice_rule,editorial_provider) VALUES(?,?,NULL,?,?,NULL)', bookId, titleOf(patch.bookTitle, title), Date.now(), VOICE_RULE_LATEST)
+    if (!book) {
+      const defEngine = typeof settings().values?.engine === 'string' && settings().values.engine.trim() ? settings().values.engine.trim() : 'edge'
+      run('INSERT INTO books(id,title,fingerprint,created,voice_rule,default_engine,editorial_provider) VALUES(?,?,NULL,?,?,?,NULL)', bookId, titleOf(patch.bookTitle, title), Date.now(), VOICE_RULE_LATEST, defEngine)
+    }
     else if (!get('SELECT id FROM books WHERE id=?', bookId)) throw fault('BOOK_NOT_FOUND')
     else if (get('SELECT 1 FROM chat_readings WHERE book=?', bookId)) throw fault('INVALID_INPUT')
     else if ((get('SELECT count(*) total FROM chapters WHERE book=?', bookId)?.total ?? 0) >= 5000) throw fault('IMPORT_TOO_MANY_CHAPTERS')
@@ -1632,7 +3458,7 @@ function saveProduction({ id, book, base, patch, newId, newBookId, legacy, allow
   if ((book && current.book !== book) || current.rev !== base.rev || current.rolesRev !== base.rolesRev ||
       editorialResultJob !== base.editorialResultJob) throw fault('VERSION_CONFLICT', { id, rev: current.rev, rolesRev: current.rolesRev, editorialResultJob })
   const voiceEdit = patch.roles.length > 0
-  const { roles, changed, scope, renamed, changedRoleNames } = applyRoles(current.book, patch.roles)
+  const { roles, changed, scope, renamed, changedRoleNames, preservedEnginesByRole } = applyRoles(current.book, patch.roles)
   const text = patch.text ?? current.text
   const title = titleOf(patch.title, current.title)
   if (text !== current.text && patch.editorial !== undefined && !legacy) throw fault('SCRIPT_TEXT_CONFLICT')
@@ -1649,13 +3475,21 @@ function saveProduction({ id, book, base, patch, newId, newBookId, legacy, allow
     const roleClause = needles.map(() => "instr(ifnull(editorial,''), ?) > 0").join(' OR ')
     affectedChapterIds = all(`SELECT id FROM chapters WHERE book=? AND (${roleClause})`, current.book, ...needles).map(r => r.id)
   }
+  let guardResult = { autoCancelledPausedJobIds: [], autoCancelledPausedCount: 0 }
   if (voiceEdit) {
-    const runTargets = contentChanged ? [...new Set([id, ...affectedChapterIds])] : affectedChapterIds
-    if (runTargets.length) {
-      guardAffectedRoleTasks(current.book, runTargets, { allowCancelPaused })
+    const changedRoles = scope === 'book' ? null : (scope.roles?.size ? scope.roles : null)
+    if (contentChanged) {
+      const otherTargets = affectedChapterIds.filter(cid => cid !== id)
+      const groups = [
+        { chapterIds: [id], mode: null, excludeCastOnly: false },
+        ...(otherTargets.length ? [{ chapterIds: otherTargets, mode: 'multi', excludeCastOnly: false, changedRoles, preservedEnginesByRole }] : []),
+      ]
+      guardResult = guardAffectedTaskGroups(current.book, groups, { allowCancelPaused, selfChapterId: id, confirmedPausedJobIds, confirmedPausedJobs })
+    } else if (affectedChapterIds.length) {
+      guardResult = guardAffectedRoleTasks(current.book, affectedChapterIds, { allowCancelPaused, mode: 'multi', selfChapterId: id, excludeCastOnly: false, confirmedPausedJobIds, confirmedPausedJobs, changedRoles, preservedEnginesByRole })
     }
-  } else {
-    assertIdle(current.book, id)
+  } else if (chapterChanged) {
+    guardResult = assertIdle(current.book, id, null, { allowCancelPaused, confirmedPausedJobIds, confirmedPausedJobs })
   }
   if (chapterChanged) {
     run('UPDATE chapters SET title=?,text=?,characters=length(?),editorial=? WHERE id=?',
@@ -1664,12 +3498,12 @@ function saveProduction({ id, book, base, patch, newId, newBookId, legacy, allow
     remapReviewMarks(id, editorial)
   }
   // 改名只让正文里出现「旧名或新名加冒号」且引用该角色的章节升版本，因为笔录体的朗读文本会变。
-  // 音色变化只升引用该角色的章节，且顺手标脏 voice_dirty。旁白变化仍升全书。
+  // 音色变化仍按原契约递增受影响章节 rev，但模式级 freshness 仅标脏 multi，绝不阻塞 reading 清脏。
   if (changed) run('UPDATE books SET roles_rev=roles_rev+1 WHERE id=?', current.book)
   const bookWide = changed && (!SCOPED_ROLE_REV || scope === 'book')
   let bumped = false
   if (bookWide) {
-    run('UPDATE chapters SET rev=rev+1 WHERE book=?', current.book)
+    run('UPDATE chapters SET rev=rev+1, accepted_plan_sig=NULL, accepted_job_id=NULL WHERE book=?', current.book)
     bumped = true
   } else if (contentChanged || scope.roles?.size || renamed.length) {
     const needles = scope.roles ? [...scope.roles].map(roleId => '"roleId":' + JSON.stringify(roleId)) : []
@@ -1682,12 +3516,21 @@ function saveProduction({ id, book, base, patch, newId, newBookId, legacy, allow
     const self = contentChanged ? 'id=?' : '0'
     if (contentChanged) args.push(id)
     args.push(...needles)
-    run(`UPDATE chapters SET rev=rev+1 WHERE book=? AND (${self} OR ${roleClause} OR ${renameClause})`, ...args, ...renameArgs)
+    run(`UPDATE chapters SET rev=rev+1, accepted_plan_sig=NULL, accepted_job_id=NULL WHERE book=? AND (${self} OR ${roleClause} OR ${renameClause})`, ...args, ...renameArgs)
     bumped = contentChanged || Boolean(get('SELECT 1 hit FROM chapters WHERE id=? AND rev=?', id, current.rev + 1))
   }
+  if (contentChanged) {
+    invalidateDesiredAudio({ chapterIds: [id], modes: ['reading', 'multi'], bumpChapterRev: false })
+  }
   if (changedRoleNames.length && affectedChapterIds.length) {
-    const marks = affectedChapterIds.map(() => '?').join(',')
-    run(`UPDATE chapters SET voice_dirty=1 WHERE id IN (${marks})`, ...affectedChapterIds)
+    const touchedNarrator = scope === 'book' || Boolean(scope?.roles?.has?.(narrator.id))
+    let roleModes = ['multi']
+    if (touchedNarrator) {
+      const bRow = get('SELECT reading_voices AS readingVoices FROM books WHERE id=?', current.book)
+      const rVoices = sanitizeReadingVoices(parse(bRow?.readingVoices))
+      if (!rVoices?.override?.voiceId) roleModes = ['multi', 'reading']
+    }
+    invalidateDesiredAudio({ chapterIds: affectedChapterIds, modes: roleModes, bumpChapterRev: false, alwaysMarkDirty: true })
   }
   return {
     id,
@@ -1695,6 +3538,8 @@ function saveProduction({ id, book, base, patch, newId, newBookId, legacy, allow
     rev: current.rev + Number(bumped),
     rolesRev: current.rolesRev + Number(changed),
     editorialResultJob: editorial?.resultJob ?? null,
+    autoCancelledPausedJobIds: guardResult.autoCancelledPausedJobIds,
+    autoCancelledPausedCount: guardResult.autoCancelledPausedCount,
     ...(voiceEdit ? { affectedChapterIds, changedRoleNames } : {}),
   }
 }
@@ -1795,7 +3640,9 @@ function saveSettings({ expected, changes }) {
     result.revision, json(result.values))
   if (Object.hasOwn(changes, 'audioLimit') && Number.isSafeInteger(changes.audioLimit)) audioLimit = changes.audioLimit
   if (Boolean(current.values?.audioDsp?.trimSilence) !== Boolean(result.values?.audioDsp?.trimSilence)) {
-    run("UPDATE chapters SET rev=rev+1 WHERE id NOT IN (SELECT chapter FROM jobs WHERE state IN ('queued','running','paused'))")
+    const allChapterIds = all('SELECT id FROM chapters').map(r => r.id)
+    run("UPDATE chapters SET rev=rev+1, accepted_plan_sig=NULL, accepted_job_id=NULL WHERE id NOT IN (SELECT chapter FROM jobs WHERE state IN ('queued','running','paused'))")
+    if (allChapterIds.length) invalidateDesiredAudio({ chapterIds: allChapterIds, modes: ['reading', 'multi'], bumpChapterRev: false })
   }
   const prevNarrator = json(current.values?.laivoxNarratorDefault ?? null)
   const nextNarrator = json(result.values?.laivoxNarratorDefault ?? null)
@@ -1805,7 +3652,8 @@ function saveSettings({ expected, changes }) {
   const prevCustomDefaults = json(customDefaults(current.values?.customEngines))
   const nextCustomDefaults = json(customDefaults(result.values?.customEngines))
   if (prevNarrator !== nextNarrator || prevCustomDefaults !== nextCustomDefaults) {
-    run('UPDATE chapters SET voice_dirty=1 WHERE EXISTS(SELECT 1 FROM audio WHERE chapter=chapters.id)')
+    const audioChapterIds = all('SELECT id FROM chapters WHERE EXISTS(SELECT 1 FROM audio WHERE chapter=chapters.id)').map(r => r.id)
+    if (audioChapterIds.length) invalidateDesiredAudio({ chapterIds: audioChapterIds, modes: ['reading', 'multi'], bumpChapterRev: false })
   }
   return result
 }
@@ -2319,9 +4167,13 @@ function listEffectiveLexicon({ bookId = null } = {}) {
 function bumpChaptersForLexiconScope(scope) {
   if (typeof scope === 'string' && scope.startsWith('book:')) {
     const bookId = scope.slice(5)
-    run("UPDATE chapters SET rev=rev+1 WHERE book=? AND id NOT IN (SELECT chapter FROM jobs WHERE state IN ('queued','running','paused'))", bookId)
+    const idleIds = all("SELECT id FROM chapters WHERE book=? AND id NOT IN (SELECT chapter FROM jobs WHERE state IN ('queued','running','paused'))", bookId).map(r => r.id)
+    run("UPDATE chapters SET rev=rev+1, accepted_plan_sig=NULL, accepted_job_id=NULL WHERE book=? AND id NOT IN (SELECT chapter FROM jobs WHERE state IN ('queued','running','paused'))", bookId)
+    if (idleIds.length) invalidateDesiredAudio({ chapterIds: idleIds, modes: ['reading', 'multi'], bumpChapterRev: false })
   } else {
-    run("UPDATE chapters SET rev=rev+1 WHERE id NOT IN (SELECT chapter FROM jobs WHERE state IN ('queued','running','paused'))")
+    const idleIds = all("SELECT id FROM chapters WHERE id NOT IN (SELECT chapter FROM jobs WHERE state IN ('queued','running','paused'))").map(r => r.id)
+    run("UPDATE chapters SET rev=rev+1, accepted_plan_sig=NULL, accepted_job_id=NULL WHERE id NOT IN (SELECT chapter FROM jobs WHERE state IN ('queued','running','paused'))")
+    if (idleIds.length) invalidateDesiredAudio({ chapterIds: idleIds, modes: ['reading', 'multi'], bumpChapterRev: false })
   }
 }
 
@@ -2371,7 +4223,7 @@ function deleteLexicon({ id } = {}) {
   return { id: cleanId, deleted: true }
 }
 
-function consumeProposalAndApplyScriptPatch({ id, session } = {}) {
+function consumeProposalAndApplyScriptPatch({ id, session, allowCancelPaused = false, confirmedPausedJobIds = null, confirmedPausedJobs = null } = {}) {
   if (typeof id !== 'string' || !id || typeof session !== 'string' || !session) throw fault('INVALID_INPUT')
   const row = get("SELECT payload FROM proposals WHERE id=? AND session=? AND state='pending'", id, session)
   if (!row) throw fault('PROPOSAL_NOT_FOUND')
@@ -2386,7 +4238,6 @@ function consumeProposalAndApplyScriptPatch({ id, session } = {}) {
   const chap = get('SELECT id,book,rev,text,editorial FROM chapters WHERE id=?', payload.chapter)
   if (!chap) throw fault('CHAPTER_NOT_FOUND')
   if (chap.rev !== payload.expectedRev) throw fault('VERSION_CONFLICT')
-  assertIdle(chap.book, chap.id)
 
   const parsedEditorial = parse(chap.editorial)
   const edVersion = segmentVersion(parsedEditorial)
@@ -2452,7 +4303,9 @@ function consumeProposalAndApplyScriptPatch({ id, session } = {}) {
       const { next, changed } = applyLineMeta(line, p, true)
       if (!changed) return line
       appliedCount++
-      return { ...next, edited: true }
+      const updated = { ...next, edited: true }
+      delete updated.autoGenerated
+      return updated
     })
   } else {
     const segments = segmentChapter(chap.text, editorial.removed ?? [], edVersion)
@@ -2470,12 +4323,23 @@ function consumeProposalAndApplyScriptPatch({ id, session } = {}) {
     editorial.annotations = annotations
   }
 
+  let guardResult = { autoCancelledPausedJobIds: [], autoCancelledPausedCount: 0 }
   let nextRev = chap.rev
   if (appliedCount > 0) {
-    run('UPDATE chapters SET editorial=?,rev=rev+1 WHERE id=?', json(editorial), chap.id)
+    guardResult = assertIdle(chap.book, chap.id, null, { allowCancelPaused, confirmedPausedJobIds, confirmedPausedJobs })
+    run('UPDATE chapters SET editorial=?,rev=rev+1,accepted_plan_sig=NULL,accepted_job_id=NULL WHERE id=?', json(editorial), chap.id)
+    invalidateDesiredAudio({ chapterIds: [chap.id], modes: ['multi'], bumpChapterRev: false, alwaysMarkDirty: true })
     nextRev = chap.rev + 1
   }
-  return { kind: 'script_patch', chapter: chap.id, rev: nextRev, appliedCount, skippedLocked }
+  return {
+    kind: 'script_patch',
+    chapter: chap.id,
+    rev: nextRev,
+    appliedCount,
+    skippedLocked,
+    autoCancelledPausedJobIds: guardResult.autoCancelledPausedJobIds,
+    autoCancelledPausedCount: guardResult.autoCancelledPausedCount,
+  }
 }
 
 function consumeProposalAndApplyLexicon({ id, session } = {}) {
@@ -2681,7 +4545,7 @@ function extractPresetFromBook({ book, name, description = '', isDefault = false
       voiceMap.push({ rolePattern: role.name, engineRef: voices.override.engine, voiceId: voices.override.voiceId, slot: 'override' })
     }
     for (const [engineKey, voiceId] of Object.entries(voices)) {
-      if (engineKey === 'override' || engineKey === 'locked' || typeof voiceId !== 'string' || !voiceId) continue
+      if (!isEngineVoiceKey(engineKey) || typeof voiceId !== 'string' || !voiceId) continue
       voiceMap.push({ rolePattern: role.name, engineRef: engineKey, voiceId, slot: 'primary' })
     }
   }
@@ -2708,119 +4572,129 @@ function extractPresetFromBook({ book, name, description = '', isDefault = false
   })
 }
 
-function applyPresetVoiceMapToRoles(bookId, voiceMap, { overwriteVoices = false, defaultEngine = null } = {}) {
-  const roleObjs = all('SELECT id,name,gender,age,voices FROM roles WHERE book=? ORDER BY rowid', bookId)
-    .map(r => ({ ...r, voices: parse(r.voices) ?? {} }))
-  const rolesByNameKey = new Map(roleObjs.map(r => [roleNameKey(r.name), r]))
-  const rolesById = new Map(roleObjs.map(r => [r.id, r]))
-  const touchedRoleIds = new Set()
-  const skippedLockedRoles = []
-  let appliedVoices = 0
-  let touchedNarrator = false
-  const overrideTargets = new Set()
-  const crossPlatformPrimaryTargets = new Set()
-  for (const m of voiceMap) {
-    if (m.slot === 'override') overrideTargets.add(roleNameKey(m.rolePattern))
-    else if (defaultEngine && m.engineRef && m.engineRef !== defaultEngine) crossPlatformPrimaryTargets.add(roleNameKey(m.rolePattern))
+function applyPresetVoiceMapToRoles(bookId, voiceMap, { overwriteVoices = false, defaultEngine = null, dryRun = false } = {}) {
+  const roleObjs = all('SELECT id,name,gender,age,voices,meta FROM roles WHERE book=? ORDER BY rowid', bookId)
+    .map(r => ({ ...r, voices: parse(r.voices) ?? {}, meta: parse(r.meta) }))
+  const projected = projectPresetVoiceMap({
+    roles: roleObjs,
+    voiceMap,
+    overwriteVoices,
+    defaultEngine,
+    narrator,
+  })
+  if (!dryRun) {
+    for (const write of projected.plannedWrites) {
+      run(`INSERT INTO roles(book,id,name,gender,age,voices) VALUES(?,?,?,?,?,?)
+        ON CONFLICT(book,id) DO UPDATE SET voices=excluded.voices`,
+      bookId, write.id, write.name, write.gender, write.age, json(write.voices))
+    }
   }
-  for (const mapping of voiceMap) {
-    if (!ALLOWED_ENGINE_REF(mapping.engineRef)) continue
-    const isNarratorPattern = mapping.rolePattern === narrator.id || roleNameKey(mapping.rolePattern) === roleNameKey(narrator.name)
-    let role = rolesById.get(mapping.rolePattern) ?? rolesByNameKey.get(roleNameKey(mapping.rolePattern))
-    if (!role && isNarratorPattern) {
-      role = { id: narrator.id, name: narrator.name, gender: narrator.gender, age: narrator.age ?? '', voices: {} }
-      rolesById.set(narrator.id, role)
-      rolesByNameKey.set(roleNameKey(narrator.name), role)
-    }
-    if (!role) continue
-    if (role.voices?.locked === true) {
-      if (!skippedLockedRoles.includes(role.name)) skippedLockedRoles.push(role.name)
-      continue
-    }
-    const nextVoices = { ...role.voices }
-    let changed = false
-    if (mapping.slot === 'override') {
-      const existingOv = nextVoices.override
-      const sameOv = existingOv?.engine === mapping.engineRef && existingOv?.voiceId === mapping.voiceId
-      if ((!existingOv || overwriteVoices) && !sameOv) {
-        nextVoices.override = { engine: mapping.engineRef, voiceId: mapping.voiceId }
-        changed = true
-      }
-    } else {
-      const existingVoice = nextVoices[mapping.engineRef]
-      if ((!existingVoice || overwriteVoices) && existingVoice !== mapping.voiceId) {
-        nextVoices[mapping.engineRef] = mapping.voiceId
-        changed = true
-      }
-      const isCrossPlatform = Boolean(defaultEngine && mapping.engineRef !== defaultEngine)
-      if (isCrossPlatform && !overrideTargets.has(roleNameKey(role.name)) && !overrideTargets.has(roleNameKey(role.id))) {
-        const existingOv = nextVoices.override
-        const sameOv = existingOv?.engine === mapping.engineRef && existingOv?.voiceId === mapping.voiceId
-        if ((!existingOv || overwriteVoices) && !sameOv) {
-          nextVoices.override = { engine: mapping.engineRef, voiceId: mapping.voiceId }
-          changed = true
-        }
-      } else if (overwriteVoices && nextVoices.override
-        && !overrideTargets.has(roleNameKey(role.name)) && !overrideTargets.has(roleNameKey(role.id))
-        && !crossPlatformPrimaryTargets.has(roleNameKey(role.name)) && !crossPlatformPrimaryTargets.has(roleNameKey(role.id))) {
-        delete nextVoices.override
-        changed = true
-      }
-    }
-    if (!changed) continue
-    role.voices = nextVoices
-    run(`INSERT INTO roles(book,id,name,gender,age,voices) VALUES(?,?,?,?,?,?)
-      ON CONFLICT(book,id) DO UPDATE SET voices=excluded.voices`,
-    bookId, role.id, role.name, role.gender ?? '', role.age ?? '', json(nextVoices))
-    if (role.id === narrator.id) touchedNarrator = true
-    else touchedRoleIds.add(role.id)
-    appliedVoices += 1
+  return {
+    appliedVoices: projected.appliedVoices,
+    skippedLockedRoles: projected.skippedLockedRoles,
+    touchedNarrator: projected.touchedNarrator,
+    touchedRoleIds: projected.touchedRoleIds,
+    plannedWrites: projected.plannedWrites,
   }
-  return { appliedVoices, skippedLockedRoles, touchedNarrator, touchedRoleIds }
 }
 
-function applyPresetToBook({ presetId, book, overwriteVoices = false, applyDsp = false } = {}) {
+function applyPresetToBook({ presetId, book, overwriteVoices = false, applyDsp = false, allowCancelPaused = false, confirmedPausedJobIds = null, confirmedPausedJobs = null } = {}) {
+  const policy = parseAllowCancelPausedPolicy(allowCancelPaused)
   if (typeof presetId !== 'string' || !presetId.trim() || typeof book !== 'string' || !book.trim()) throw fault('INVALID_INPUT')
   const presetRow = get('SELECT * FROM presets WHERE id=?', presetId.trim())
   if (!presetRow) throw fault('PRESET_NOT_FOUND')
   const bookId = book.trim()
   const bookRow = get('SELECT id, default_engine FROM books WHERE id=? AND NOT EXISTS(SELECT 1 FROM chat_readings WHERE book=?)', bookId, bookId)
   if (!bookRow) throw fault('BOOK_NOT_FOUND')
-  assertIdle(bookId)
   const preset = presetProjection(presetRow)
   const effectiveDefaultEngine = bookRow.default_engine ?? settings().values?.engine ?? preset.defaultEngine ?? 'edge'
 
-  const { appliedVoices, skippedLockedRoles, touchedNarrator, touchedRoleIds } = applyPresetVoiceMapToRoles(bookId, preset.voiceMap, { overwriteVoices, defaultEngine: effectiveDefaultEngine })
-  if (appliedVoices > 0) {
-    run('UPDATE books SET roles_rev=roles_rev+1 WHERE id=?', bookId)
-    if (!SCOPED_ROLE_REV || touchedNarrator) {
-      run('UPDATE chapters SET rev=rev+1 WHERE book=?', bookId)
-    } else if (touchedRoleIds.size) {
-      const needles = [...touchedRoleIds].map(roleId => '"roleId":' + JSON.stringify(roleId))
-      const roleClause = needles.map(() => "instr(ifnull(editorial,''), ?) > 0").join(' OR ')
-      run(`UPDATE chapters SET rev=rev+1 WHERE book=? AND (${roleClause})`, bookId, ...needles)
-    }
-  }
-
+  // 同一事务内先计算真实变更（跳过 locked 角色、算新增词典与 DSP 变化），再按真实影响范围执行守卫
+  const voicePlan = applyPresetVoiceMapToRoles(bookId, preset.voiceMap, { overwriteVoices, defaultEngine: effectiveDefaultEngine, dryRun: true })
   const existingRules = all('SELECT term,replacement,preceded_by,followed_by FROM lexicon WHERE scope IN (?, ?)', 'global', `book:${bookId}`)
   const ruleKey = r => `${r.term}\0${r.replacement}\0${r.precededBy ?? r.preceded_by ?? ''}\0${r.followedBy ?? r.followed_by ?? ''}`
   const existingSet = new Set(existingRules.map(ruleKey))
-  let addedLexiconCount = 0
+  const currentLexiconCount = get('SELECT count(*) total FROM lexicon WHERE scope=?', `book:${bookId}`)?.total ?? 0
+  const lexiconToAdd = []
   for (const item of preset.lexicon) {
     if (existingSet.has(ruleKey(item))) continue
-    const count = get('SELECT count(*) total FROM lexicon WHERE scope=?', `book:${bookId}`)?.total ?? 0
-    if (count >= LEXICON_LIMIT_PER_SCOPE) break
+    if (currentLexiconCount + lexiconToAdd.length >= LEXICON_LIMIT_PER_SCOPE) break
+    existingSet.add(ruleKey(item))
+    lexiconToAdd.push(item)
+  }
+  const currentSettings = applyDsp ? settings() : null
+  const dspChanged = Boolean(applyDsp && json(preset.audioDsp) !== json(currentSettings?.values?.audioDsp))
+
+  if (voicePlan.appliedVoices === 0 && lexiconToAdd.length === 0 && !dspChanged) {
+    return {
+      book: bookId,
+      presetId: preset.id,
+      appliedVoices: 0,
+      skippedLockedRoles: voicePlan.skippedLockedRoles,
+      addedLexiconCount: 0,
+      autoCancelledPausedJobIds: [],
+      autoCancelledPausedCount: 0,
+    }
+  }
+
+  let guardResult = { autoCancelledPausedJobIds: [], autoCancelledPausedCount: 0 }
+  let presetAffectedChapterIds = []
+  if (lexiconToAdd.length > 0 || dspChanged || voicePlan.touchedNarrator || !SCOPED_ROLE_REV) {
+    guardResult = assertIdle(bookId, null, null, { allowCancelPaused: policy, confirmedPausedJobIds, confirmedPausedJobs })
+  } else if (voicePlan.touchedRoleIds.size > 0) {
+    const needles = [...voicePlan.touchedRoleIds].map(roleId => '"roleId":' + JSON.stringify(roleId))
+    const roleClause = needles.map(() => "instr(ifnull(editorial,''), ?) > 0").join(' OR ')
+    presetAffectedChapterIds = all(`SELECT id FROM chapters WHERE book=? AND (${roleClause})`, bookId, ...needles).map(r => r.id)
+    if (presetAffectedChapterIds.length) {
+      guardResult = guardAffectedRoleTasks(bookId, presetAffectedChapterIds, {
+        allowCancelPaused: policy,
+        mode: 'multi',
+        excludeCastOnly: false,
+        confirmedPausedJobIds,
+        confirmedPausedJobs,
+        changedRoles: voicePlan.touchedRoleIds,
+      })
+    }
+  }
+
+  for (const write of voicePlan.plannedWrites) {
+    run(`INSERT INTO roles(book,id,name,gender,age,voices) VALUES(?,?,?,?,?,?)
+      ON CONFLICT(book,id) DO UPDATE SET voices=excluded.voices`,
+    bookId, write.id, write.name, write.gender, write.age, json(write.voices))
+  }
+  const { appliedVoices, skippedLockedRoles, touchedNarrator, touchedRoleIds } = voicePlan
+  if (appliedVoices > 0) {
+    run('UPDATE books SET roles_rev=roles_rev+1 WHERE id=?', bookId)
+    if (!SCOPED_ROLE_REV || touchedNarrator) {
+      run('UPDATE chapters SET rev=rev+1, accepted_plan_sig=NULL, accepted_job_id=NULL WHERE book=?', bookId)
+      invalidateDesiredAudio({ book: bookId, modes: ['reading', 'multi'], bumpChapterRev: false, alwaysMarkDirty: true })
+    } else if (touchedRoleIds.size) {
+      const needles = [...touchedRoleIds].map(roleId => '"roleId":' + JSON.stringify(roleId))
+      const roleClause = needles.map(() => "instr(ifnull(editorial,''), ?) > 0").join(' OR ')
+      run(`UPDATE chapters SET rev=rev+1, accepted_plan_sig=NULL, accepted_job_id=NULL WHERE book=? AND (${roleClause})`, bookId, ...needles)
+      if (presetAffectedChapterIds.length) {
+        invalidateDesiredAudio({ chapterIds: presetAffectedChapterIds, modes: ['multi'], bumpChapterRev: false, alwaysMarkDirty: true })
+      }
+    }
+  }
+
+  let addedLexiconCount = 0
+  for (const item of lexiconToAdd) {
     run(`INSERT INTO lexicon(id,scope,term,replacement,preceded_by,followed_by,case_sensitive,enabled,priority,updated) VALUES(?,?,?,?,?,?,?,?,?,?)`,
       randomUUID(), `book:${bookId}`, item.term, item.replacement, item.precededBy ?? '', item.followedBy ?? '',
       item.caseSensitive ? 1 : 0, item.enabled === false ? 0 : 1, item.priority ?? 0, Date.now())
-    existingSet.add(ruleKey(item))
     addedLexiconCount += 1
   }
-  if (addedLexiconCount > 0) bumpChaptersForLexiconScope(`book:${bookId}`)
+  if (addedLexiconCount > 0) {
+    bumpChaptersForLexiconScope(`book:${bookId}`)
+    invalidateDesiredAudio({ book: bookId, modes: ['reading', 'multi'], bumpChapterRev: false, alwaysMarkDirty: true })
+  }
+  if (dspChanged) {
+    invalidateDesiredAudio({ book: bookId, modes: ['reading', 'multi'], bumpChapterRev: false, alwaysMarkDirty: true })
+  }
 
   let settingsResult = null
   if (applyDsp) {
-    const currentSettings = settings()
     settingsResult = saveSettings({ expected: currentSettings.revision, changes: { audioDsp: preset.audioDsp } })
   }
 
@@ -2830,6 +4704,8 @@ function applyPresetToBook({ presetId, book, overwriteVoices = false, applyDsp =
     appliedVoices,
     skippedLockedRoles,
     addedLexiconCount,
+    autoCancelledPausedJobIds: guardResult.autoCancelledPausedJobIds,
+    autoCancelledPausedCount: guardResult.autoCancelledPausedCount,
     ...(settingsResult ? { settingsRevision: settingsResult.revision } : {}),
   }
 }
@@ -2927,7 +4803,7 @@ function segmentAudio({ jobId, partIndex, expectedKeyHash = null } = {}) {
   return { chapter: job.chapter, key: part.key, keyHash: hashOf(part.key), ...row }
 }
 
-function importArchiveAtomic({ bookTitle, defaultEngine = null, editorialProvider = 'builtin', voiceRule = 2, roles = [], lexicon = [], preset = null, chapters = [] } = {}) {
+function importArchiveAtomic({ bookTitle, defaultEngine = null, readingVoices = null, editorialProvider = 'builtin', voiceRule = 2, roles = [], lexicon = [], preset = null, chapters = [] } = {}) {
   const title = typeof bookTitle === 'string' && bookTitle.trim() ? bookTitle.trim().slice(0, 180) : ''
   if (!title || !Array.isArray(chapters) || !chapters.length || chapters.length > 5000) throw fault('INVALID_INPUT')
 
@@ -2946,10 +4822,14 @@ function importArchiveAtomic({ bookTitle, defaultEngine = null, editorialProvide
 
   const now = Date.now()
   const bookId = randomUUID()
-  const cleanDefaultEngine = typeof defaultEngine === 'string' && defaultEngine.trim() ? defaultEngine.trim().slice(0, 64) : null
+  const fallbackDef = typeof settings().values?.engine === 'string' && settings().values.engine.trim() ? settings().values.engine.trim() : 'edge'
+  const cleanDefaultEngine = typeof defaultEngine === 'string' && defaultEngine.trim() ? defaultEngine.trim().slice(0, 64) : fallbackDef
   const cleanEditorialProvider = typeof editorialProvider === 'string' && editorialProvider.trim() ? editorialProvider.trim().slice(0, 64) : null
-  run('INSERT INTO books(id,title,fingerprint,created,roles_rev,voice_rule,default_engine,editorial_provider) VALUES(?,?,NULL,?,0,?,?,?)',
-    bookId, title, now, Number.isInteger(voiceRule) ? voiceRule : VOICE_RULE_LATEST, cleanDefaultEngine, cleanEditorialProvider)
+  const narratorRole = roles.find(r => r?.id === 'narrator')
+  const cleanedReadingVoices = sanitizeReadingVoices(readingVoices ?? narratorRole?.voices ?? null)
+  const readingVoicesJson = Object.keys(cleanedReadingVoices).length ? json(cleanedReadingVoices) : null
+  run('INSERT INTO books(id,title,fingerprint,created,roles_rev,voice_rule,default_engine,editorial_provider,reading_voices) VALUES(?,?,NULL,?,0,?,?,?,?)',
+    bookId, title, now, Number.isInteger(voiceRule) ? voiceRule : VOICE_RULE_LATEST, cleanDefaultEngine, cleanEditorialProvider, readingVoicesJson)
 
   for (const role of roles) {
     if (!role?.id || !role?.name) continue
@@ -3117,19 +4997,7 @@ function mergeChapterMentionLists(targetList, sourceList) {
 }
 
 function mergeAliases(existingList, extras, selfName) {
-  const selfKey = roleNameKey(selfName)
-  const seen = new Set([selfKey])
-  const out = []
-  for (const item of [...(Array.isArray(existingList) ? existingList : []), ...(extras ?? [])]) {
-    const clean = typeof item === 'string' ? item.normalize('NFKC').trim().slice(0, 48) : ''
-    if (!clean) continue
-    const k = roleNameKey(clean)
-    if (!k || seen.has(k)) continue
-    seen.add(k)
-    out.push(clean)
-    if (out.length >= 16) break
-  }
-  return out
+  return mergeRoleAliases(existingList, extras, selfName)
 }
 
 function mergeCloudRoles({ book, characters } = {}) {
@@ -3169,27 +5037,9 @@ function mergeCloudRoles({ book, characters } = {}) {
     const charAliases = Array.isArray(char.aliases)
       ? char.aliases.map(a => String(a ?? '').normalize('NFKC').trim().slice(0, 48)).filter(Boolean)
       : []
-    const incomingKeys = new Set([rawKey, ...charAliases.map(roleNameKey).filter(Boolean)])
-
-    let matched = null
-    const matchedRoleId = typeof char._matchedRoleId === 'string' && char._matchedRoleId.trim() ? char._matchedRoleId.trim() : ''
-    if (matchedRoleId && matchedRoleId !== narrator.id && byId.has(matchedRoleId)) {
-      matched = byId.get(matchedRoleId)
-    }
-    if (!matched && charId) {
-      matched = rows.find(r => r.id !== narrator.id && r.meta?.cloudCharacterId === charId) ?? null
-    }
-    if (!matched) {
-      matched = rows.find(r => r.id !== narrator.id && roleNameKey(r.name) === rawKey) ?? null
-    }
-    if (!matched) {
-      const aliasHits = rows.filter(r => {
-        if (r.id === narrator.id) return false
-        const rKeys = [roleNameKey(r.name), ...(Array.isArray(r.meta?.aliases) ? r.meta.aliases.map(roleNameKey) : [])].filter(Boolean)
-        return rKeys.some(k => incomingKeys.has(k))
-      })
-      if (aliasHits.length === 1) matched = aliasHits[0]
-    }
+    const match = matchCloudRole(rows, char, { narratorId: narrator.id })
+    if (match.skip) continue
+    const matched = match.matched
 
     const gender = normalizeGender(char.gender)
     const age = normalizeCloudAge(char.age_group ?? char.age)
@@ -3202,7 +5052,7 @@ function mergeCloudRoles({ book, characters } = {}) {
       const prevJson = json({ name: matched.name, gender: matched.gender, age: matched.age, meta: matched.meta })
       let nextName = matched.name
       const extraAliases = [...charAliases]
-      if (GENERIC_PROVISIONAL_ROLE_NAMES.has(matched.name) && !GENERIC_PROVISIONAL_ROLE_NAMES.has(rawName) && !nameTaken(rawName, matched.id)) {
+      if (GENERIC_PROVISIONAL_ROLE_NAMES.has(matched.name) && !GENERIC_PROVISIONAL_ROLE_NAMES.has(rawName) && !isGenericRoleName(rawName) && !nameTaken(rawName, matched.id)) {
         extraAliases.unshift(matched.name)
         nextName = rawName
       } else if (roleNameKey(matched.name) !== rawKey) {
@@ -3234,9 +5084,11 @@ function mergeCloudRoles({ book, characters } = {}) {
       if (charId) byCharId[charId] = matched.id
       byName[rawKey] = matched.id
     } else {
-      let newId = createHash('sha256').update(rawKey).digest('hex').slice(0, 24)
-      if (byId.has(newId)) newId = createHash('sha256').update(rawKey + ':' + (charId || randomUUID())).digest('hex').slice(0, 24)
-      const nextAliases = mergeAliases([], charAliases, rawName)
+      const displayName = nameTaken(rawName, '') ? allocateDistinctRoleName(rawName, rows) : rawName
+      const distinctKey = roleIdentityKey(displayName)
+      let newId = createHash('sha256').update(distinctKey + (charId ? ':' + charId : '')).digest('hex').slice(0, 24)
+      if (byId.has(newId)) newId = createHash('sha256').update(distinctKey + ':' + (charId || randomUUID())).digest('hex').slice(0, 24)
+      const nextAliases = mergeAliases([], charAliases, displayName)
       const meta = {
         ...(charId ? { cloudCharacterId: charId } : {}),
         ...(nextAliases.length ? { aliases: nextAliases } : {}),
@@ -3247,8 +5099,8 @@ function mergeCloudRoles({ book, characters } = {}) {
       }
       const metaVal = Object.keys(meta).length ? meta : null
       run('INSERT INTO roles(book,id,name,gender,age,voices,meta) VALUES(?,?,?,?,?,?,?)',
-        bookId, newId, rawName, gender, age, '{}', metaVal == null ? null : json(metaVal))
-      const created = { id: newId, name: rawName, gender, age, voices: {}, meta: metaVal }
+        bookId, newId, displayName, gender, age, '{}', metaVal == null ? null : json(metaVal))
+      const created = { id: newId, name: displayName, gender, age, voices: {}, meta: metaVal }
       rows.push(created)
       byId.set(newId, created)
       changed = true
@@ -3328,6 +5180,14 @@ function saveScriptVersionCandidate({ chapter, versionId = null, jobId = null, b
   return scriptVersionRowSummary(get("SELECT * FROM chapter_script_versions WHERE chapter=? AND slot='candidate'", chapter), false)
 }
 
+function isCompleteAudioJobRow(chapterId, audioJob, clearedAt = 0) {
+  return isCompleteBaselineJob(
+    audioJob,
+    key => Boolean(get('SELECT 1 ok FROM audio WHERE chapter=? AND key=?', chapterId, key)),
+    { chapterId, audioClearedAt: clearedAt, allowVoiceUpdateOnly: true },
+  )
+}
+
 function getScriptVersionSlot({ chapter, slot, includeBody = false } = {}) {
   if (typeof chapter !== 'string' || !chapter || !['candidate', 'previous'].includes(slot)) throw fault('INVALID_INPUT')
   const row = get('SELECT * FROM chapter_script_versions WHERE chapter=? AND slot=?', chapter, slot)
@@ -3337,14 +5197,10 @@ function getScriptVersionSlot({ chapter, slot, includeBody = false } = {}) {
     const ed = parse(row.editorial_json)
     out.lineCount = Array.isArray(ed?.lines) ? ed.lines.length : 0
     if (out.audioJobId) {
-      const job = get('SELECT id,state,spec,progress FROM jobs WHERE id=? AND chapter=?', out.audioJobId, chapter)
-      const complete = Boolean(job && job.state === 'completed' && job.spec && parse(job.spec)?.purpose === 'generate'
-        && parse(job.progress)?.partsOpen !== true
-        && (() => {
-          const parts = parse(job.progress)?.parts ?? []
-          return parts.length > 0 && parts.every(part => Boolean(get('SELECT 1 ok FROM audio WHERE chapter=? AND key=?', chapter, part.key)))
-        })())
-      out.hasCompleteAudio = complete
+      const chRow = get('SELECT playback FROM chapters WHERE id=?', chapter)
+      const clearedAt = resolveAudioClearedAt(parse(chRow?.playback))
+      const job = get('SELECT id,state,spec,progress,created,completed_at FROM jobs WHERE id=? AND chapter=?', out.audioJobId, chapter)
+      out.hasCompleteAudio = isCompleteAudioJobRow(chapter, job, clearedAt)
     } else {
       out.hasCompleteAudio = false
     }
@@ -3365,95 +5221,58 @@ function deleteScriptVersionSlot({ chapter, slot = 'candidate', expectedVersionI
 }
 
 function findMatchedCompleteAudioJob(chapterId, chapterRev) {
+  const chRow = get('SELECT playback FROM chapters WHERE id=?', chapterId)
+  const clearedAt = resolveAudioClearedAt(parse(chRow?.playback))
+  const clearGuard = clearedAt > 0 ? 'AND j.created > ? AND coalesce(j.completed_at, j.created) > ?' : ''
+  const clearArgs = clearedAt > 0 ? [clearedAt, clearedAt] : []
   const row = get(`SELECT j.* FROM jobs j
     WHERE j.chapter=? AND j.rev=? AND j.state='completed'
       AND json_extract(j.spec,'$.purpose')='generate'
+      AND coalesce(json_extract(j.spec,'$.retake'), 0) = 0
+      AND (
+        coalesce(json_extract(j.spec,'$.voiceUpdateOnly'), 0) = 1
+        OR (
+          json_extract(j.spec,'$.only') IS NULL
+          AND coalesce(json_array_length(j.spec,'$.ranges'), 0) = 0
+          AND coalesce(json_array_length(j.spec,'$.partIds'), 0) = 0
+          AND coalesce(json_array_length(j.progress,'$.ranges'), 0) = 0
+          AND coalesce(json_array_length(j.progress,'$.partIds'), 0) = 0
+        )
+      )
       AND json_extract(j.progress,'$.partsOpen') IS NOT 1
-      AND EXISTS (SELECT 1 FROM json_each(j.progress,'$.parts'))
+      AND json_array_length(j.progress,'$.parts') > 0
       AND NOT EXISTS (
         SELECT 1 FROM json_each(j.progress,'$.parts') p
         WHERE NOT EXISTS (SELECT 1 FROM audio a WHERE a.chapter=j.chapter AND a.key=json_extract(p.value,'$.key'))
       )
-    ORDER BY coalesce(j.completed_at, j.created) DESC, j.created DESC, j.rowid DESC LIMIT 1`, chapterId, chapterRev)
+      ${clearGuard}
+    ORDER BY CASE WHEN json_extract(j.spec,'$.mode')='multi' THEN 0 ELSE 1 END,
+      coalesce(j.completed_at, j.created) DESC, j.created DESC, j.rowid DESC LIMIT 1`, chapterId, chapterRev, ...clearArgs)
   return row ? unpack(row) : null
 }
 
 function applyRoleOpsIdempotent(bookId, roleOps = [], editorial = null) {
   const rows = all('SELECT id,name,gender,age,voices,meta FROM roles WHERE book=? ORDER BY rowid', bookId)
     .map(r => ({ ...r, voices: parse(r.voices) ?? {}, meta: parse(r.meta) }))
-  const byId = new Map(rows.map(r => [r.id, r]))
-  const byNameKey = new Map()
-  for (const r of rows) {
-    byNameKey.set(roleNameKey(r.name), r)
-    for (const alias of (Array.isArray(r.meta?.aliases) ? r.meta.aliases : [])) {
-      const ak = roleNameKey(alias)
-      if (ak && !byNameKey.has(ak)) byNameKey.set(ak, r)
-    }
+  const projected = projectCandidateRoleOps({
+    bookRoles: rows,
+    roleOps,
+    editorial,
+    narrator,
+  })
+  for (const ins of projected.roleInserts) {
+    run('INSERT INTO roles(book,id,name,gender,age,voices,meta) VALUES(?,?,?,?,?,?,?) ON CONFLICT(book,id) DO NOTHING',
+      bookId, ins.id, ins.name, ins.gender, ins.age, json(ins.voices ?? {}), ins.meta == null ? null : json(ins.meta))
   }
-  const remap = new Map()
-  let rolesChanged = false
-  for (const op of Array.isArray(roleOps) ? roleOps : []) {
-    if (!op || typeof op !== 'object') continue
-    const tempId = op.roleId ?? op.id
-    const rawName = typeof op.name === 'string' ? op.name.trim() : ''
-    if (!tempId || tempId === narrator.id) continue
-    const nameKey = rawName ? roleNameKey(rawName) : ''
-    const existing = byId.get(tempId) ?? (nameKey ? byNameKey.get(nameKey) : null)
-    if (existing) {
-      remap.set(tempId, existing.id)
-      const prevMeta = existing.meta && typeof existing.meta === 'object' ? existing.meta : {}
-      const incomingMeta = op.meta && typeof op.meta === 'object' ? op.meta : {}
-      const nextAliases = mergeAliases(prevMeta.aliases, Array.isArray(incomingMeta.aliases) ? incomingMeta.aliases : [], existing.name)
-      const nextMeta = {
-        ...prevMeta,
-        ...(prevMeta.cloudCharacterId || incomingMeta.cloudCharacterId ? { cloudCharacterId: prevMeta.cloudCharacterId || incomingMeta.cloudCharacterId } : {}),
-        ...(nextAliases.length ? { aliases: nextAliases } : {}),
-        ...(prevMeta.personality || incomingMeta.personality ? { personality: prevMeta.personality || incomingMeta.personality } : {}),
-        ...(prevMeta.stableIdentity || incomingMeta.stableIdentity ? { stableIdentity: prevMeta.stableIdentity || incomingMeta.stableIdentity } : {}),
-        ...(prevMeta.qwenVoiceDesign || incomingMeta.qwenVoiceDesign ? { qwenVoiceDesign: prevMeta.qwenVoiceDesign || incomingMeta.qwenVoiceDesign } : {}),
-        ...(prevMeta.sampleText || incomingMeta.sampleText ? { sampleText: prevMeta.sampleText || incomingMeta.sampleText } : {}),
-      }
-      const nextMetaVal = Object.keys(nextMeta).length ? nextMeta : null
-      const nextGender = existing.gender || normalizeGender(op.gender)
-      const nextAge = existing.age || (ROLE_AGES.includes(op.age) ? op.age : '')
-      if (json({ g: nextGender, a: nextAge, m: nextMetaVal }) !== json({ g: existing.gender, a: existing.age, m: existing.meta })) {
-        run('UPDATE roles SET gender=?,age=?,meta=? WHERE book=? AND id=?',
-          nextGender, nextAge, nextMetaVal == null ? null : json(nextMetaVal), bookId, existing.id)
-        existing.gender = nextGender
-        existing.age = nextAge
-        existing.meta = nextMetaVal
-        rolesChanged = true
-      }
-    } else if (rawName) {
-      const insertId = tempId
-      const metaObj = op.meta && typeof op.meta === 'object' ? op.meta : null
-      const gender = normalizeGender(op.gender)
-      const age = ROLE_AGES.includes(op.age) ? op.age : ''
-      run('INSERT INTO roles(book,id,name,gender,age,voices,meta) VALUES(?,?,?,?,?,?,?) ON CONFLICT(book,id) DO NOTHING',
-        bookId, insertId, rawName, gender, age, '{}', metaObj == null ? null : json(metaObj))
-      const created = { id: insertId, name: rawName, gender, age, voices: {}, meta: metaObj }
-      byId.set(insertId, created)
-      if (nameKey) byNameKey.set(nameKey, created)
-      remap.set(tempId, insertId)
-      rolesChanged = true
-    }
+  for (const upd of projected.roleUpdates) {
+    run('UPDATE roles SET gender=?,age=?,meta=? WHERE book=? AND id=?',
+      upd.gender, upd.age, upd.meta == null ? null : json(upd.meta), bookId, upd.id)
   }
-  let mappedEditorial = editorial
-  if (editorial && remap.size) {
-    const mapRoleId = id => (remap.has(id) ? remap.get(id) : id)
-    mappedEditorial = { ...editorial }
-    if (Array.isArray(editorial.lines)) {
-      mappedEditorial.lines = editorial.lines.map(line => line?.roleId ? { ...line, roleId: mapRoleId(line.roleId) } : line)
-    }
-    if (editorial.annotations && typeof editorial.annotations === 'object' && !Array.isArray(editorial.annotations)) {
-      const nextAnn = {}
-      for (const [k, v] of Object.entries(editorial.annotations)) {
-        nextAnn[k] = v?.roleId ? { ...v, roleId: mapRoleId(v.roleId) } : v
-      }
-      mappedEditorial.annotations = nextAnn
-    }
+  return {
+    editorial: projected.editorial,
+    rolesChanged: projected.rolesChanged,
+    roleRemap: projected.roleRemap,
   }
-  return { editorial: mappedEditorial, rolesChanged, roleRemap: Object.fromEntries(remap) }
 }
 
 function collectBookRoleNames(bookId) {
@@ -3465,7 +5284,7 @@ function collectBookRoleNames(bookId) {
   return out
 }
 
-function adoptScriptVersionCandidate({ chapter, candidateVersionId, baseRev, currentEditorialSig = null, forceOverwriteEdits = false, presetId = null } = {}) {
+function adoptScriptVersionCandidate({ chapter, candidateVersionId, baseRev, currentEditorialSig = null, forceOverwriteEdits = false, presetId = null, allowCancelPaused = false, confirmedPausedJobIds = null, confirmedPausedJobs = null } = {}) {
   if (typeof chapter !== 'string' || !chapter || typeof candidateVersionId !== 'string' || !candidateVersionId) {
     throw fault('INVALID_INPUT')
   }
@@ -3485,7 +5304,7 @@ function adoptScriptVersionCandidate({ chapter, candidateVersionId, baseRev, cur
   if (!forceOverwriteEdits && cand.base_editorial_sig && currentEditorialSig !== null && cand.base_editorial_sig !== currentEditorialSig) {
     throw fault('CANDIDATE_BASE_MODIFIED', { candidateVersionId: cand.version_id })
   }
-  assertIdle(current.book, chapter)
+  const guardResult = assertIdle(current.book, chapter, null, { allowCancelPaused, confirmedPausedJobIds, confirmedPausedJobs })
   const prevEditorial = parse(current.editorial)
   if (prevEditorial) {
     const matchedAudio = findMatchedCompleteAudioJob(chapter, current.rev)
@@ -3524,7 +5343,8 @@ function adoptScriptVersionCandidate({ chapter, candidateVersionId, baseRev, cur
   delete nextEditorial._pendingPresetId
   delete nextEditorial.roleNames
   if (applied.rolesChanged) run('UPDATE books SET roles_rev=roles_rev+1 WHERE id=?', current.book)
-  run('UPDATE chapters SET rev=rev+1, editorial=? WHERE id=? AND rev=?', json(nextEditorial), chapter, current.rev)
+  run('UPDATE chapters SET rev=rev+1, editorial=?, accepted_plan_sig=NULL, accepted_job_id=NULL WHERE id=? AND rev=?', json(nextEditorial), chapter, current.rev)
+  invalidateDesiredAudio({ chapterIds: [chapter], modes: ['reading', 'multi'], bumpChapterRev: false })
   if (effectivePreset && typeof applyPresetRolesForActiveJob === 'function') {
     applyPresetRolesForActiveJob({ presetId: effectivePreset, book: current.book })
   }
@@ -3538,10 +5358,12 @@ function adoptScriptVersionCandidate({ chapter, candidateVersionId, baseRev, cur
     editorialResultJob: nextEditorial.resultJob ?? null,
     roleRemap: applied.roleRemap,
     rolesChanged: applied.rolesChanged,
+    autoCancelledPausedJobIds: guardResult.autoCancelledPausedJobIds,
+    autoCancelledPausedCount: guardResult.autoCancelledPausedCount,
   }
 }
 
-function pinChapterPlayback({ chapter, jobId = null, expectedPlaybackRev = null, position = null, unpin = false } = {}) {
+function pinChapterPlayback({ chapter, jobId = null, expectedPlaybackRev = null, position = null, unpin = false, switchId = null } = {}) {
   if (typeof chapter !== 'string' || !chapter) throw fault('INVALID_INPUT')
   if (!unpin && (typeof jobId !== 'string' || !jobId)) throw fault('INVALID_INPUT')
   const row = get('SELECT playback, playback_rev AS playbackRev FROM chapters WHERE id=?', chapter)
@@ -3550,10 +5372,19 @@ function pinChapterPlayback({ chapter, jobId = null, expectedPlaybackRev = null,
     throw fault('PLAYBACK_CONFLICT', { playbackRev: row.playbackRev })
   }
   if (typeof jobId === 'string' && jobId) {
-    const job = get('SELECT id FROM jobs WHERE id=? AND chapter=?', jobId, chapter)
-    if (!job) throw fault('JOB_NOT_FOUND')
+    const job = get('SELECT id, created, completed_at FROM jobs WHERE id=? AND chapter=?', jobId, chapter)
+    if (!job || !isJobAfterAudioClear(job, resolveAudioClearedAt(parse(row.playback)))) throw fault('JOB_NOT_FOUND')
+    const hasAudio = get(
+      `SELECT 1 AS hit FROM jobs j JOIN json_each(j.progress,'$.parts') p
+       JOIN audio a ON a.chapter=j.chapter AND a.key=json_extract(p.value,'$.key')
+       WHERE j.id=? AND j.chapter=? LIMIT 1`,
+      jobId, chapter,
+    )
+    if (!hasAudio) throw fault('JOB_NOT_FOUND')
   }
   const prev = parse(row.playback) ?? {}
+  if (switchId) prev.switchId = switchId
+  else delete prev.switchId
   const now = Date.now()
   if (unpin) {
     const hasStart = Number.isSafeInteger(position?.start) && position.start >= 0
@@ -3603,7 +5434,7 @@ function pinChapterPlayback({ chapter, jobId = null, expectedPlaybackRev = null,
   return { ok: true, jobId, pinnedJob: jobId, playbackRev: updated.playbackRev, pinnedAt: now, pinMode: 'explicit' }
 }
 
-function restorePreviousScriptVersion({ chapter, baseRev, missingRoleAction = null } = {}) {
+function restorePreviousScriptVersion({ chapter, baseRev, missingRoleAction = null, allowCancelPaused = false, confirmedPausedJobIds = null, confirmedPausedJobs = null } = {}) {
   if (typeof chapter !== 'string' || !chapter) throw fault('INVALID_INPUT')
   const current = get('SELECT c.*, b.roles_rev AS rolesRev FROM chapters c JOIN books b ON b.id=c.book WHERE c.id=?', chapter)
   if (!current) throw fault('CHAPTER_NOT_FOUND')
@@ -3613,7 +5444,6 @@ function restorePreviousScriptVersion({ chapter, baseRev, missingRoleAction = nu
   const prevRow = get("SELECT * FROM chapter_script_versions WHERE chapter=? AND slot='previous'", chapter)
   if (!prevRow) throw fault('PREVIOUS_SCRIPT_NOT_FOUND')
   if (hashTextSha256(current.text) !== prevRow.text_sha256) throw fault('CANDIDATE_STALE')
-  assertIdle(current.book, chapter)
 
   const prevEditorial = parse(prevRow.editorial_json)
   const bookRoles = all('SELECT id,name,meta FROM roles WHERE book=?', current.book)
@@ -3641,6 +5471,7 @@ function restorePreviousScriptVersion({ chapter, baseRev, missingRoleAction = nu
       missingRoles: deletedRoleIds.map(id => ({ id, name: prevEditorial?.roleNames?.[id] || id })),
     }
   }
+  const guardResult = assertIdle(current.book, chapter, null, { allowCancelPaused, confirmedPausedJobIds, confirmedPausedJobs })
   let rolesChanged = false
   const roleRemap = new Map(mergedMap)
   if (deletedRoleIds.length > 0 && missingRoleAction === 'recreate') {
@@ -3678,18 +5509,16 @@ function restorePreviousScriptVersion({ chapter, baseRev, missingRoleAction = nu
     run("DELETE FROM chapter_script_versions WHERE chapter=? AND slot='previous'", chapter)
   }
   if (rolesChanged) run('UPDATE books SET roles_rev=roles_rev+1 WHERE id=?', current.book)
-  run('UPDATE chapters SET rev=rev+1, editorial=? WHERE id=? AND rev=?', json(restoredEditorial), chapter, current.rev)
+  run('UPDATE chapters SET rev=rev+1, editorial=?, accepted_plan_sig=NULL, accepted_job_id=NULL WHERE id=? AND rev=?', json(restoredEditorial), chapter, current.rev)
+  invalidateDesiredAudio({ chapterIds: [chapter], modes: ['reading', 'multi'], bumpChapterRev: false })
   remapReviewMarks(chapter, restoredEditorial)
 
   let audioRestored = false
   let playbackRev = current.playback_rev
   if (prevRow.audio_job_id) {
-    const audioJob = get('SELECT id,state,spec,progress FROM jobs WHERE id=? AND chapter=?', prevRow.audio_job_id, chapter)
-    const parts = audioJob ? (parse(audioJob.progress)?.parts ?? []) : []
-    const complete = Boolean(audioJob && audioJob.state === 'completed' && parse(audioJob.spec)?.purpose === 'generate'
-      && parse(audioJob.progress)?.partsOpen !== true && parts.length > 0
-      && parts.every(part => Boolean(get('SELECT 1 ok FROM audio WHERE chapter=? AND key=?', chapter, part.key))))
-    if (complete) {
+    const clearedAt = resolveAudioClearedAt(parse(current.playback))
+    const audioJob = get('SELECT id,state,spec,progress,created,completed_at FROM jobs WHERE id=? AND chapter=?', prevRow.audio_job_id, chapter)
+    if (isCompleteAudioJobRow(chapter, audioJob, clearedAt)) {
       const pinned = pinChapterPlayback({ chapter, jobId: prevRow.audio_job_id, expectedPlaybackRev: current.playback_rev })
       audioRestored = true
       playbackRev = pinned.playbackRev
@@ -3705,10 +5534,12 @@ function restorePreviousScriptVersion({ chapter, baseRev, missingRoleAction = nu
     audioJobId: audioRestored ? prevRow.audio_job_id : null,
     playbackRev,
     mergedRoleRemap: Object.fromEntries(mergedMap),
+    autoCancelledPausedJobIds: guardResult.autoCancelledPausedJobIds,
+    autoCancelledPausedCount: guardResult.autoCancelledPausedCount,
   }
 }
 
-function saveRoleBook({ book, baseRolesRev, roles: rolePatches = [], seq = null, allowCancelPaused = false } = {}) {
+function saveRoleBook({ book, baseRolesRev, roles: rolePatches = [], seq = null, allowCancelPaused = false, confirmedPausedJobIds = null, confirmedPausedJobs = null } = {}) {
   if (typeof book !== 'string' || !book || !Array.isArray(rolePatches) || !rolePatches.length) {
     throw fault('INVALID_INPUT')
   }
@@ -3722,7 +5553,7 @@ function saveRoleBook({ book, baseRolesRev, roles: rolePatches = [], seq = null,
     }))
     throw fault('VERSION_CONFLICT', { book, rolesRev: bookRow.rolesRev, roles: latestRoles })
   }
-  const { roles, changed, scope, renamed, changedRoleNames } = applyRoles(book, rolePatches)
+  const { roles, changed, scope, renamed, changedRoleNames, preservedEnginesByRole } = applyRoles(book, rolePatches)
   let affectedChapterIds = []
   if (scope === 'book') {
     affectedChapterIds = all('SELECT id FROM chapters WHERE book=?', book).map(r => r.id)
@@ -3731,13 +5562,15 @@ function saveRoleBook({ book, baseRolesRev, roles: rolePatches = [], seq = null,
     const roleClause = needles.map(() => "instr(ifnull(editorial,''), ?) > 0").join(' OR ')
     affectedChapterIds = all(`SELECT id FROM chapters WHERE book=? AND (${roleClause})`, book, ...needles).map(r => r.id)
   }
+  let guardResult = { autoCancelledPausedJobIds: [], autoCancelledPausedCount: 0 }
   if (affectedChapterIds.length) {
-    guardAffectedRoleTasks(book, affectedChapterIds, { allowCancelPaused })
+    const changedRoles = scope === 'book' ? null : (scope.roles?.size ? scope.roles : null)
+    guardResult = guardAffectedRoleTasks(book, affectedChapterIds, { allowCancelPaused, mode: 'multi', excludeCastOnly: false, confirmedPausedJobIds, confirmedPausedJobs, changedRoles, preservedEnginesByRole })
   }
   if (changed) run('UPDATE books SET roles_rev=roles_rev+1 WHERE id=?', book)
   const bookWide = changed && (!SCOPED_ROLE_REV || scope === 'book')
   if (bookWide) {
-    run('UPDATE chapters SET rev=rev+1 WHERE book=?', book)
+    run('UPDATE chapters SET rev=rev+1, accepted_plan_sig=NULL, accepted_job_id=NULL WHERE book=?', book)
   } else if (scope.roles?.size || renamed.length) {
     const needles = scope.roles ? [...scope.roles].map(roleId => '"roleId":' + JSON.stringify(roleId)) : []
     const roleClause = needles.length ? needles.map(() => "instr(ifnull(editorial,''), ?) > 0").join(' OR ') : '0'
@@ -3745,11 +5578,17 @@ function saveRoleBook({ book, baseRolesRev, roles: rolePatches = [], seq = null,
       ? renamed.map(() => "(instr(ifnull(editorial,''), ?) > 0 AND (instr(text, ?) > 0 OR instr(text, ?) > 0 OR instr(text, ?) > 0 OR instr(text, ?) > 0))").join(' OR ')
       : '0'
     const renameArgs = renamed.flatMap(item => ['"roleId":' + JSON.stringify(item.id), item.from + ':', item.from + '：', item.to + ':', item.to + '：'])
-    run(`UPDATE chapters SET rev=rev+1 WHERE book=? AND (${roleClause} OR ${renameClause})`, book, ...needles, ...renameArgs)
+    run(`UPDATE chapters SET rev=rev+1, accepted_plan_sig=NULL, accepted_job_id=NULL WHERE book=? AND (${roleClause} OR ${renameClause})`, book, ...needles, ...renameArgs)
   }
   if (changedRoleNames.length && affectedChapterIds.length) {
-    const marks = affectedChapterIds.map(() => '?').join(',')
-    run(`UPDATE chapters SET voice_dirty=1 WHERE id IN (${marks})`, ...affectedChapterIds)
+    const touchedNarrator = scope === 'book' || Boolean(scope?.roles?.has?.(narrator.id))
+    let roleModes = ['multi']
+    if (touchedNarrator) {
+      const bRow = get('SELECT reading_voices AS readingVoices FROM books WHERE id=?', book)
+      const rVoices = sanitizeReadingVoices(parse(bRow?.readingVoices))
+      if (!rVoices?.override?.voiceId) roleModes = ['multi', 'reading']
+    }
+    invalidateDesiredAudio({ chapterIds: affectedChapterIds, modes: roleModes, bumpChapterRev: false, alwaysMarkDirty: true })
   }
   return {
     book,
@@ -3757,6 +5596,99 @@ function saveRoleBook({ book, baseRolesRev, roles: rolePatches = [], seq = null,
     rolesRev: bookRow.rolesRev + Number(changed),
     affectedChapterIds,
     changedRoleNames,
+    autoCancelledPausedJobIds: guardResult.autoCancelledPausedJobIds,
+    autoCancelledPausedCount: guardResult.autoCancelledPausedCount,
+    ...(seq !== null ? { seq } : {}),
+  }
+}
+
+function saveReadingVoice({ book, chapter = null, baseRolesRev, voices = {}, seq = null, allowCancelPaused = false, confirmedPausedJobIds = null, confirmedPausedJobs = null } = {}) {
+  if (typeof book !== 'string' || !book || !voices || typeof voices !== 'object' || Array.isArray(voices)) {
+    throw fault('INVALID_INPUT')
+  }
+  const bookRow = get('SELECT id, roles_rev AS rolesRev, default_engine AS defaultEngine, reading_voices AS readingVoices FROM books WHERE id=?', book)
+  if (!bookRow) throw fault('BOOK_NOT_FOUND')
+  if (Number.isSafeInteger(baseRolesRev) && bookRow.rolesRev !== baseRolesRev) {
+    throw fault('VERSION_CONFLICT', { book, rolesRev: bookRow.rolesRev, readingVoices: parse(bookRow.readingVoices) ?? {} })
+  }
+  const prevVoices = sanitizeReadingVoices(parse(bookRow.readingVoices))
+  const nextVoices = { ...prevVoices }
+  for (const [key, value] of Object.entries(voices)) {
+    if (key === 'autoBindings') {
+      if (value === null) delete nextVoices.autoBindings
+      else if (value && typeof value === 'object' && !Array.isArray(value)) {
+        const nextMap = { ...(sanitizeAutoBindings(nextVoices.autoBindings) ?? {}) }
+        for (const [ctxEng, entry] of Object.entries(value)) {
+          if (entry === null) delete nextMap[ctxEng]
+          else {
+            const cleaned = sanitizeAutoBindings({ [ctxEng]: entry })
+            if (cleaned?.[ctxEng]) nextMap[ctxEng] = cleaned[ctxEng]
+          }
+        }
+        if (Object.keys(nextMap).length) nextVoices.autoBindings = nextMap
+        else delete nextVoices.autoBindings
+      }
+    } else if (key === 'locked') {
+      if (value === true) nextVoices.locked = true
+      else delete nextVoices.locked
+    } else if (key === 'override') {
+      if (value === null) delete nextVoices.override
+      else if (value && typeof value === 'object' && typeof value.engine === 'string' && value.engine.trim() && typeof value.voiceId === 'string' && value.voiceId.trim()) {
+        nextVoices.override = { engine: value.engine.trim().slice(0, 64), voiceId: value.voiceId.trim().slice(0, 200) }
+      } else {
+        throw fault('INVALID_INPUT')
+      }
+    } else if (isEngineVoiceKey(key)) {
+      if (typeof value === 'string' && value.trim()) nextVoices[key] = value.trim().slice(0, 200)
+      else delete nextVoices[key]
+    }
+  }
+  const stripLock = v => {
+    if (!v || typeof v !== 'object') return {}
+    const { locked: _locked, ...rest } = v
+    return rest
+  }
+  const changed = json(nextVoices) !== json(prevVoices)
+  const voicesChanged = json(stripLock(nextVoices)) !== json(stripLock(prevVoices))
+  let changedReadingEngines = null
+  const overrideChanged = json(nextVoices.override ?? null) !== json(prevVoices.override ?? null)
+  const autoChanged = json(nextVoices.autoBindings ?? null) !== json(prevVoices.autoBindings ?? null)
+  if (voicesChanged && !overrideChanged && !autoChanged) {
+    const touchedEngines = new Set()
+    const keys = new Set([...Object.keys(prevVoices), ...Object.keys(nextVoices)])
+    for (const k of keys) {
+      if (isEngineVoiceKey(k) && (prevVoices[k] ?? '') !== (nextVoices[k] ?? '')) touchedEngines.add(k)
+    }
+    if (touchedEngines.size > 0) changedReadingEngines = touchedEngines
+  }
+  const effectiveReadingChanged = voicesChanged && !(prevVoices.override && !overrideChanged && !autoChanged && changedReadingEngines)
+  let guardResult = { autoCancelledPausedJobIds: [], autoCancelledPausedCount: 0 }
+  const chapterIds = all('SELECT id FROM chapters WHERE book=?', book).map(r => r.id)
+  if (effectiveReadingChanged && chapterIds.length) {
+    guardResult = guardAffectedRoleTasks(book, chapterIds, { allowCancelPaused, mode: 'reading', excludeCastOnly: false, confirmedPausedJobIds, confirmedPausedJobs, changedReadingEngines })
+  }
+  if (changed) {
+    const cleaned = sanitizeReadingVoices(nextVoices)
+    run('UPDATE books SET reading_voices=?, roles_rev=roles_rev+1 WHERE id=?', Object.keys(cleaned).length ? json(cleaned) : null, book)
+  }
+  if (effectiveReadingChanged && chapterIds.length) {
+    invalidateDesiredAudio({
+      chapterIds,
+      modes: ['reading'],
+      bumpChapterRev: false,
+      ...(overrideChanged ? { targetEngine: nextVoices.override?.engine ?? bookRow.defaultEngine ?? null } : {}),
+    })
+  }
+  return {
+    book,
+    ...(chapter ? { chapter } : {}),
+    targetKind: 'reading',
+    readingVoices: sanitizeReadingVoices(nextVoices),
+    rolesRev: bookRow.rolesRev + Number(changed),
+    affectedChapterIds: voicesChanged ? chapterIds : [],
+    changedRoleNames: voicesChanged ? ['朗读声音'] : [],
+    autoCancelledPausedJobIds: guardResult.autoCancelledPausedJobIds,
+    autoCancelledPausedCount: guardResult.autoCancelledPausedCount,
     ...(seq !== null ? { seq } : {}),
   }
 }
@@ -3807,7 +5739,9 @@ function mergeRolesPair({ book, sourceId, targetId } = {}) {
       ed.lines = ed.lines.map(line => {
         if (line?.roleId !== sourceId) return line
         dirty = true
-        return { ...line, roleId: targetId }
+        const next = { ...line, roleId: targetId, edited: true }
+        delete next.autoGenerated
+        return next
       })
     }
     if (ed.annotations && typeof ed.annotations === 'object') {
@@ -3826,7 +5760,7 @@ function mergeRolesPair({ book, sourceId, targetId } = {}) {
       dirty = true
     }
     if (dirty) {
-      run('UPDATE chapters SET editorial=?,rev=rev+1 WHERE id=?', json(ed), ch.id)
+      run('UPDATE chapters SET editorial=?,rev=rev+1,accepted_plan_sig=NULL,accepted_job_id=NULL WHERE id=?', json(ed), ch.id)
       updatedChapters++
     }
   }
@@ -3955,6 +5889,11 @@ parentPort.on('message', ({ id, statements, transaction, close, command, args, r
     else if (command === 'importArchiveAtomic') value = importArchiveAtomic(args)
     else if (command === 'segmentAudio') value = segmentAudio(args)
     else if (command === 'cachedModeJobs') value = cachedModeJobs(args)
+    else if (command === 'listCompleteAudioJobs') value = listCompleteAudioJobs(args)
+    else if (command === 'clearAudioScope') value = clearAudioScope(args)
+    else if (command === 'inspectChapterAudioScope') value = inspectChapterAudioScope(args)
+    else if (command === 'inspectChapterGuardBlocking') value = inspectChapterGuardBlocking(args)
+    else if (command === 'replaceChapterAudio') value = replaceChapterAudio(args)
     else if (command === 'switchPlaybackMode') value = switchPlaybackMode(args)
     else if (command === 'mergeCloudRoles') value = mergeCloudRoles(args)
     else if (command === 'mergeRolesPair') value = mergeRolesPair(args)
@@ -3965,17 +5904,34 @@ parentPort.on('message', ({ id, statements, transaction, close, command, args, r
     else if (command === 'restorePreviousScriptVersion') value = restorePreviousScriptVersion(args)
     else if (command === 'pinChapterPlayback') value = pinChapterPlayback(args)
     else if (command === 'saveRoleBook') value = saveRoleBook(args)
+    else if (command === 'saveReadingVoice') value = saveReadingVoice(args)
+    else if (command === 'completeJob') value = completeJob(args)
+    else if (command === 'chapterModeFreshness') value = chapterModeFreshness(args)
+    else if (command === 'setChapterModeFreshness') value = setChapterModeFreshness(args)
+    else if (command === 'clearModeDirtyIfCurrent') value = clearModeDirtyIfCurrent(args)
+    else if (command === 'initBatchBudget') value = initBatchBudget(args)
+    else if (command === 'reserveBatchBudget') value = reserveBatchBudget(args)
+    else if (command === 'settleBatchBudget') value = transitionBatchBudgetEntry(args.parentOperationId, args.jobId, args.scopeRev ?? 1, 'settled', args.actualUsage ?? null)
+    else if (command === 'releaseBatchBudget') value = transitionBatchBudgetEntry(args.parentOperationId, args.jobId, args.scopeRev ?? 1, 'released')
+    else if (command === 'markBatchBudgetUncertain') value = transitionBatchBudgetEntry(args.parentOperationId, args.jobId, args.scopeRev ?? 1, 'uncertain')
+    else if (command === 'recoverBatchBudgetLedger') value = recoverBatchBudgetLedger(args)
     else value = statements.map(({ sql, args, mode, expect }) => {
       const result = db.prepare(sql)[mode](...args)
       if (expect !== undefined && result.changes !== expect) throw new Error('VERSION_CONFLICT')
       return result
     })
     if (receipt && !previous) {
-      const result = (command === 'saveProduction' || command === 'saveRoleBook') ? value : value.slice(-args.count).map(row => row.id)
+      const objectReceipt = command === 'saveProduction' || command === 'saveRoleBook' || command === 'saveReadingVoice' || command === 'replaceChapterAudio'
+      const result = objectReceipt ? value : value.slice(-args.count).map(row => row.id)
       record(receipt, result)
-      if (args?.grant) writeOperationGrant({ ...args.grant, operationId: args.grant.operationId ?? receipt.id }, result)
+      if (args?.grant) {
+        const grantJobIds = command === 'replaceChapterAudio'
+          ? (value?.jobId ? [value.jobId] : [])
+          : (Array.isArray(result) ? result : [])
+        writeOperationGrant({ ...args.grant, operationId: args.grant.operationId ?? receipt.id }, grantJobIds)
+      }
       if (batchParent) {
-        const members = [...new Set([...(parse(batchParent.job_ids_json) ?? []), ...result])]
+        const members = [...new Set([...(parse(batchParent.job_ids_json) ?? []), ...(Array.isArray(result) ? result : [])])]
         run('UPDATE batch_runs SET job_ids_json=?,updated=? WHERE id=?', json(members), Date.now(), args.batchParentId)
       }
       value = { replay: false, result, value }

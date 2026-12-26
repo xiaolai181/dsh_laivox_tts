@@ -12,25 +12,49 @@ function childOperationId(parentId, chapterId) {
   return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-5${hex.slice(13, 16)}-${variant}${hex.slice(18, 20)}-${hex.slice(20, 32)}`
 }
 
-async function loadBookChapters(library, bookId, chapterIds = null, scope = 'all') {
+import { resolveBookEngine } from '../domain/book-voice-config.mjs'
+
+async function loadBookChaptersWithMeta(library, bookId, chapterIds = null, scope = 'all', { mode = null, engine = null } = {}) {
+  const hasExplicitIds = Array.isArray(chapterIds)
+  if (hasExplicitIds && chapterIds.length === 0) {
+    return { chapters: [], scanTruncated: false }
+  }
   const all = []
+  let scanTruncated = false
   for (let offset = 0; ; offset += 80) {
-    const page = await library.chapters(bookId, offset)
+    const page = await library.chapters(bookId, offset, '', mode ? { mode, engine } : undefined)
     all.push(...page)
-    if (page.length < 80 || all.length >= 20_000) break
+    if (page.length < 80) break
+    if (all.length >= 20_000) {
+      const probe = await library.chapters(bookId, offset + 80, '', mode ? { mode, engine } : undefined)
+      if (probe.length > 0) scanTruncated = true
+      break
+    }
   }
   let selected = all
-  if (Array.isArray(chapterIds) && chapterIds.length) {
-    const want = new Set(chapterIds)
+  if (hasExplicitIds) {
+    const want = new Set(chapterIds.filter(cid => typeof cid === 'string' && cid))
     selected = all.filter(ch => want.has(ch.id))
-  } else if (scope === 'unfinished') {
-    selected = all.filter(ch => !ch.hasAudio)
-  } else if (scope === 'stale') {
-    selected = all.filter(ch => ch.audioStatus === 'stale')
-  } else if (scope === 'unfinished_or_stale') {
-    selected = all.filter(ch => ['none', 'partial', 'stale'].includes(ch.audioStatus))
   }
-  return selected
+  if (scope === 'unfinished') {
+    selected = selected.filter(ch => !ch.hasAudio)
+  } else if (scope === 'stale') {
+    selected = selected.filter(ch => ch.hasCompleteBaseline === true && ch.audioStatus === 'stale')
+  } else if (scope === 'unfinished_or_stale') {
+    selected = selected.filter(ch => ['none', 'partial', 'stale'].includes(ch.audioStatus))
+  }
+  return { chapters: selected, scanTruncated }
+}
+
+function computeBatchScopeSignature({ bookId, scope, mode, engine, chapters }) {
+  const payload = JSON.stringify({
+    b: bookId,
+    s: scope,
+    m: mode,
+    e: engine,
+    c: (chapters ?? []).map(ch => [ch.id, ch.rev ?? 0, ch.audioStatus ?? null, Boolean(ch.hasCompleteBaseline)]),
+  })
+  return createHash('sha256').update(payload).digest('hex').slice(0, 32)
 }
 
 function deriveBatchState(jobRows, currentState = 'running', failedChapters = [], snapshot = null) {
@@ -79,6 +103,9 @@ export function createBatchPipeline({ library, jobs, production, registry }) {
         snapshot: { ...run.snapshot, phase: 'queued' },
       })
     }
+    if (run.state === 'running' && typeof library.recoverBatchBudgetLedger === 'function') {
+      await library.recoverBatchBudgetLedger({ parentOperationId: run.id }).catch(() => null)
+    }
     const failedChapters = Array.isArray(run.failedChapters) ? run.failedChapters : []
     const jobRows = await Promise.all((run.jobIds ?? []).map(id => library.job(id)))
     const nextState = deriveBatchState(jobRows, run.state, failedChapters, run.snapshot)
@@ -118,6 +145,7 @@ export function createBatchPipeline({ library, jobs, production, registry }) {
       clean: input.clean === true && !skipExistingScript,
       forceRecast: !skipExistingScript, reuse: skipExistingScript,
       estimateAi: false, operationId,
+      ...(input.autoConfirmed === true ? { autoConfirmed: true, castReviewPolicy: 'auto_confirm' } : {}),
       ...(selection ? { selection } : {}),
       ...(preset ? { presetId: preset.id } : {}),
       batchIntent: {
@@ -125,6 +153,7 @@ export function createBatchPipeline({ library, jobs, production, registry }) {
         autoCastFallback: input.autoCastFallback !== false,
         allowAiCastOnFallback: input.allowAiCastOnFallback !== false,
         overwriteVoices: input.overwriteVoices === true, applyDsp: input.applyDsp === true,
+        autoConfirmed: input.autoConfirmed === true,
       },
     }
   }
@@ -137,12 +166,24 @@ export function createBatchPipeline({ library, jobs, production, registry }) {
     const settingsValues = (await library.settings?.())?.values ?? {}
     let preset = null
     if (typeof presetId === 'string' && presetId.trim()) preset = await library.getPreset(presetId.trim())
-    const resolvedEngine = engine || preset?.defaultEngine || settingsValues.engine || 'edge'
+    const resolvedEngine = resolveBookEngine({
+      explicitEngine: engine || preset?.defaultEngine,
+      globalDefaultEngine: settingsValues.engine,
+    }).engine
     const resolvedMode = mode || preset?.defaultMode || 'multi'
-    const chapters = await loadBookChapters(library, id, chapterIds, scope)
-    const truncated = chapters.length > 500
-    const remaining = Math.max(0, chapters.length - 500)
+    const resolvedScope = ['unfinished', 'stale', 'unfinished_or_stale'].includes(scope) ? scope : 'all'
+    const { chapters, scanTruncated } = await loadBookChaptersWithMeta(library, id, chapterIds, resolvedScope, { mode: resolvedMode, engine: resolvedEngine })
+    const totalMatchedCount = chapters.length
+    const truncated = totalMatchedCount > 500
+    const remaining = Math.max(0, totalMatchedCount - 500)
     const slice = chapters.slice(0, 500)
+    const scopeSignature = computeBatchScopeSignature({
+      bookId: id,
+      scope: resolvedScope,
+      mode: resolvedMode,
+      engine: resolvedEngine,
+      chapters: slice,
+    })
     const totalCharacters = slice.reduce((sum, ch) => sum + (Number(ch.characters) || 0), 0)
     const readyCount = slice.filter(ch => Boolean(ch.hasAudio)).length
 
@@ -188,17 +229,25 @@ export function createBatchPipeline({ library, jobs, production, registry }) {
       reusedParts = preview.incrementalQuote?.reusedParts ?? costPlan?.scope?.reusedParts ?? 0
       newChars = preview.incrementalQuote?.newChars ?? costPlan?.scope?.newChars ?? costPlan?.chars ?? 0
     }
+    const budgetByEngine = {}
+    if (resolvedEngine && resolvedEngine !== 'edge') {
+      budgetByEngine[resolvedEngine] = Math.max(0, Number.isSafeInteger(newChars) && newChars > 0 ? newChars : totalCharacters)
+    }
     return {
       bookId: id,
       chapterIds: slice.map(ch => ch.id),
       chapterCount: slice.length,
+      totalMatchedCount,
       truncated,
       remaining,
+      scanTruncated,
+      scopeSignature,
       totalCharacters,
       readyCount,
       staleCount,
       reusedParts,
       newChars,
+      budgetByEngine,
       structuredAutoCastCount,
       needsAiCastCount,
       estimatedAiRequests,
@@ -246,7 +295,25 @@ export function createBatchPipeline({ library, jobs, production, registry }) {
       const selection = input.selection ?? settingsValues.selection ?? null
 
       const scope = ['unfinished', 'stale', 'unfinished_or_stale'].includes(input.scope) ? input.scope : 'all'
-      const chapters = (await loadBookChapters(library, bookId, input.chapterIds, scope)).slice(0, 500)
+      if (Array.isArray(input.chapterIds) && input.chapterIds.length === 0) throw new Error('CHAPTER_NOT_FOUND')
+      const { chapters: matchedChapters } = await loadBookChaptersWithMeta(library, bookId, input.chapterIds, scope, { mode, engine })
+      const chapters = matchedChapters.slice(0, 500)
+      const currentScopeSig = computeBatchScopeSignature({ bookId, scope, mode, engine, chapters })
+      const expectedIds = Array.isArray(input.expectedChapterIds) ? input.expectedChapterIds : null
+      const expectedScopeSig = typeof input.expectedScopeSig === 'string' && input.expectedScopeSig ? input.expectedScopeSig : null
+      const idsChanged = Boolean(expectedIds && (expectedIds.length !== chapters.length || expectedIds.some((cid, idx) => chapters[idx]?.id !== cid)))
+      const sigChanged = Boolean(expectedScopeSig && currentScopeSig !== expectedScopeSig)
+      if (idsChanged || sigChanged) {
+        const err = new Error('VERSION_CONFLICT')
+        err.details = {
+          scopeChanged: true,
+          latestIds: chapters.map(ch => ch.id),
+          latestCount: chapters.length,
+          totalMatchedCount: matchedChapters.length,
+          latestScopeSig: currentScopeSig,
+        }
+        throw err
+      }
       if (!chapters.length) throw new Error('CHAPTER_NOT_FOUND')
 
       const skipExistingScript = input.skipExistingScript !== false
@@ -384,8 +451,35 @@ export function createBatchPipeline({ library, jobs, production, registry }) {
           return { snapshot, proof }
         }
 
-        const enqueueSingle = async cid => {
-          const singleInput = { ...basePrepareInput, operationId: childOperationId(operationId, cid) }
+      const authorizedAutoConfirm = Boolean(
+        input.autoConfirmed === true
+        && parentAuthorization?.scope?.options?.autoConfirmed === true,
+      )
+      if (authorizedAutoConfirm && typeof library.initBatchBudget === 'function' && engine !== 'edge') {
+        const capChars = input.budgetByEngine && typeof input.budgetByEngine === 'object'
+          ? input.budgetByEngine
+          : { [engine]: Math.max(0, Number(parentAuthorization?.chars ?? 0) || chapters.reduce((s, c) => s + (Number(c.characters) || 0), 0)) }
+        const approvedEngines = (parentAuthorization?.engines ?? []).map(e => e?.engine ?? e).filter(e => e && e !== 'edge')
+        if (typeof library.recordGrant === 'function' && !(await library.operationGrant?.(operationId))) {
+          await library.recordGrant({
+            operationId,
+            ownerId: typeof library.libraryId === 'function' ? await library.libraryId() : 'local',
+            scopeSubject: parentAuthorization.scopeSubject,
+            purpose,
+            planDigest: parentAuthorization.digest,
+            scope: { ...parentAuthorization.scope, authorizedEngines: parentAuthorization.engines, budgetByEngine: capChars },
+            termsVersion: parentAuthorization.termsVersion,
+            kind: 'batch',
+          })
+        }
+        await library.initBatchBudget({ operationId, budgetByEngine: capChars, approvedEngines })
+      }
+      const enqueueSingle = async cid => {
+          const singleInput = {
+            ...basePrepareInput,
+            operationId: childOperationId(operationId, cid),
+            ...(authorizedAutoConfirm ? { autoConfirmed: true, castReviewPolicy: 'auto_confirm', allowOverlap: false, parentBatchOperationId: operationId } : {}),
+          }
           const prepared = await jobs.prepare([cid], singleInput, signal)
           const costConfirmation = await authorizeChild(prepared)
           const bases = prepared.rows.map(row => ({
@@ -414,7 +508,11 @@ export function createBatchPipeline({ library, jobs, production, registry }) {
 
         let batchEnqueued = false
         try {
-          const childInput = { ...basePrepareInput, operationId: childOperationId(operationId, candidateIds.join(',')) }
+          const childInput = {
+            ...basePrepareInput,
+            operationId: childOperationId(operationId, candidateIds.join(',')),
+            ...(authorizedAutoConfirm ? { autoConfirmed: true, castReviewPolicy: 'auto_confirm', allowOverlap: false, parentBatchOperationId: operationId } : {}),
+          }
           const prepared = await jobs.prepare(candidateIds, childInput, signal)
           const costConfirmation = await authorizeChild(prepared)
           const bases = prepared.rows.map(row => ({

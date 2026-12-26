@@ -114,6 +114,7 @@ export function deriveRoleVoiceState({
 export function roleVoiceBadgeLabel(state) {
   if (state === ROLE_VOICE_STATES.STAGED_UNSAVED) return '待应用'
   if (state === ROLE_VOICE_STATES.UPDATING_AUDIO) return '更新中'
-  if (state === ROLE_VOICE_STATES.SAVED_AUDIO_STALE || state === ROLE_VOICE_STATES.AUDIO_READY_UNHEARD) return '待更新音频'
+  if (state === ROLE_VOICE_STATES.AUDIO_READY_UNHEARD) return '新音频可听'
+  if (state === ROLE_VOICE_STATES.SAVED_AUDIO_STALE) return '待更新音频'
   return ''
 }

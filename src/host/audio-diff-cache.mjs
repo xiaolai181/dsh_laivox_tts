@@ -2,8 +2,32 @@
 const AUDIO_DIFF_LRU_LIMIT = 256
 const audioDiffCache = new Map()
 
-function audioDiffCacheKey({ chapterId, rev, rolesRev, settingsRev, catalogEpoch, engine, mode, playableJobId }) {
-  return [chapterId, rev ?? '', rolesRev ?? '', settingsRev ?? '', catalogEpoch ?? 0, engine ?? '', mode ?? '', playableJobId ?? ''].join('|')
+function audioDiffCacheKey({
+  chapterId,
+  rev,
+  rolesRev,
+  settingsRev,
+  catalogEpoch,
+  engine,
+  mode,
+  playableJobId,
+  baselineJobId = null,
+  audioClearedAt = 0,
+  redoSalt = null,
+}) {
+  return [
+    chapterId,
+    rev ?? '',
+    rolesRev ?? '',
+    settingsRev ?? '',
+    catalogEpoch ?? 0,
+    engine ?? '',
+    mode ?? '',
+    playableJobId ?? '',
+    baselineJobId ?? '',
+    audioClearedAt ?? 0,
+    redoSalt ?? '',
+  ].join('|')
 }
 
 export function getCachedAudioDiff(params) {

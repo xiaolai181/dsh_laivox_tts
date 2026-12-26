@@ -1,6 +1,8 @@
 import { randomUUID } from 'node:crypto'
 import { edgeVoices, synthesizeEdge } from './edge.mjs'
 import { decodeEdgeWav, encodeWav, readWav } from './wav.mjs'
+import { applySoftLoudness } from './audio-dsp.mjs'
+import { DEFAULT_LOUDNESS_TARGET } from '../domain/production.mjs'
 import { isCustomEngineId } from '../domain/engine-caps.mjs'
 import { resolveSafeProbeText } from '../domain/custom-providers.mjs'
 import {
@@ -32,6 +34,31 @@ export function createVoicePreviewService({
   let disposed = false
   let bytes = 0
   const cache = new Map()
+
+  async function resolvePreviewLoudnessTarget(settingsOverride) {
+    let raw = settingsOverride?.audioDsp?.loudnessTarget
+    if (raw === undefined && settingsOverride === undefined) {
+      try {
+        raw = (await library?.settings?.())?.values?.audioDsp?.loudnessTarget
+      } catch {
+        raw = undefined
+      }
+    }
+    if (raw === 'off' || raw === 'podcast' || raw === 'audiobook') return raw
+    return DEFAULT_LOUDNESS_TARGET
+  }
+
+  function applyPreviewLoudness(wav, target) {
+    if (!target || target === 'off' || !Buffer.isBuffer(wav)) return wav
+    let parsed
+    try {
+      parsed = readWav(wav)
+    } catch {
+      return wav
+    }
+    const normalized = applySoftLoudness(parsed.data, target, parsed.rate, parsed.channels)
+    return normalized === parsed.data ? wav : encodeWav(normalized, parsed.rate, parsed.channels)
+  }
 
   function remember(id, wav) {
     if (disposed || wav.length > byteLimit) return
@@ -176,12 +203,14 @@ export function createVoicePreviewService({
       signal.throwIfAborted()
       if (disposed) throw new Error('PLUGIN_STOPPED')
       if (engine === 'laivox') {
-        const buffer = await loadBuiltin(engine, voice, signal)
-        return { buffer, source: 'sample' }
+        const raw = await loadBuiltin(engine, voice, signal)
+        const target = await resolvePreviewLoudnessTarget()
+        return { buffer: applyPreviewLoudness(raw, target), source: 'sample' }
       }
       if (engine === 'edge') {
-        const buffer = await loadBuiltin(engine, voice, signal)
-        return { buffer, source: 'synthesized' }
+        const raw = await loadBuiltin(engine, voice, signal)
+        const target = await resolvePreviewLoudnessTarget()
+        return { buffer: applyPreviewLoudness(raw, target), source: 'synthesized' }
       }
       if (!isCustomEngineId(engine)) throw new Error('VOICE_PREVIEW_NOT_FOUND')
 
@@ -201,8 +230,9 @@ export function createVoicePreviewService({
       const safeUrl = assertSafePreviewUrl(catalogSampleUrl || '')
       if (safeUrl) {
         try {
-          const buffer = await fetchOfficialSampleWav(engine, cleanVoice, safeUrl, signal, engineCostIdentity(engine, settings).identity)
-          return { buffer, source: 'sample' }
+          const raw = await fetchOfficialSampleWav(engine, cleanVoice, safeUrl, signal, engineCostIdentity(engine, settings).identity)
+          const target = await resolvePreviewLoudnessTarget(settings)
+          return { buffer: applyPreviewLoudness(raw, target), source: 'sample' }
         } catch (err) {
           if (signal.aborted || err?.name === 'AbortError') throw err
           // Fall through to confirmation or synthesis fallback when sample fetch fails.
@@ -218,7 +248,9 @@ export function createVoicePreviewService({
         const result = await this.loadWithMeta(engine, voice, signal, opts)
         return result.buffer
       }
-      return loadBuiltin(engine, voice, signal)
+      const raw = await loadBuiltin(engine, voice, signal)
+      const target = await resolvePreviewLoudnessTarget()
+      return applyPreviewLoudness(raw, target)
     },
     async previewCustom({ engine = 'edge', voice, text, costConfirmation = null, operationId = null } = {}, signal = new AbortController().signal) {
       signal.throwIfAborted()
@@ -234,12 +266,13 @@ export function createVoicePreviewService({
       const len = [...clean].length
       if (!clean || len > 80) throw new Error('INVALID_INPUT')
       const identity = engineCostIdentity(engine, settings)
+      const target = await resolvePreviewLoudnessTarget(settings)
       const cacheKey = `${engine}\0${cleanVoice}\0${clean}\0${identity.identity ?? ''}`
       if (cache.has(cacheKey)) {
         const wav = cache.get(cacheKey)
         cache.delete(cacheKey)
         cache.set(cacheKey, wav)
-        return wav
+        return applyPreviewLoudness(wav, target)
       }
       let approvedPlan = null
       if (isCustomEngineId(engine)) {
@@ -285,7 +318,8 @@ export function createVoicePreviewService({
           if (customActive === flight) customActive = undefined
         })
       }
-      return subscribe(slot === 'edge' ? edgeActive : customActive, signal)
+      const raw = await subscribe(slot === 'edge' ? edgeActive : customActive, signal)
+      return applyPreviewLoudness(raw, target)
     },
     async dispose() {
       disposed = true

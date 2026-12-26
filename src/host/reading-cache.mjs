@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto'
 import { LAIVOX_DEFAULT_NARRATOR } from '../domain/voice-assignment.mjs'
+import { readAutoBinding } from '../domain/book-voice-config.mjs'
 
 /**
  * Computes a stable fingerprint describing the narrator voice configuration
@@ -13,13 +14,14 @@ export function narratorVoiceFingerprint(engine, narratorRole, settings = null, 
     && typeof override.voiceId === 'string' && override.voiceId.trim(),
   )
   const legacy = typeof narratorRole?.voices?.[name] === 'string' ? narratorRole.voices[name].trim() : ''
-  const defaultVoice = name === 'laivox' && !hasOverride && !legacy
+  const autoBound = !hasOverride && !legacy ? readAutoBinding(narratorRole?.voices, name) : null
+  const defaultVoice = name === 'laivox' && !hasOverride && !legacy && !autoBound
     ? (spec?.laivoxNarratorDefault?.voiceId ?? settings?.laivoxNarratorDefault?.voiceId ?? LAIVOX_DEFAULT_NARRATOR.voiceId)
     : null
   const customProfile = name.startsWith('custom:')
     ? settings?.customEngines?.find(item => 'custom:' + item?.id === name)
     : null
-  const customDefault = !hasOverride && !legacy && typeof customProfile?.extra?.defaultVoice === 'string' && customProfile.extra.defaultVoice.trim()
+  const customDefault = !hasOverride && !legacy && !autoBound && typeof customProfile?.extra?.defaultVoice === 'string' && customProfile.extra.defaultVoice.trim()
     ? customProfile.extra.defaultVoice.trim()
     : null
   const voiceRevision = typeof options?.voiceRevision === 'string' && options.voiceRevision.trim()
@@ -31,6 +33,7 @@ export function narratorVoiceFingerprint(engine, narratorRole, settings = null, 
     leg: legacy || null,
     def: defaultVoice,
   }
+  if (autoBound) base.auto = [autoBound.engine, autoBound.voiceId]
   if (voiceRevision) base.rev = voiceRevision
   if (customDefault) base.customDefault = customDefault
   return JSON.stringify(base)
@@ -40,13 +43,14 @@ export function narratorVoiceFingerprint(engine, narratorRole, settings = null, 
  * Deterministic cache key for single-reader (`mode: 'reading'`) audio that
  * depends only on chapter text, cleaned-out line indices, and narrator voice.
  */
-export function computeReadingCacheKey(text, removed, narratorVoiceKey) {
+export function computeReadingCacheKey(text, removed, narratorVoiceKey, redoSalt = null) {
   const cleaned = [...new Set((Array.isArray(removed) ? removed : []).filter(Number.isInteger))].sort((a, b) => a - b)
-  const payload = JSON.stringify({
+  const payload = {
     v: 1,
     text: String(text ?? ''),
     removed: cleaned,
     voice: String(narratorVoiceKey ?? ''),
-  })
-  return createHash('sha256').update(payload).digest('hex').slice(0, 16)
+  }
+  if (typeof redoSalt === 'string' && redoSalt.trim()) payload.rd = redoSalt.trim()
+  return createHash('sha256').update(JSON.stringify(payload)).digest('hex').slice(0, 16)
 }

@@ -32,11 +32,11 @@
   background: var(--lv-elevated); color: var(--lv-ink); border-color: var(--lv-accent-border);
   box-shadow: 0 0 0 1.5px var(--lv-accent-border), var(--lv-shadow-card);
 }
-.lv-script-filters { position: sticky; top: 0; z-index: 2; background: var(--lv-surface); padding: 6px 0 10px; border-bottom: 1px solid var(--lv-line); }
+.lv-script-filters { position: static; background: var(--lv-surface); padding: 6px 0 10px; border-bottom: 1px solid var(--lv-line); }
 .lv-ui .lv-script article {
   display: grid; grid-template-columns: 7.5rem minmax(0, 1fr) auto;
   gap: 8px 16px; align-items: start; padding: 14px 12px 14px 14px;
-  border-radius: var(--lv-r-m); scroll-margin-top: 72px;
+  border-radius: var(--lv-r-m); scroll-margin-top: calc(var(--lv-studio-sticky-h, 48px) + 12px);
 }
 .lv-ui .lv-script article:focus-visible { outline: 2px solid var(--lv-accent); outline-offset: 2px; }
 .lv-script article:has(.lv-script-check) { grid-template-columns: auto 7.5rem minmax(0, 1fr) auto; }

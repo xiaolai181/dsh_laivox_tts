@@ -6,7 +6,8 @@ import {
   resolveRoleVoice,
   sortEnginesLaiVoxFirst,
 } from '../../domain/role-voice-resolve.mjs'
-import React, { useEffect, useMemo, useState } from 'react'
+import { projectVoiceRoles } from '../../domain/book-voice-config.mjs'
+import React, { useEffect, useMemo, useRef, useState } from 'react'
 import { explain } from '../api.mjs'
 import { Icon } from '../components/Icon.jsx'
 import { ActivityMark, LevelBar } from '../components/Metrics.jsx'
@@ -24,6 +25,7 @@ import { roleColor } from './roleColor.mjs'
 import { chapterRoles } from '../workbench/state.mjs'
 import { scriptGroups } from '../studio/scriptAudio.mjs'
 import { isRoleVoiceRevisionOutdated, useEngineDirectories, useVoiceDirectory, VoicePicker } from '../editorial/VoicePicker.jsx'
+import { effectiveVoices, narratorDefaultFor } from '../studio/voiceLabels.mjs'
 
 export { MODE_NAMES }
 
@@ -51,7 +53,9 @@ export function jobLine(job, pending) {
   if (pending === 'resume') return t('正在继续…')
   if (pending === 'cancel') return t('正在停止…')
   if (job.state === 'paused') return t('已暂停 · ') + (job.laivoxPause?.poolReason === 'pace_limit' || job.laivoxPause?.poolReason === 'pace_too_large' ? pacePauseReason(job, explain) : (job.error ? explain(job.retryAfter ? { message: job.error, retryAfter: job.retryAfter } : job.error) : job.pauseReason === 'newer-task' ? t('因开始新任务已自动暂停') : job.pauseReason === 'restart' ? t('插件重启时暂停') : t('可随时继续')))
-  if (job.yieldWait && job.state === 'running') return t('等待当前 AI 批次完成')
+  if (job.yieldWait && job.state === 'running') {
+    return job.editorialProvider === 'laivox-cloud' ? t('等待当前云端精编完成') : t('等待当前 AI 批次完成')
+  }
   return (STAGE_TEXT[job.state === 'running' ? job.stage : job.state] ?? (() => t('制作中')))(job)
 }
 
@@ -59,7 +63,7 @@ export function jobLine(job, pending) {
 // the one step that can; the plain "continue" comes back once a usage day is open.
 const NEEDS_ACTION = new Set(['quota', 'account', 'membership', 'outdated', 'voice'])
 
-function LaivoxPauseActions({ w, job, pause, opened, fill, retry }) {
+function LaivoxPauseActions({ w, job, pause, opened, fill, retry, demotePrimary = false }) {
   const [opening, setOpening] = useState(false)
   async function openDay() {
     setOpening(true)
@@ -70,17 +74,18 @@ function LaivoxPauseActions({ w, job, pause, opened, fill, retry }) {
     } catch (error) { w.errors(error) }
     finally { setOpening(false) }
   }
+  const pCls = demotePrimary ? 'lv-subtle' : 'lv-primary'
   const main = pause.kind === 'quota' && pause.canAuthorize
-    ? <button type="button" className="lv-primary" disabled={opening} onClick={() => void openDay()}>{opening ? t('正在开启…') : t('开启下一个使用日')}</button>
-    : pause.kind === 'account' ? <button type="button" className="lv-primary" onClick={() => w.setPanel('production')}>{t("打开设置")}</button>
+    ? <button type="button" className={pCls} disabled={opening} onClick={() => void openDay()}>{opening ? t('正在开启…') : t('开启下一个使用日')}</button>
+    : pause.kind === 'account' ? <button type="button" className={pCls} onClick={() => w.setPanel('production')}>{t("打开设置")}</button>
       : pause.kind === 'voice' && pause.voiceChanged && job?.id
-        ? <button type="button" className="lv-primary" disabled={w.busy} onClick={() => void w.jobAction(job.id, 'refresh-voice-retry')}>{t("使用新版音色继续制作")}</button>
-      : pause.kind === 'voice' ? <button type="button" className="lv-primary" onClick={() => w.setPanel('roles')}>{t("打开角色")}</button>
+        ? <button type="button" className={pCls} disabled={w.busy} onClick={() => void w.jobAction(job.id, 'refresh-voice-retry')}>{t("使用新版音色继续制作")}</button>
+      : pause.kind === 'voice' ? <button type="button" className={pCls} onClick={() => w.setPanel('roles')}>{t("打开角色")}</button>
         // A pack key whose hours ran out or lapsed can buy more on the web page.
         : (pause.kind === 'quota' || pause.kind === 'membership') && pause.ledger === 'ai_pack' && w.keyInfo?.packPage
-          ? <a className="lv-primary" href={withPackTab(w.packLink || w.keyInfo.packPage, 'ai')} target="_blank" rel="noopener noreferrer" onPointerEnter={() => void w.preparePackLink?.()} onFocus={() => void w.preparePackLink?.()} onClick={() => notePackOpened()}>{t('选购 AI 精编包 ↗')}</a>
+          ? <a className={pCls} href={withPackTab(w.packLink || w.keyInfo.packPage, 'ai')} target="_blank" rel="noopener noreferrer" onPointerEnter={() => void w.preparePackLink?.()} onFocus={() => void w.preparePackLink?.()} onClick={() => notePackOpened()}>{t('选购 AI 精编包 ↗')}</a>
           : (pause.kind === 'quota' || pause.kind === 'membership') && (pause.ledger === 'pack' || (!pause.canAuthorize && pause.ledger !== 'ai_pack')) && w.keyInfo?.packPage
-            ? <a className="lv-primary" href={w.packLink || w.keyInfo.packPage} target="_blank" rel="noopener noreferrer" onPointerEnter={() => void w.preparePackLink?.()} onFocus={() => void w.preparePackLink?.()} onClick={() => notePackOpened()}>{t(pause.poolReason === 'pace_limit' ? '升级时长包 ↗' : '购买朗读时长包 ↗')}</a> : null
+            ? <a className={pCls} href={w.packLink || w.keyInfo.packPage} target="_blank" rel="noopener noreferrer" onPointerEnter={() => void w.preparePackLink?.()} onFocus={() => void w.preparePackLink?.()} onClick={() => notePackOpened()}>{t(pause.poolReason === 'pace_limit' ? '升级时长包 ↗' : '购买朗读时长包 ↗')}</a> : null
   // The other ledger is usable: the key can be switched to it on the web page instead of buying more.
   const ledgerPause = pause.kind === 'quota' || pause.kind === 'membership'
   const switchHint = !ledgerPause ? ''
@@ -90,7 +95,7 @@ function LaivoxPauseActions({ w, job, pause, opened, fill, retry }) {
   const openRolesAlt = pause.kind === 'voice' && pause.voiceChanged
     ? <button type="button" onClick={() => w.setPanel('roles')}>{t("打开角色")}</button>
     : null
-  const actions = <div className="lv-inline">{main}{openRolesAlt}{retry && <button type="button" onClick={retry}>{t('重试')}</button>}{fill && <button type="button" className={main ? '' : 'lv-primary'} onClick={fill}>{t("用 Edge 补完剩余段")}</button>}</div>
+  const actions = <div className="lv-inline">{main}{openRolesAlt}{retry && <button type="button" onClick={retry}>{t('重试')}</button>}{fill && <button type="button" className={main ? '' : pCls} onClick={fill}>{t("用 Edge 补完剩余段")}</button>}</div>
   if (!switchHint) return actions
   return <>{actions}<small role="status">{switchHint}{w.keyInfo?.keyPage && <>{' '}<a href={w.keyInfo.keyPage} target="_blank" rel="noopener noreferrer">{t("获取或更换 API Key ↗")}</a></>}</small></>
 }
@@ -110,7 +115,7 @@ const FAULT_REASON_LABELS = {
   unknown: '引擎异常',
 }
 
-function ChannelFaultStack({ faults = [], w, job, engineItems, rolesList, onPickRoleVoice, onFillEngine }) {
+function ChannelFaultStack({ faults = [], w, job, engineItems, rolesList, onPickRoleVoice, onFillEngine, demotePrimary = false }) {
   const [openingDay, setOpeningDay] = useState(false)
   if (!Array.isArray(faults) || !faults.length || !job) return null
   const pending = w.actions?.get?.(job.id)
@@ -145,12 +150,12 @@ function ChannelFaultStack({ faults = [], w, job, engineItems, rolesList, onPick
         {(fault.detail || fault.code) && <p className="lv-channel-fault-detail">{fault.detail || explain(fault.retryAfter ? { message: fault.code, retryAfter: fault.retryAfter } : fault.code)}</p>}
         <div className="lv-inline lv-channel-fault-actions">
           {(fault.code === 'LAIVOX_VOICE_CHANGED' || fault.laivoxPause?.voiceChanged) ? (
-            <button type="button" className="lv-primary" disabled={w.busy || Boolean(pending)}
+            <button type="button" className={(!demotePrimary && faults[0]?.channelKey === fault.channelKey) ? 'lv-primary' : 'lv-subtle'} disabled={w.busy || Boolean(pending)}
               onClick={() => void w.jobAction(job.id, 'refresh-voice-retry')}>
               {pending === 'refresh-voice-retry' ? t('正在刷新并重试…') : t('使用新版音色重试')}
             </button>
           ) : (
-            <button type="button" className="lv-primary" disabled={w.busy || Boolean(pending)}
+            <button type="button" className={(!demotePrimary && faults[0]?.channelKey === fault.channelKey) ? 'lv-primary' : 'lv-subtle'} disabled={w.busy || Boolean(pending)}
               onClick={() => void w.jobAction(job.id, 'retry-engine', { engine: fault.engine })}>
               {pending === 'retry-engine' ? t('正在重试…') : t('重试此平台')}
             </button>
@@ -184,7 +189,7 @@ function ChannelFaultStack({ faults = [], w, job, engineItems, rolesList, onPick
   </div>
 }
 
-export function ProductionBar({ w, compact = false, compactInListen = false, hasExternalLive = false, openQueue, openStudio = null }) {
+export function ProductionBar({ w, compact = false, compactInListen = false, hasExternalLive = false, demotePrimary = false, openQueue, openStudio = null, openCasting = null, openRedo = null }) {
   const chapter = w.chapter
   const job = chapter?.operation
   const active = ACTIVE.includes(job?.state)
@@ -208,6 +213,19 @@ export function ProductionBar({ w, compact = false, compactInListen = false, has
   const [pickingRole, setPickingRole] = useState(null)
   useEffect(() => { setCleanOnce(false); setExpanded(false); setPickingRole(null) }, [chapter?.id])
   const [dayOpenedFor, setDayOpenedFor] = useState(null)
+  const statusHeadingRef = useRef(null)
+  const waitBtnFocusedRef = useRef(false)
+  const inlineWaitingOnAi = !hasExternalLive && job?.state === 'queued' && job?.waitingOnAi ? job.waitingOnAi : null
+  const inlineWaitingKey = inlineWaitingOnAi ? `${inlineWaitingOnAi.id}:${inlineWaitingOnAi.runToken}` : ''
+  const prevInlineWaitKeyRef = useRef(inlineWaitingKey)
+  useEffect(() => {
+    const prevKey = prevInlineWaitKeyRef.current
+    prevInlineWaitKeyRef.current = inlineWaitingKey
+    if (prevKey && !inlineWaitingKey && (waitBtnFocusedRef.current || document.activeElement === document.body)) {
+      waitBtnFocusedRef.current = false
+      statusHeadingRef.current?.focus?.({ preventScroll: true })
+    }
+  }, [inlineWaitingKey])
   useEffect(() => {
     if (job?.state !== 'paused' && dayOpenedFor) setDayOpenedFor(null)
   }, [job?.id, job?.state])
@@ -221,17 +239,22 @@ export function ProductionBar({ w, compact = false, compactInListen = false, has
     ? chapterRoles(chapterRolesList, grouped, w.roleDraft).inChapter
     : chapterRolesList
   const rosterRoles = rolesInChapter.length ? rolesInChapter : (chapterRolesList.length ? chapterRolesList : [{ id: 'narrator', name: '旁白', voices: {} }])
-  const narratorRole = rosterRoles.find(r => r.id === 'narrator') ?? chapterRolesList.find(r => r.id === 'narrator') ?? { id: 'narrator', name: '旁白', voices: {} }
+  const readingRole = useMemo(
+    () => projectVoiceRoles({ mode: 'reading', readingVoices: chapter?.readingVoices ?? null })[0],
+    [chapter?.readingVoices],
+  )
   const defaultDirectory = useVoiceDirectory(shownEngine)
   const extraBoundEngines = useMemo(() => {
     const known = new Set(engineItems.map(e => e.id))
     const ids = []
-    for (const role of chapterRolesList) {
-      const ovEng = role?.voices?.override?.engine
+    const scan = voices => {
+      const ovEng = voices?.override?.engine
       if (ovEng && ovEng !== shownEngine && known.has(ovEng) && !ids.includes(ovEng)) ids.push(ovEng)
     }
+    scan(readingRole?.voices)
+    for (const role of chapterRolesList) scan(role?.voices)
     return ids
-  }, [chapterRolesList, shownEngine, engineItems])
+  }, [readingRole, chapterRolesList, shownEngine, engineItems])
   const extraDirs = useEngineDirectories(extraBoundEngines, [shownEngine])
   const catalogsByEngine = useMemo(() => {
     const map = { ...(defaultDirectory.voices ? { [shownEngine]: defaultDirectory.voices } : {}) }
@@ -248,13 +271,32 @@ export function ProductionBar({ w, compact = false, compactInListen = false, has
     return map
   }, [defaultDirectory, shownEngine, extraDirs])
 
-  const resolveEff = role => resolveRoleVoice(role, shownEngine, null, {
+  const narratorDefault = narratorDefaultFor(shownEngine, w.keyInfo?.account, defaultDirectory.voices, w.settings?.values?.laivoxNarratorDefault)
+  const autoVoiceMap = useMemo(() => {
+    if (!chapter) return null
+    return effectiveVoices(chapter, chapterRolesList, defaultDirectory.voices, shownEngine, chapter.voiceRule, narratorDefault)
+  }, [chapter, chapterRolesList, defaultDirectory.voices, shownEngine, narratorDefault])
+  const resolveEff = role => resolveRoleVoice(role, shownEngine, autoVoiceMap, {
     engines: engineItems,
     catalogsByEngine,
     defaultEngine: shownEngine,
     defaultCatalog: defaultDirectory.voices,
   })
-  const narratorEffective = resolveEff(narratorRole)
+  const readingEffective = resolveRoleVoice(readingRole, shownEngine, null, {
+    engines: engineItems,
+    catalogsByEngine,
+    defaultEngine: shownEngine,
+    defaultCatalog: defaultDirectory.voices,
+  })
+  const formatVoiceName = eff => {
+    if (!eff?.voiceId) return ''
+    if (eff.voiceName && eff.voiceName !== eff.voiceId) return eff.voiceName
+    const dir = directoriesByEngine[eff.engine]
+    const hit = Array.isArray(dir?.voices) ? dir.voices.find(v => v.id === eff.voiceId) : null
+    if (hit?.name) return hit.name
+    if (dir?.loading || dir?.voices == null) return t('正在读取音色…')
+    return eff.usable === false ? t('音色不可用') : t('已指定音色')
+  }
   const shownEngineLabel = resolveEngineLabel(shownEngine, engineItems, { short: true })
 
   // 统计本章角色按引擎的当前分布
@@ -272,10 +314,11 @@ export function ProductionBar({ w, compact = false, compactInListen = false, has
   }))
   const isMixedRoster = orderedRosterMix.length > 1
   const mixRosterTooltip = orderedRosterMix.map(m => `${m.label}(${m.count})`).join(' · ')
+  const readingDisplayVoice = formatVoiceName(readingEffective)
   const capsuleLabel = shownMode === 'reading'
-    ? (narratorEffective.mode === 'pinned'
-        ? t('旁白：{voice}（{engine}）', { voice: narratorEffective.voiceName || narratorEffective.voiceId, engine: narratorEffective.engineLabel })
-        : t('旁白：自动 · {engine}', { engine: narratorEffective.engineLabel }))
+    ? (readingEffective.mode === 'pinned'
+        ? t('朗读音色：{voice}（{engine}）', { voice: readingDisplayVoice, engine: readingEffective.engineLabel })
+        : t('朗读音色：自动 · {engine}', { engine: readingEffective.engineLabel }))
     : isMixedRoster
       ? t('配音阵容 · {count} 角色（{engines} 平台）', { count: rosterRoles.length, engines: orderedRosterMix.length })
       : t('配音阵容 · {count} 角色（{engine}）', { count: rosterRoles.length, engine: orderedRosterMix[0]?.label || shownEngineLabel })
@@ -363,6 +406,9 @@ export function ProductionBar({ w, compact = false, compactInListen = false, has
     }
     if (primary.kind === 'start') {
       setCleanOnce(false)
+      if ((!view.audio.has || chapter?.castReviewState === 'required') && !(suggestClean && cleanOnce) && typeof w.startListeningProduction === 'function') {
+        return w.startListeningProduction()
+      }
       return start()
     }
   }
@@ -409,54 +455,94 @@ export function ProductionBar({ w, compact = false, compactInListen = false, has
         </div>}
       </Popover>
     : <strong>{audioDisplayLabel}</strong>
-  const showAcceptStale = !active && !preparing && view.audio.has && view.audio.stale && !view.audio.accepted
-  const collapsedListen = compactInListen && !expanded && !active && !preparing && Boolean(audioDisplayLabel) && (primary.kind === 'none' || showAcceptStale || view.audio.accepted) && !suggestClean && !hasChannelFaults
-  if (collapsedListen) {
+  const listenTarget = chapter?.id ? w.getListenTarget?.(chapter.id) : null
+  const listenPolicy = chapter?.id ? w.getListenPolicy?.(chapter.id) : null
+  const completedNewId = (listenTarget?.kind === 'keepOld' || listenPolicy?.mode === 'background') && chapter?.operation?.purpose === 'generate' && chapter?.operation?.state === 'completed' && chapter.operation.id !== chapter?.playbackJob?.id
+    ? chapter.operation.id
+    : (chapter?.newerComplete?.id ?? null)
+  const showSwitchBack = Boolean(!active && !completedNewId && chapter?.alternateComplete?.id && typeof w.returnToOldVersion === 'function')
+  const otherCachedMode = chapter?.playbackJob?.mode === 'reading' ? 'multi' : (chapter?.playbackJob?.mode === 'multi' ? 'reading' : null)
+  const hasOtherCachedMode = Boolean(otherCachedMode && chapter?.cachedModes?.[otherCachedMode]?.jobId)
+  const canClearChapter = Boolean(chapter?.media?.some(part => part?.ready) || chapter?.previousComplete?.id)
+  const showAcceptStale = !active && !preparing && view.audio.has && view.audio.hasCompleteBaseline && view.audio.stale && !view.audio.accepted
+
+  // 收听页统一为单行紧凑制作栏：有活跃任务且存在外部制作现场时，不重复 facts、模式分段与暂停/继续；
+  // 若无外部制作现场且处于异常/暂停/待补完/不确定状态，则保留完整状态与恢复操作栏。
+  const primaryBtnClass = demotePrimary ? 'lv-subtle' : 'lv-primary'
+  const needsInlineRecovery = Boolean(!hasExternalLive && (blocked || hasChannelFaults || showPartialBanner || hasUncertainState || inlineWaitingOnAi || (showStatus && (job?.state === 'paused' || canFill))))
+  if (compactInListen && !expanded && !needsInlineRecovery) {
     return <section className="lv-production" data-compact={compact} data-listen-collapsed="true" aria-label={t("制作")}>
       <div className="lv-production-main">
         <div className="lv-production-facts">
           <small>{t("当前音频")}</small>
-          {factsDisplay}{facts.note && <span data-warn={facts.stale || undefined}>{facts.note}</span>}
+          {factsDisplay}{!active && facts.note && <span data-warn={facts.stale || undefined}>{facts.note}</span>}
         </div>
         <div className="lv-production-actions">
-          {chapter?.newerComplete?.id && <button type="button" className="lv-primary" disabled={w.busy} onClick={() => void w.unpinPlaybackJob?.(chapter.newerComplete.id)}>{t('切换到新版')}</button>}
-          {showAcceptStale ? <>
-            <button type="button" className="lv-primary" disabled={w.busy || Boolean(pending)} onClick={runPrimary}>{primary.label}</button>
+          {completedNewId && <button type="button" className={primaryBtnClass} disabled={w.busy} onClick={() => void (typeof w.listenNewVersion === 'function' ? w.listenNewVersion({ at: 'current', jobId: completedNewId }) : w.unpinPlaybackJob?.(completedNewId))}>{t('新版已完成 · 切换到新版')}</button>}
+          {!active && !completedNewId && (showAcceptStale ? <>
+            <button type="button" className={primaryBtnClass} disabled={w.busy || Boolean(pending)} onClick={runPrimary}>{primary.label}</button>
             <button type="button" className="lv-subtle" disabled={w.busy} onClick={() => void w.acceptChapterAudio?.()}>{t('保留当前音频（暂不提示）')}</button>
           </> : view.audio.accepted ? (
             <button type="button" className="lv-subtle" disabled={w.busy || Boolean(pending)} onClick={runPrimary}>{t('更新音频')}</button>
-          ) : <span className="lv-production-done"><Icon name="Check" size={14}/>{t("已是最新")}</span>}
-          <button type="button" className="lv-subtle" onClick={() => setExpanded(true)}>{t("切换模式或重做")}</button>
+          ) : primary.kind === 'instant-switch' ? (
+            <button type="button" className={primaryBtnClass} disabled={w.busy || Boolean(pending)} onClick={runPrimary}>{primary.label}</button>
+          ) : primary.kind === 'none' ? (
+            view.audio.baselineState === null
+              ? <span className="lv-production-done">{primary.label}{typeof w.refresh === 'function' && <> <button type="button" className="lv-link" disabled={w.busy} onClick={() => void w.refresh(undefined, undefined, false)}>{t('重新加载')}</button></>}</span>
+              : <span className="lv-production-done"><Icon name="Check" size={14}/>{t("已是最新")}</span>
+          ) : !preparing && (
+            <button type="button" className={primaryBtnClass} disabled={w.busy || Boolean(pending)} onClick={runPrimary}>{primary.label}</button>
+          ))}
+          {showSwitchBack && <button type="button" className="lv-subtle" disabled={w.busy} onClick={() => void w.returnToOldVersion()}>{t('切回上一版')}</button>}
+          {openCasting && <button type="button" className="lv-subtle" onClick={() => openCasting({ mode: shownMode, purpose: 'adjust', autoFocus: true })}>{shownMode === 'reading' ? t('朗读音色') : t('配音阵容')}</button>}
+          {openRedo && <button type="button" className="lv-subtle" onClick={openRedo}>{t('重新制作')}</button>}
+          <Popover label={t("更多制作操作")} trigger={<Icon name="Ellipsis"/>} placement="bottom-end" className="lv-icon-button">
+            {close => <div className="lv-menu">
+              {active && <button disabled={Boolean(pending)} onClick={() => { close(); void w.jobAction(job.id, 'cancel') }}>{t("停止制作")}</button>}
+              {hasOtherCachedMode && typeof w.switchPlaybackMode === 'function' && <button disabled={w.busy} onClick={() => { close(); void w.switchPlaybackMode(otherCachedMode) }}>{otherCachedMode === 'reading' ? t('切换到单人朗读') : t('切换到多角色演绎')}</button>}
+              {!active && w.options.mode === 'multi' && <button disabled={w.busy} onClick={() => { close(); void (typeof w.recastChapter === 'function' ? w.recastChapter() : start('cast', { candidateMode: true })) }}>{t('重新编剧')}</button>}
+              {!active && <button disabled={w.busy} onClick={() => { close(); void start(w.options.mode === 'multi' && !(chapter?.editorial?.cast === true) ? 'cast' : 'generate', { showPlan: true }) }}>{t("预览制作方案")}</button>}
+              {openStudio && <button onClick={() => { close(); openStudio() }}>{t('去编导台精修')}</button>}
+              {openQueue && <button onClick={() => { close(); openQueue() }}>{t("查看本章任务")}</button>}
+              {canClearChapter && typeof w.clearAudio === 'function' && <>
+                <hr className="lv-menu-sep"/>
+                <button className="lv-menu-danger" disabled={w.busy} onClick={() => { close(); void w.clearAudio({ chapter: chapter.id }) }}>{t('清理本章音频…')}</button>
+              </>}
+            </div>}
+          </Popover>
         </div>
       </div>
     </section>
   }
 
+  const isPickingReading = pickingRole?.targetKind === 'reading'
   const pickedRoleObj = pickingRole
-    ? (chapterRolesList.find(r => r.id === pickingRole.id) ?? rosterRoles.find(r => r.id === pickingRole.id) ?? { id: pickingRole.id, name: pickingRole.id === 'narrator' ? '旁白' : pickingRole.id, voices: {} })
+    ? (isPickingReading
+        ? readingRole
+        : (chapterRolesList.find(r => r.id === pickingRole.id) ?? rosterRoles.find(r => r.id === pickingRole.id) ?? { id: pickingRole.id, name: pickingRole.id === 'narrator' ? '旁白' : pickingRole.id, voices: {} }))
     : null
-  const pickedEff = pickedRoleObj ? resolveEff(pickedRoleObj) : null
+  const pickedEff = pickedRoleObj ? (isPickingReading ? readingEffective : resolveEff(pickedRoleObj)) : null
 
   return <section className="lv-production" data-compact={compact} aria-label={t("制作")}>
     <div className="lv-production-main">
       <div className="lv-production-facts">
         <small>{t("当前音频")}</small>
-        {factsDisplay}{facts.note && <span data-warn={facts.stale}>{facts.note}</span>}
+        {factsDisplay}{facts.note && <span data-warn={facts.stale || undefined}>{facts.note}</span>}
       </div>
       <div className="lv-production-options">
         <Popover
-          label={shownMode === 'reading' ? t('选择旁白配音来源与音色') : t('本章配音阵容')}
+          label={shownMode === 'reading' ? t('选择朗读配音来源与音色') : t('本章配音阵容')}
           className="lv-source-pill"
           disabled={w.busy || view.shown.locked}
           placement="bottom-start"
           trigger={<><span className="lv-source-pill-text" title={isMixedRoster ? mixRosterTooltip : capsuleLabel}>{capsuleLabel}</span><Icon name="ChevronDown" size={14}/></>}>
           {close => {
-            const visibleRoster = shownMode === 'reading' ? [narratorRole] : rosterRoles.slice(0, 8)
+            const visibleRoster = shownMode === 'reading' ? [readingRole] : rosterRoles.slice(0, 8)
             return <div className="lv-menu lv-roster-popover">
               <div className="lv-roster-popover-head">
-                <strong>{shownMode === 'reading' ? t('旁白配音来源') : t('本章配音阵容')}</strong>
+                <strong>{shownMode === 'reading' ? t('朗读音色') : t('本章配音阵容')}</strong>
                 <small className="lv-muted">{shownMode === 'reading'
-                  ? t('可为旁白自由选择 LaiVox、第三方或 Edge 任意音色。')
+                  ? t('仅用于本书单人朗读模式，可自由选择 LaiVox、第三方或 Edge 任意音色，不影响多角色旁白。')
                   : t('可为每个角色自由混配 LaiVox、第三方或 Edge 音色；互不阻塞。')}</small>
               </div>
               {shownMode !== 'reading' && orderedRosterMix.length > 0 && <div className="lv-roster-mix-tags" aria-label={t('配音平台分布')}>
@@ -464,20 +550,33 @@ export function ProductionBar({ w, compact = false, compactInListen = false, has
               </div>}
               <div className="lv-roster-list">
                 {visibleRoster.map(role => {
-                  const eff = resolveEff(role)
+                  const eff = shownMode === 'reading' ? readingEffective : resolveEff(role)
+                  const friendlyVoice = formatVoiceName(eff)
                   const voiceText = eff.mode === 'pinned'
-                    ? (eff.voiceName ? `${eff.engineLabel} · ${eff.voiceName}` : eff.engineLabel)
+                    ? (friendlyVoice ? `${eff.engineLabel} · ${friendlyVoice}` : eff.engineLabel)
                     : t('自动 · {engine}', { engine: eff.engineLabel })
-                  return <button key={role.id} type="button" className="lv-roster-row" disabled={w.busy || view.shown.locked}
-                    onClick={() => { close(); setPickingRole({ id: role.id, engine: eff.engine }) }}>
+                  const rowLabel = shownMode === 'reading' ? t('朗读音色') : roleDisplayName(role)
+                  return <button key={shownMode === 'reading' ? '__reading__' : role.id} type="button" className="lv-roster-row" disabled={w.busy}
+                    onClick={() => {
+                      close()
+                      if (shownMode === 'reading') {
+                        if (openCasting) openCasting({ mode: 'reading', roleId: '__reading__', purpose: 'adjust', autoFocus: true })
+                        else setPickingRole({ id: 'narrator', engine: eff.engine, targetKind: 'reading' })
+                      } else {
+                        setPickingRole({ id: role.id, engine: eff.engine, targetKind: 'role' })
+                      }
+                    }}>
                     <i className="lv-role-dot" style={{ '--lv-role-color': roleColor(role.id) }} aria-hidden="true"/>
-                    <span className="lv-roster-name">{roleDisplayName(role)}</span>
-                    <small className="lv-roster-voice" title={voiceText}>{voiceText}</small>
+                    <span className="lv-roster-name">{rowLabel}</span>
+                    <small className="lv-roster-voice" title={eff.voiceId ? `${voiceText} (${eff.voiceId})` : voiceText}>{voiceText}</small>
                     <span className="lv-roster-swap">{t('换音色')}</span>
                   </button>
                 })}
               </div>
-              {shownMode !== 'reading' && rosterRoles.length > 8 && <button type="button" className="lv-link lv-source-add" onClick={() => { close(); w.setPanel('roles') }}>
+              {openCasting && <button type="button" className="lv-link lv-source-add" onClick={() => { close(); openCasting({ mode: shownMode, purpose: 'adjust', autoFocus: true }) }}>
+                {t('打开配音阵容面板 →')}
+              </button>}
+              {!openCasting && shownMode !== 'reading' && rosterRoles.length > 8 && <button type="button" className="lv-link lv-source-add" onClick={() => { close(); w.setPanel('roles') }}>
                 {t('查看全部 {count} 个角色 →', { count: rosterRoles.length })}
               </button>}
               <details className="lv-source-fallback-box">
@@ -542,12 +641,14 @@ export function ProductionBar({ w, compact = false, compactInListen = false, has
         })()}
       </div>
       <div className="lv-production-actions">
-        {chapter?.newerComplete?.id && <button type="button" className="lv-primary" disabled={w.busy} onClick={() => void w.unpinPlaybackJob?.(chapter.newerComplete.id)}>{t('切换到新版')}</button>}
+        {chapter?.newerComplete?.id && <button type="button" className={primaryBtnClass} disabled={w.busy} onClick={() => void (typeof w.listenNewVersion === 'function' ? w.listenNewVersion({ at: 'current', jobId: chapter.newerComplete.id }) : w.unpinPlaybackJob?.(chapter.newerComplete.id))}>{t('切换到新版')}</button>}
         {preparing
-          ? <button type="button" className="lv-primary" disabled>{t("正在准备…")}</button>
+          ? <button type="button" className={chapter?.newerComplete?.id ? 'lv-subtle' : primaryBtnClass} disabled>{t("正在准备…")}</button>
           : primary.kind === 'none'
-          ? <span className="lv-production-done"><Icon name="Check" size={14}/>{t("已是最新")}</span>
-          : !(blocked && primary.kind === 'resume') && <button type="button" className="lv-primary" disabled={w.busy || Boolean(pending)} onClick={runPrimary}>{primary.label}</button>}
+          ? (view.audio.baselineState === null
+              ? <span className="lv-production-done">{primary.label}{typeof w.refresh === 'function' && <> <button type="button" className="lv-link" disabled={w.busy} onClick={() => void w.refresh(undefined, undefined, false)}>{t('重新加载')}</button></>}</span>
+              : <span className="lv-production-done"><Icon name="Check" size={14}/>{t("已是最新")}</span>)
+          : !(blocked && primary.kind === 'resume') && <button type="button" className={chapter?.newerComplete?.id ? 'lv-subtle' : primaryBtnClass} disabled={w.busy || Boolean(pending)} onClick={runPrimary}>{primary.label}</button>}
         {active && <button type="button" disabled={Boolean(pending)} onClick={() => w.jobAction(job.id, 'cancel')}>{t("停止制作")}</button>}
         {showAcceptStale && <button type="button" className="lv-subtle" disabled={w.busy} onClick={() => void w.acceptChapterAudio?.()}>{t('保留当前音频（暂不提示）')}</button>}
         <Popover label={t("更多制作操作")} trigger={<Icon name="Ellipsis"/>} placement="bottom-end" className="lv-icon-button">
@@ -557,9 +658,16 @@ export function ProductionBar({ w, compact = false, compactInListen = false, has
               <button disabled={w.busy || active} title={t('若这章已是新版台词，被删掉的原文上的句子会从列表消失；不会自动重新编剧。')} onClick={() => { close(); void start('clean') }}>{chapter.editorial?.cleaned ? t('重新清洗正文') : t('仅清洗正文')}</button>
               {w.options.mode === 'multi' && <>
                 <button disabled={w.busy || active} onClick={() => { close(); void start('cast', { candidateMode: true }) }}>{chapter.editorial?.cast ? t('重新编剧（先对比确认）') : t('只编剧，先检查台词')}</button>
-                {chapter.editorial?.cast && <button disabled={w.busy || active} onClick={() => { close(); void start('generate', { forceRecast: true, autoAdoptEditorial: true }) }}>{t('重新编剧并自动更新音频')}</button>}
+                {chapter.editorial?.cast && <button disabled={w.busy || active} onClick={() => {
+                  close()
+                  if (typeof w.recastChapter === 'function') {
+                    void w.recastChapter({ auto: true, allowAutoAdopt: true, triggerSource: 'overflow', targetChapter: chapter })
+                  } else {
+                    void start('cast', { candidateMode: true })
+                  }
+                }}>{t('重新编剧并自动更新音频')}</button>}
               </>}
-              <button disabled={w.busy || active} onClick={() => { close(); void start('generate', { showPlan: true }) }}>{t("预览制作方案")}</button>
+              <button disabled={w.busy || active} onClick={() => { close(); void start(w.options.mode === 'multi' && !(chapter?.editorial?.cast === true) ? 'cast' : 'generate', { showPlan: true }) }}>{t("预览制作方案")}</button>
             </>}
             {openQueue && <button onClick={() => { close(); openQueue() }}>{t("查看本章任务")}</button>}
           </div>}
@@ -576,12 +684,20 @@ export function ProductionBar({ w, compact = false, compactInListen = false, has
       </span>
       <LevelBar label={t('制作进度')} progress busy value={0} max={0} tone="accent"/>
     </div>}
+    {(() => {
+      const topHasPrimary = Boolean(chapter?.newerComplete?.id || (!preparing && primary.kind !== 'none' && !(blocked && primary.kind === 'resume')))
+      const partialPrimaryClass = (demotePrimary || topHasPrimary) ? 'lv-subtle' : 'lv-primary'
+      const faultDemote = Boolean(demotePrimary || topHasPrimary || showPartialBanner)
+      const uncertainPrimaryClass = (demotePrimary || topHasPrimary || showPartialBanner || hasChannelFaults) ? 'lv-subtle' : 'lv-primary'
+      const pauseDemote = Boolean(demotePrimary || topHasPrimary || showPartialBanner || hasChannelFaults || hasUncertainState)
+      return <>
     {hasChannelFaults && <ChannelFaultStack
       faults={channelFaults}
       w={w}
       job={job}
       engineItems={engineItems}
       rolesList={rosterRoles}
+      demotePrimary={faultDemote}
       onPickRoleVoice={(roleId, eng) => setPickingRole({ id: roleId, engine: eng })}
       onFillEngine={(eng, engLabel) => fill(eng, engLabel)}
     />}
@@ -594,7 +710,7 @@ export function ProductionBar({ w, compact = false, compactInListen = false, has
         })}
       </span>
       <div className="lv-inline">
-        <button type="button" className="lv-primary" disabled={w.busy || Boolean(pending)} onClick={() => void w.jobAction(job.id, 'resume')}>{t('重试失败段')}</button>
+        <button type="button" className={partialPrimaryClass} disabled={w.busy || Boolean(pending)} onClick={() => void w.jobAction(job.id, 'resume')}>{t('重试失败段')}</button>
         {canFill && <button type="button" className="lv-subtle" disabled={w.busy || Boolean(pending)} onClick={() => void fill()}>{t('用 Edge 补完剩余段')}</button>}
       </div>
     </div>}
@@ -616,9 +732,32 @@ export function ProductionBar({ w, compact = false, compactInListen = false, has
             : <Icon name="Pause" size={12}/>}
           <span>{barPhaseLabel}</span>
         </span>
-        <span className="lv-metric-caption" role="status">
+        <span ref={statusHeadingRef} tabIndex={-1} className="lv-metric-caption" role="status">
           {jobLine(job, pending)}
         </span>
+        {inlineWaitingOnAi && (() => {
+          const stageLabel = inlineWaitingOnAi.stage === 'cleaning'
+            ? t('AI 清洗')
+            : inlineWaitingOnAi.stage === 'metadata'
+              ? t('云端角色建档')
+              : inlineWaitingOnAi.stage === 'scripting'
+                ? (inlineWaitingOnAi.editorialProvider === 'laivox-cloud' ? t('云端精编') : t('AI 编剧'))
+                : t('处理阶段')
+          const cancellingThis = Boolean(inlineWaitingKey && w.cancellingWaitKey === inlineWaitingKey)
+          return <div className="lv-live-alert" role="status" data-waiting-ai="true">
+            <div className="lv-live-alert-body">
+              <span>{t('正在等待《{title}》当前{stage}结束，本章已排队。', { title: inlineWaitingOnAi.title || t('上一章任务'), stage: stageLabel })}</span>
+            </div>
+            {typeof w.cancelWaitingAi === 'function' && <div className="lv-inline">
+              <button type="button" className="lv-subtle" disabled={cancellingThis}
+                onFocus={() => { waitBtnFocusedRef.current = true }}
+                onBlur={() => { waitBtnFocusedRef.current = false }}
+                onClick={() => void w.cancelWaitingAi(inlineWaitingOnAi)}>
+                {cancellingThis ? t('正在取消…') : t('取消旧 AI 并立即开始')}
+              </button>
+            </div>}
+          </div>
+        })()}
         <LevelBar label={t('制作进度')} progress busy={running} value={progress?.done} max={progress?.total ?? 0}
           tone={job.error ? 'warn' : !running ? 'muted' : barPhase === 'synthesizing' ? 'accent' : 'ai'}/>
         {job.laivoxPause?.kind === 'held' && job.laivoxPause.until && <small role="status">{t('暂停至 {time}', { time: new Date(job.laivoxPause.until).toLocaleTimeString() })}</small>}
@@ -626,9 +765,9 @@ export function ProductionBar({ w, compact = false, compactInListen = false, has
         {job.state === 'paused' && hasUncertainState && !pending && <div className="lv-inline" role="region" aria-label={t('结果待核对')}>
           <button type="button" className="lv-subtle" disabled={w.busy} onClick={() => void w.jobAction(job.id, 'resolve-uncertain', { decision: 'later' })}>{t('稍后处理')}</button>
           <button type="button" className="lv-subtle" disabled={w.busy} onClick={() => void w.jobAction(job.id, 'resolve-uncertain', { decision: 'skip' })}>{t('跳过缺失块')}</button>
-          <button type="button" className="lv-primary" disabled={w.busy} onClick={() => void w.jobAction(job.id, 'resolve-uncertain', { decision: 'regenerate' })}>{t('确认重做缺口')}</button>
+          <button type="button" className={uncertainPrimaryClass} disabled={w.busy} onClick={() => void w.jobAction(job.id, 'resolve-uncertain', { decision: 'regenerate' })}>{t('确认重做缺口')}</button>
         </div>}
-        {blocked && !hasUncertainState && !pending && <LaivoxPauseActions w={w} job={job} pause={pause} opened={() => setDayOpenedFor(job.id)} fill={canFill ? () => void fill() : null}
+        {blocked && !hasUncertainState && !pending && <LaivoxPauseActions w={w} job={job} pause={pause} demotePrimary={pauseDemote} opened={() => setDayOpenedFor(job.id)} fill={canFill ? () => void fill() : null}
           retry={((pause.kind === 'quota' && !pause.canAuthorize) || pause.kind === 'membership') ? () => void w.jobAction(job.id, 'resume') : null}/>}
         {!blocked && !hasUncertainState && canFill && !pending && <div className="lv-inline"><button type="button" onClick={() => void fill()}>{t("用 Edge 补完剩余段")}</button></div>}
         {(job.error || job.autoResume) && <details><summary>{t("详情")}</summary><JobProgress job={job} actionPending={pending} compactDetail/></details>}
@@ -638,31 +777,39 @@ export function ProductionBar({ w, compact = false, compactInListen = false, has
       <div className="lv-inline" role="region" aria-label={t('结果待核对')}>
         <button type="button" className="lv-subtle" disabled={w.busy} onClick={() => void w.jobAction(job.id, 'resolve-uncertain', { decision: 'later' })}>{t('稍后处理')}</button>
         <button type="button" className="lv-subtle" disabled={w.busy} onClick={() => void w.jobAction(job.id, 'resolve-uncertain', { decision: 'skip' })}>{t('跳过缺失块')}</button>
-        <button type="button" className="lv-primary" disabled={w.busy} onClick={() => void w.jobAction(job.id, 'resolve-uncertain', { decision: 'regenerate' })}>{t('确认重做缺口')}</button>
+        <button type="button" className={uncertainPrimaryClass} disabled={w.busy} onClick={() => void w.jobAction(job.id, 'resolve-uncertain', { decision: 'regenerate' })}>{t('确认重做缺口')}</button>
       </div>
     </div>}
+      </>
+    })()}
     {pickingRole && pickedRoleObj && <VoicePicker
-      key={pickingRole.id}
+      key={`${isPickingReading ? 'reading' : 'role'}:${pickingRole.id}`}
+      targetKind={isPickingReading ? 'reading' : 'role'}
       engine={pickedEff?.mode === 'pinned' ? pickedEff.engine : (pickingRole.engine || shownEngine)}
       effectiveEngine={pickedEff?.mode === 'pinned' ? pickedEff.engine : (pickingRole.engine || shownEngine)}
       defaultEngine={shownEngine}
       engines={engineItems}
       directoriesByEngine={directoriesByEngine}
       voice={pickedEff?.mode === 'pinned' ? pickedEff.voiceId : ''}
-      narrator={pickingRole.id === 'narrator'}
+      narrator={isPickingReading || pickingRole.id === 'narrator'}
       book={chapter.book}
-      roleName={roleDisplayName(pickedRoleObj)}
-      usedInBookVoices={usedInBookVoices}
+      roleName={isPickingReading ? t('朗读音色') : roleDisplayName(pickedRoleObj)}
+      usedInBookVoices={isPickingReading ? [] : usedInBookVoices}
       favoriteVoices={w.favoriteVoices}
       openSettings={target => w.setPanel(target || 'custom-engines')}
       keyMissing={rawKeyMissing}
       synthQuotaBlocked={hasKnownSynthQuotaBlock(w.keyInfo)}
       packHref={w.keyInfo?.capabilities?.features?.pack !== false ? (w.packLink || w.keyInfo?.packPage || '') : ''}
       onPreparePack={() => w.preparePackLink?.()}
-      voiceRevisionOutdated={isRoleVoiceRevisionOutdated(chapter, pickingRole.id, pickedEff)}
+      voiceRevisionOutdated={!isPickingReading && isRoleVoiceRevisionOutdated(chapter, pickingRole.id, pickedEff)}
       close={() => setPickingRole(null)}
       player={w.player}
       notify={w.flashNotice}
-      onChooseSource={(selectedEngine, selectedVoiceId, extra) => w.saveRoleVoice(pickingRole.id, selectedEngine, selectedVoiceId, extra)}/>}
+      onChooseSource={(selectedEngine, selectedVoiceId, extra) => w.saveRoleVoice(
+        isPickingReading ? 'narrator' : pickingRole.id,
+        selectedEngine,
+        selectedVoiceId,
+        { ...extra, targetKind: isPickingReading ? 'reading' : 'role' },
+      )}/>}
   </section>
 }

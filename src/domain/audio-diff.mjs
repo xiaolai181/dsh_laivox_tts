@@ -13,6 +13,13 @@ export function computePlanSignature({ playableJobId = null, plannedParts = [] }
   return createHash('sha256').update(payload).digest('hex').slice(0, 32)
 }
 
+export function computePartsContentSignature(plannedParts = []) {
+  const keys = Array.isArray(plannedParts)
+    ? plannedParts.map(part => (typeof part?.key === 'string' ? part.key : ''))
+    : []
+  return 'parts:' + createHash('sha256').update(keys.join(',')).digest('hex').slice(0, 32)
+}
+
 /**
  * 确定性计算增量更新影响范围签名，绑定剧本/角色版本、模式、引擎、编剧来源及实际缺失集合。
  * 与 planSig 解耦：即使计划 key 集合未变，只要实际缺失片段或字符数变化，impactSig 必然改变。
@@ -75,6 +82,10 @@ export function diffChapterAudio({
   playableJobId = null,
   playableParts = [],
   playableRev = null,
+  hasCompleteBaseline = undefined,
+  baselineJobId = undefined,
+  baselineParts = undefined,
+  baselineRev = undefined,
   chapterRev = null,
   rolesRev = null,
   engine = '',
@@ -102,7 +113,24 @@ export function diffChapterAudio({
     ? (missingParts.length > 0 ? ['narrator'] : [])
     : [...new Set(missingParts.map(part => (typeof part?.roleId === 'string' && part.roleId ? part.roleId : 'narrator')))]
 
-  const planSig = computePlanSignature({ playableJobId, plannedParts: parts })
+  const normalizedBaseline = typeof hasCompleteBaseline === 'boolean' ? hasCompleteBaseline : null
+  const resolvedBaselineJobId = normalizedBaseline === true
+    ? (typeof baselineJobId === 'string' && baselineJobId
+        ? baselineJobId
+        : (typeof playableJobId === 'string' && playableJobId ? playableJobId : null))
+    : null
+  const compareJobId = normalizedBaseline === true
+    ? (resolvedBaselineJobId ?? playableJobId ?? null)
+    : (playableJobId ?? null)
+  const compareParts = normalizedBaseline === true && Array.isArray(baselineParts)
+    ? baselineParts
+    : (Array.isArray(playableParts) ? playableParts : [])
+  const compareRev = normalizedBaseline === true && baselineRev !== undefined
+    ? baselineRev
+    : playableRev
+
+  const planSig = computePlanSignature({ playableJobId: compareJobId, plannedParts: parts })
+  const partsSig = computePartsContentSignature(parts)
   const impactSig = computeImpactSignature({
     chapterRev,
     rolesRev,
@@ -113,22 +141,23 @@ export function diffChapterAudio({
     missingChars,
     voiceUpdateOnly,
   })
-  const currentPlayableParts = Array.isArray(playableParts) ? playableParts : []
   const keysMatch = Boolean(
-    playableJobId
-    && currentPlayableParts.length === parts.length
-    && currentPlayableParts.every((part, index) => part?.key === parts[index]?.key),
+    normalizedBaseline === true
+    && compareJobId
+    && compareParts.length === parts.length
+    && compareParts.every((part, index) => part?.key === parts[index]?.key),
   )
-  const revMatches = chapterRev === null || playableRev === null || playableRev === chapterRev
-  const matchesPlayable = keysMatch && revMatches && !voiceDirty
-  const canInstantSwitch = missingParts.length === 0 && !matchesPlayable && !isScoped && parts.length > 0
-  const accepted = Boolean(
+  const revMatches = chapterRev === null || compareRev === null || compareRev === chapterRev
+  const keysMatchPlayable = Boolean(normalizedBaseline === true && keysMatch && revMatches)
+  const matchesPlayable = normalizedBaseline === true && keysMatch && revMatches && !voiceDirty
+  const canInstantSwitch = normalizedBaseline === true && missingParts.length === 0 && !matchesPlayable && !isScoped && parts.length > 0
+  const accepted = normalizedBaseline === true && Boolean(
     acceptedPlanSig
     && acceptedPlanSig === planSig
     && !matchesPlayable
     && missingParts.length > 0,
   )
-  const needsRegen = missingParts.length > 0 && !accepted
+  const needsRegen = normalizedBaseline === true && missingParts.length > 0 && !accepted
 
   return {
     totalParts: scopedParts.length,
@@ -138,8 +167,12 @@ export function diffChapterAudio({
     missingChars,
     affectedRoleIds,
     planSig,
+    partsSig,
     impactSig,
     playableJobId: playableJobId ?? null,
+    hasCompleteBaseline: normalizedBaseline,
+    baselineJobId: resolvedBaselineJobId,
+    keysMatchPlayable,
     matchesPlayable,
     canInstantSwitch,
     accepted,

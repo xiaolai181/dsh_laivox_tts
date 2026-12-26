@@ -1,6 +1,18 @@
 import { createHash, randomUUID } from 'node:crypto'
 import { isCustomEngineId } from '../domain/engine-caps.mjs'
-import { resolveEngineLabel } from '../domain/role-voice-resolve.mjs'
+import { resolveEngineLabel, resolveRoleVoice } from '../domain/role-voice-resolve.mjs'
+import { deriveCastReviewState } from '../domain/cast-review.mjs'
+import {
+  applyNormalizedChoicesToRoles,
+  applyServerRolePatchesReadonly,
+  buildServerCandidateRolePatches,
+  computeFinalTargetStateDigest,
+  computeNormalizedDraftHash,
+  computeReplacementConfigDigest,
+  normalizeCandidateDraftChoices,
+  stableCanonicalJson,
+} from '../domain/candidate-projection.mjs'
+import { resolveCandidatePreview } from './candidate-preview.mjs'
 import {
   channelKeyFor,
   classifyEngineError,
@@ -8,16 +20,20 @@ import {
   noteChannelFaultPart,
   upsertChannelFault,
 } from '../domain/channel-faults.mjs'
-import { LAIVOX_DEFAULT_NARRATOR, LAIVOX_PREFERENCE, narratorDefaultFor } from '../domain/voice-assignment.mjs'
+import { LAIVOX_DEFAULT_NARRATOR, LAIVOX_PREFERENCE, normalizeGender, narratorDefaultFor, ROLE_AGES } from '../domain/voice-assignment.mjs'
+import { roleNameKey } from '../domain/production.mjs'
 import { setTimeout as delay } from 'node:timers/promises'
 import { edgeVoices } from './edge.mjs'
 import { scriptVariant } from './text.mjs'
 import { SEGMENT_VERSION_CAST } from '../domain/segment.mjs'
-import { chooseVoices, plainSegments, reopenGappedWindows, resolvePluginModel } from './editorial.mjs'
+import { chooseVoices, editorialSignature, plainSegments, reopenGappedWindows, resolvePluginModel } from './editorial.mjs'
 import { allowedPartIds, allowedRanges, chapterRolesInScope, effectiveEnginesForChapter, mergeRanges, partCovered, planComplete, resolveMixedCatalogs, speechParts, toSynthesisParts } from './plan.mjs'
 import { invalidateAudioDiffCache } from './audio-diff-cache.mjs'
 import { checkExpectedImpact, diffChapterAudio } from './audio-plan.mjs'
 import { coversChapter, keepAccepted, planPrefix } from './cast-pipeline.mjs'
+import { buildCastReview, classifyRoleOrigin, summarizeByEngine } from './cast-review.mjs'
+import { coversFullChapterText, isIndependentFullRedo, normalizePlanRanges, normalizeRedoSalt, resolveRedoSalt } from './redo-salt.mjs'
+import { projectVoiceRoles } from '../domain/book-voice-config.mjs'
 import { synthesizePart } from './synthesis.mjs'
 import { prepareStoredAudio } from './stored-audio.mjs'
 import { receiptFor } from './production.mjs'
@@ -26,15 +42,33 @@ import { CAST_WINDOW, CLEAN_WINDOW, extractWindowChars } from '../domain/ai.mjs'
 import { EXTRACT_SCRIPT } from '../domain/script-lines.mjs'
 import { castSegmentsFor, packEstimateGroups } from '../domain/ai-batch.mjs'
 import { assertLaivoxVoices, classifyLaivox, createDefaultRegistry, laivoxCatalog, laivoxStatusView, laivoxUsage, LAIVOX_TRANSIENT_CODES, laivoxPauseInfo } from './engines/index.mjs'
-import { assertTermsAccepted, CURRENT_TERMS_VERSION, EDITORIAL_PROVIDER_CLOUD, normalizeEditorialProvider } from '../domain/workflow.mjs'
+import { assertTermsAccepted, CURRENT_TERMS_VERSION, EDITORIAL_PROVIDER_CLOUD, normalizeEditorialProvider, resolveGenerationOptions } from '../domain/workflow.mjs'
 import { buildCostPlan, claimCostIntent, collectPlanEngines, costFingerprint, engineCostIdentity, confirmationRequiredError, verifyCostConfirmation } from './cost-plan.mjs'
 import { computeReadingCacheKey, narratorVoiceFingerprint } from './reading-cache.mjs'
 
 const purposeNames = new Set(['generate', 'clean', 'cast'])
 const modes = new Set(['reading', 'multi'])
+const AI_PROTECTED_STAGES = new Set(['cleaning', 'metadata', 'scripting'])
 const DETAIL_LIMIT = 600
 const CLAIM_RETRY_MIN = 250
 const CLAIM_RETRY_MAX = 10_000
+
+function isExplicitPureSynthesisJob(job) {
+  if (!job) return false
+  const spec = job.spec ?? {}
+  const progress = job.progress ?? {}
+  if (progress.aiDispatch) return false
+  if (progress.partsOpen === true) return false
+  if (spec.purpose && spec.purpose !== 'generate') return false
+  if (progress.stage === 'synthesizing') return true
+  if (!progress.stage && !spec.clean && !spec.cast) return true
+  return false
+}
+
+function isProtectedAiJob(job) {
+  if (!job) return false
+  return !isExplicitPureSynthesisJob(job)
+}
 
 // Expected failures carry a short `detail` (for example the edge worker's
 // stderr). Keep one line so it can be persisted and shown without layout jumps.
@@ -121,15 +155,60 @@ const FALLBACK_LAIVOX_CATALOG = Object.freeze(
 
 export function createJobQueue({ library, editorial, llm, gatewayFor, errorCode, logger, synthesize = synthesizePart, edgeConcurrency = EDGE_CONCURRENCY, autoResumeWaits = EDGE_AUTO_RESUME_WAITS, transientWindow = LAIVOX_TRANSIENT_WINDOW, registry = createDefaultRegistry() }) {
   let guardBookExport = async (_book, run) => run()
+  let guardScopeExport = null
+  let isScopeBusyCheck = () => false
+  let mediaEvict = null
   let flight
   let dispatcher
   let claiming
+  let controlChain = Promise.resolve()
   const clearBooks = new Set()
   const clearChapters = new Set()
   let closed = false
   let wake = false
   let claimRetry
   let claimRetryDelay = CLAIM_RETRY_MIN
+
+  function enqueueControl(task) {
+    const run = controlChain.then(task, task)
+    controlChain = run.then(() => {}, () => {})
+    return run
+  }
+
+  function currentQueueSkip() {
+    return { books: [...clearBooks], chapters: [...clearChapters] }
+  }
+
+  async function peekHigherFor(jobPriority) {
+    if (!Number.isFinite(jobPriority)) return null
+    const skip = currentQueueSkip()
+    if (typeof library.peekNextQueued === 'function') {
+      const head = await library.peekNextQueued(skip)
+      return head && Number.isFinite(head.priority) && head.priority > jobPriority ? head : null
+    }
+    if (typeof library.hasHigherQueued === 'function') {
+      const has = await library.hasHigherQueued(jobPriority, skip)
+      return has ? { id: null, priority: jobPriority + 1 } : null
+    }
+    return null
+  }
+
+  async function reconcileYieldWait() {
+    return enqueueControl(async () => {
+      const active = flight
+      if (!active || active.committing || active.controller.signal.aborted || !active.yieldRequested) return
+      const higher = await peekHigherFor(active.job.priority)
+      if (flight !== active || active.committing || active.controller.signal.aborted) return
+      if (!higher) {
+        active.yieldRequested = false
+        if (active.job.progress?.yieldWait) {
+          delete active.job.progress.yieldWait
+          await library.checkpoint(active.job.id, 'running', active.job.progress).catch(() => {})
+        }
+        active.onYieldCleared?.()
+      }
+    }).catch(() => {})
+  }
   // Automatic retries per job. The attempt count outlives a re-queue so a
   // flapping service cannot loop forever; a user action or a completed run
   // forgets it. Keeping it in memory means a plugin restart simply leaves the
@@ -235,7 +314,7 @@ export function createJobQueue({ library, editorial, llm, gatewayFor, errorCode,
   // Rewrites the waiting parts of a paused or partial job as Edge parts. A part
   // LaiVox already accepted (it has a task, so it is paid for) keeps LaiVox while
   // the gateway is reachable. Custom failed parts can also fall back to Edge.
-  async function fillWithEdge(chapter, progress, gatewayReachable, targetEngine = null) {
+  async function fillWithEdge(chapter, progress, gatewayReachable, targetEngine = null, redoSalt = null) {
     const ready = new Set((await library.audioKeys(chapter.id)).map(item => item.key))
     const targets = progress.parts.flatMap((part, index) => {
       if (ready.has(part.key) || part.engine === 'edge') return []
@@ -259,6 +338,7 @@ export function createJobQueue({ library, editorial, llm, gatewayFor, errorCode,
       manifests,
       lexiconRules,
       trimSilence: Boolean(settings?.audioDsp?.trimSilence),
+      redoSalt: normalizeRedoSalt(redoSalt),
     })
     for (const index of targets) {
       const part = progress.parts[index]
@@ -358,10 +438,13 @@ export function createJobQueue({ library, editorial, llm, gatewayFor, errorCode,
       if (progress.stage === 'metadata') progress.cloudPhase = 'connecting'
       await save()
     }
+    if (flight?.job.id === job.id && flight.yieldRequested) {
+      await beforeNextModel(job, signal)
+    }
     const bookRolesEarly = spec.purpose === 'generate' ? await library.roles(chapter.book) : []
     const scopedRolesEarly = spec.purpose === 'generate' ? chapterRolesInScope(bookRolesEarly, chapter) : []
     const usedEnginesEarly = spec.purpose === 'generate'
-      ? effectiveEnginesForChapter(scopedRolesEarly, spec.engine, spec.mode, { hasUncast: Boolean(spec.cast) })
+      ? effectiveEnginesForChapter(scopedRolesEarly, spec.engine, spec.mode, { hasUncast: Boolean(spec.cast), readingVoices: chapter.readingVoices ?? null })
       : new Set()
     const needsLaivox = retryTarget ? retryTarget === 'laivox' : usedEnginesEarly.has('laivox')
     const mixedEarly = usedEnginesEarly.size > 1
@@ -414,7 +497,8 @@ export function createJobQueue({ library, editorial, llm, gatewayFor, errorCode,
     }
     if ((progress.script === 'extract-v1' || progress.script === 'segment-id-v4') && progress.gaps?.length) progress.partsOpen = true
     const hasLockedToKeep = spec.unlockLockedLines !== true && Array.isArray(chapter.editorial?.lines) && chapter.editorial.lines.some(line => line?.manualLocked === true)
-    if (CAST_SYNTHESIS_OVERLAP && !hasLockedToKeep && normalizeEditorialProvider(spec.editorialProvider) !== EDITORIAL_PROVIDER_CLOUD
+    const allowOverlap = !spec.castReviewPolicy && spec.autoConfirmed !== true && spec.allowOverlap !== false
+    if (CAST_SYNTHESIS_OVERLAP && allowOverlap && !hasLockedToKeep && normalizeEditorialProvider(spec.editorialProvider) !== EDITORIAL_PROVIDER_CLOUD
       && spec.purpose === 'generate' && spec.cast && spec.engine === 'laivox' && gateway && !mixedEarly
       && !spec.only && !spec.ranges?.length && !spec.partIds?.length && !progress.ranges?.length && !progress.partIds?.length && !progress.fill && !planComplete(progress)) {
       await overlapCastAndSynthesis({ job, chapter, gateway, narratorDefault, save, signal })
@@ -448,11 +532,16 @@ export function createJobQueue({ library, editorial, llm, gatewayFor, errorCode,
         await save()
         throw error
       }
+      await beforeNextModel(job, signal)
+      signal.throwIfAborted()
       // Dividers and parts with nothing to pronounce never reach the engine; Edge
       // answers them with an empty stream, which used to pause the whole chapter.
       // Single-narrator reading ignores the cast, including any voice direction
       // left by an earlier multi-role script. speechParts keeps that order.
-      const bookRoles = await library.roles(chapter.book)
+      const rawBookRoles = await library.roles(chapter.book)
+      const bookRoles = spec.mode === 'reading' && chapter.readingVoices != null
+        ? projectVoiceRoles({ mode: 'reading', roles: rawBookRoles, readingVoices: chapter.readingVoices })
+        : rawBookRoles
       if (!progress.parts?.length && progress.script !== 'extract-v1' && progress.script !== 'segment-id-v4') progress.speakText = 'role-prefix-v1'
       const shaped = speechParts(prepared, spec, { speakText: progress.speakText, roles: bookRoles })
       progress.skipped = shaped.skipped
@@ -472,6 +561,7 @@ export function createJobQueue({ library, editorial, llm, gatewayFor, errorCode,
         engine: planEngine,
         mode: spec.mode,
         roles: bookRoles,
+        readingVoices: chapter.readingVoices ?? null,
         chapter,
         prepared,
         settings,
@@ -498,7 +588,7 @@ export function createJobQueue({ library, editorial, llm, gatewayFor, errorCode,
             : role)
         : bookRoles
       progress.parts = keepAccepted(chooseVoices(shaped.parts, chooseRoles, catalog, planEngine, variant,
-        { version: progress.segmentVersion, rule: chapter.voiceRule, narratorDefault, manifests, catalogs, lexiconRules, trimSilence: Boolean(settings?.audioDsp?.trimSilence) }), [...inherited, ...(progress.parts ?? [])])
+        { version: progress.segmentVersion, rule: chapter.voiceRule, narratorDefault, manifests, catalogs, lexiconRules, trimSilence: Boolean(settings?.audioDsp?.trimSilence), redoSalt: spec.redoSalt ?? null }), [...inherited, ...(progress.parts ?? [])])
       // 冻结本音轨规划时的角色名称快照，确保后续改名或删除角色不篡改历史音轨显示。
       progress.roleNames = Object.fromEntries(
         [...new Set(progress.parts.map(p => p?.roleId).filter(Boolean))]
@@ -514,11 +604,44 @@ export function createJobQueue({ library, editorial, llm, gatewayFor, errorCode,
       }
     }
     const fillTargetEngine = typeof progress.fill === 'object' ? (progress.fill?.engine || null) : null
-    if (progress.fill) await fillWithEdge(chapter, progress, Boolean(gateway) && !brokenEngines.has('laivox'), fillTargetEngine)
-    signal.throwIfAborted()
-    progress.stage = 'synthesizing'
-    progress.stageStartedAt = Date.now()
-    delete progress.cloudPhase
+    if (progress.fill) await fillWithEdge(chapter, progress, Boolean(gateway) && !brokenEngines.has('laivox'), fillTargetEngine, spec.redoSalt ?? null)
+    const activeSerial = flight && flight.job.id === job.id ? flight : null
+    if (activeSerial) {
+      let serialCheck = await enqueueControl(async () => {
+        if (flight !== activeSerial || activeSerial.committing || activeSerial.controller.signal.aborted) return 'aborted'
+        if (!activeSerial.yieldRequested) {
+          progress.stage = 'synthesizing'
+          progress.stageStartedAt = Date.now()
+          delete progress.cloudPhase
+          return 'synthesizing'
+        }
+        const higher = await peekHigherFor(job.priority)
+        if (flight !== activeSerial || activeSerial.committing || activeSerial.controller.signal.aborted) return 'aborted'
+        if (!higher) {
+          activeSerial.yieldRequested = false
+          delete progress.yieldWait
+          progress.stage = 'synthesizing'
+          progress.stageStartedAt = Date.now()
+          delete progress.cloudPhase
+          return 'synthesizing'
+        }
+        delete progress.yieldWait
+        await library.checkpoint(job.id, 'running', progress).catch(() => {})
+        if (flight !== activeSerial || activeSerial.committing || activeSerial.controller.signal.aborted) return 'aborted'
+        activeSerial.controller.abort(new Error('JOB_SUPERSEDED'))
+        return 'aborted'
+      })
+      if (serialCheck === 'aborted') {
+        signal.throwIfAborted()
+        throw new Error('JOB_SUPERSEDED')
+      }
+    } else {
+      await beforeNextModel(job, signal)
+      signal.throwIfAborted()
+      progress.stage = 'synthesizing'
+      progress.stageStartedAt = Date.now()
+      delete progress.cloudPhase
+    }
     if (spec.retake) {
       progress.retakeTotal = progress.parts.filter(part => partCovered(part, spec, progress)).length
       if (!Array.isArray(progress.retaken)) progress.retaken = []
@@ -563,7 +686,44 @@ export function createJobQueue({ library, editorial, llm, gatewayFor, errorCode,
         throw new Error('MODEL_PLAN_STALE')
       }
     }
-    await synthesizeParts({ job, chapter, gateway, save, signal, ready, pending, brokenEngines, earlyEngineErrors, retryTarget })
+    // 批量自动预算四态预占：调用供应商前按 (jobId, scopeRev) 单事务原子预占
+    const parentBatchOp = typeof spec.parentBatchOperationId === 'string' && spec.parentBatchOperationId ? spec.parentBatchOperationId : null
+    const scopeRev = Number.isSafeInteger(spec.budgetScopeRev) && spec.budgetScopeRev >= 1 ? spec.budgetScopeRev : 1
+    let budgetReserved = false
+    if (parentBatchOp && typeof library.reserveBatchBudget === 'function') {
+      const engineUsage = {}
+      for (const [part] of pending) {
+        const eng = part.engine ?? spec.engine
+        if (!eng || eng === 'edge' || part.taskId) continue
+        engineUsage[eng] = (engineUsage[eng] ?? 0) + [...String(part.text ?? '')].length
+      }
+      if (Object.keys(engineUsage).length > 0) {
+        const reserved = await library.reserveBatchBudget({ parentOperationId: parentBatchOp, jobId: job.id, scopeRev, engineUsage })
+        if (!reserved?.ok) {
+          progress.error = 'BATCH_BUDGET_EXCEEDED'
+          progress.errorDetail = `本地授权预算不足（${reserved?.engine || spec.engine}），本章已转为待单章确认。`
+          await save()
+          throw new Error('BATCH_BUDGET_EXCEEDED')
+        }
+        budgetReserved = true
+      }
+    }
+    try {
+      await synthesizeParts({ job, chapter, gateway, save, signal, ready, pending, brokenEngines, earlyEngineErrors, retryTarget })
+      if (budgetReserved && typeof library.settleBatchBudget === 'function') {
+        await library.settleBatchBudget({ parentOperationId: parentBatchOp, jobId: job.id, scopeRev }).catch(() => {})
+      }
+    } catch (error) {
+      if (budgetReserved) {
+        const sentAny = pending.some(([part]) => Boolean(part.requestId || part.taskId))
+        if (!sentAny && typeof library.releaseBatchBudget === 'function') {
+          await library.releaseBatchBudget({ parentOperationId: parentBatchOp, jobId: job.id, scopeRev }).catch(() => {})
+        } else if (hasUncertain(job) && typeof library.markBatchBudgetUncertain === 'function') {
+          await library.markBatchBudgetUncertain({ parentOperationId: parentBatchOp, jobId: job.id, scopeRev }).catch(() => {})
+        }
+      }
+      throw error
+    }
     if (progress.gaps?.length) {
       progress.partsOpen = true
       const error = new Error('MODEL_CAST_INCOMPLETE')
@@ -610,9 +770,16 @@ export function createJobQueue({ library, editorial, llm, gatewayFor, errorCode,
     const ready = new Set((await library.audioKeys(chapter.id)).map(item => item.key))
     const inherited = INHERIT_ACCEPTED ? await library.acceptedParts(chapter.id, job.id) : []
     const pending = progress.parts.flatMap((part, index) => ready.has(part.key) ? [] : [[part, index]])
-    const controls = { wake: () => {} }
+    const activeRef = flight?.job.id === job.id ? flight : null
     const pipeline = new AbortController()
     const scoped = AbortSignal.any([signal, pipeline.signal])
+    const controls = {
+      wake: () => {},
+      isDispatchFrozen: () => Boolean(progress.partsOpen && activeRef?.yieldRequested),
+      hasInflight: () => false,
+      drainInflight: () => Promise.resolve(),
+      onFailure: error => pipeline.abort(error),
+    }
     // Every part this run has planned, including ones a later prefix replaced or
     // held back. A part that comes back with the same key keeps its request and
     // task ids, so LaiVox is never asked (and paid) twice for it.
@@ -683,27 +850,100 @@ export function createJobQueue({ library, editorial, llm, gatewayFor, errorCode,
     const synthesis = synthesizeParts({ job, chapter, gateway, save, signal: scoped, ready, pending, open: () => Boolean(progress.partsOpen), controls })
     // A synthesis failure stops the scripting too; its error is the one reported.
     synthesis.catch(error => pipeline.abort(error))
+    if (activeRef) {
+      activeRef.hasOverlapInflight = () => controls.hasInflight?.() ?? false
+      activeRef.drainOverlapInflight = () => controls.drainInflight?.() ?? Promise.resolve()
+      activeRef.onYieldCleared = () => controls.wake?.()
+    }
     let prepared
     try {
-      prepared = await editorial.prepare(chapter, job, save, scoped, { onCastBatch: prefix => extend(prefix, false), beforeNext: () => beforeNextModel(job, signal) })
+      prepared = await editorial.prepare(chapter, job, save, scoped, { onCastBatch: prefix => extend(prefix, false), beforeNext: () => beforeNextModel(job, scoped) })
+      signal.throwIfAborted()
+      await beforeNextModel(job, scoped)
       signal.throwIfAborted()
       const final = await extend(prepared, true)
       if (!progress.parts.length) throw new Error('CHAPTER_EMPTY')
       if (!coversChapter(progress.parts, prepared, spec, { speakText: progress.speakText, roles: await rolesNow() })) throw new Error('PLAN_MISMATCH')
       progress.skipped = final.skipped
+      await beforeNextModel(job, scoped)
+      signal.throwIfAborted()
     } catch (error) {
       const cause = pipeline.signal.aborted ? pipeline.signal.reason : error
       pipeline.abort(cause)
       await synthesis.catch(() => {})
+      if (activeRef) {
+        activeRef.hasOverlapInflight = undefined
+        activeRef.drainOverlapInflight = undefined
+        activeRef.onYieldCleared = undefined
+      }
       throw cause
     }
-    if (!progress.gaps?.length) delete progress.partsOpen
-    progress.stage = 'synthesizing'
-    progress.stageStartedAt = Date.now()
-    delete progress.cloudPhase
-    await save()
-    controls.wake()
-    await synthesis
+    try {
+      // 在 enqueueControl 内原子检查让位并同步关闭 partsOpen / 切入 synthesizing，避免 prefer 竞态导致 runChannel 永久冻结
+      let overlapTransition = 'synthesizing'
+      for (;;) {
+        const outcome = await enqueueControl(async () => {
+          if (scoped.aborted || (activeRef && (flight !== activeRef || activeRef.committing || activeRef.controller.signal.aborted))) {
+            return 'aborted'
+          }
+          if (!activeRef || !activeRef.yieldRequested) {
+            if (!progress.gaps?.length) delete progress.partsOpen
+            progress.stage = 'synthesizing'
+            progress.stageStartedAt = Date.now()
+            delete progress.cloudPhase
+            return 'synthesizing'
+          }
+          const higher = await peekHigherFor(job.priority)
+          if (scoped.aborted || flight !== activeRef || activeRef.committing || activeRef.controller.signal.aborted) {
+            return 'aborted'
+          }
+          if (!higher) {
+            activeRef.yieldRequested = false
+            delete progress.yieldWait
+            if (!progress.gaps?.length) delete progress.partsOpen
+            progress.stage = 'synthesizing'
+            progress.stageStartedAt = Date.now()
+            delete progress.cloudPhase
+            return 'synthesizing'
+          }
+          if (controls.hasInflight?.() === true) return 'need-drain'
+          delete progress.yieldWait
+          await library.checkpoint(job.id, 'running', progress).catch(() => {})
+          if (scoped.aborted || flight !== activeRef || activeRef.committing || activeRef.controller.signal.aborted) {
+            return 'aborted'
+          }
+          activeRef.controller.abort(new Error('JOB_SUPERSEDED'))
+          return 'aborted'
+        })
+        if (outcome === 'need-drain') {
+          await (controls.drainInflight?.() ?? Promise.resolve())
+          continue
+        }
+        overlapTransition = outcome
+        break
+      }
+      if (overlapTransition === 'aborted') {
+        const cause = pipeline.signal.aborted ? pipeline.signal.reason : (signal.reason ?? new Error('JOB_SUPERSEDED'))
+        pipeline.abort(cause)
+        await synthesis.catch(() => {})
+        if (pipeline.signal.aborted) throw pipeline.signal.reason
+        signal.throwIfAborted()
+        throw new Error('JOB_SUPERSEDED')
+      }
+      await save()
+      controls.wake()
+      await synthesis
+    } catch (error) {
+      pipeline.abort(error)
+      await synthesis.catch(() => {})
+      throw error
+    } finally {
+      if (activeRef) {
+        activeRef.hasOverlapInflight = undefined
+        activeRef.drainOverlapInflight = undefined
+        activeRef.onYieldCleared = undefined
+      }
+    }
     if (progress.gaps?.length) {
       progress.partsOpen = true
       const error = new Error('MODEL_CAST_INCOMPLETE')
@@ -915,13 +1155,15 @@ export function createJobQueue({ library, editorial, llm, gatewayFor, errorCode,
     }
     const isSiblingAbort = err => err?.siblingAbort === true
       || err?.message === 'SIBLING_FAILED'
-      || (local.signal.aborted && local.signal.reason?.siblingAbort === true && !signal.aborted)
+      || (local.signal.aborted && local.signal.reason?.siblingAbort === true && (!signal.aborted || (Boolean(failure) && signal.reason === failure)))
     const failWith = error => {
       // The first real error wins; sibling lanes stop on an explicit sentinel
       // abort so they are never misattributed as UNCERTAIN_RESULT.
+      if (signal.aborted) return
       if (!failure) {
         failure = error
         local.abort(Object.assign(new Error('SIBLING_FAILED'), { siblingAbort: true, cause: error }))
+        controls.onFailure?.(error)
       }
     }
 
@@ -1202,11 +1444,31 @@ export function createJobQueue({ library, editorial, llm, gatewayFor, errorCode,
       }
 
       const running = new Set()
+      const isFrozen = () => !targetEngine && typeof controls.isDispatchFrozen === 'function' && controls.isDispatchFrozen()
+      const drainWaiters = new Set()
+      const notifyDrainIfIdle = () => {
+        if (drainWaiters.size > 0 && (running.size === 0 || scoped.aborted || engSignal.aborted)) {
+          for (const resolve of [...drainWaiters]) {
+            drainWaiters.delete(resolve)
+            resolve()
+          }
+        }
+      }
       let wakeUp = null
       let wakeTimer = null
       let wakeAt = Infinity
       const wake = () => { const resolve = wakeUp; wakeUp = null; resolve?.() }
-      if (!targetEngine) controls.wake = wake
+      if (!targetEngine) {
+        controls.wake = wake
+        controls.hasInflight = () => running.size > 0 && !scoped.aborted && !engSignal.aborted
+        controls.drainInflight = () => {
+          if (running.size === 0 || scoped.aborted || engSignal.aborted) return Promise.resolve()
+          return new Promise(resolve => {
+            drainWaiters.add(resolve)
+            notifyDrainIfIdle()
+          })
+        }
+      }
 
       channelState.requeued = wait => {
         const at = Date.now() + wait
@@ -1237,17 +1499,17 @@ export function createJobQueue({ library, editorial, llm, gatewayFor, errorCode,
       const unsubscribe = (targetEngine === 'laivox' || (!targetEngine && !edgeOnly))
         ? (gateway?.client?.onLanesChange?.(wake) ?? (() => {}))
         : (() => {})
-      const onParentAbort = () => wake()
+      const onParentAbort = () => { notifyDrainIfIdle(); wake() }
       scoped.addEventListener('abort', onParentAbort, { once: true })
-      const onEngAbort = engSignal !== scoped ? () => wake() : null
+      const onEngAbort = engSignal !== scoped ? () => { notifyDrainIfIdle(); wake() } : null
       if (onEngAbort) engSignal.addEventListener('abort', onEngAbort, { once: true })
 
-      const takeable = (now = Date.now()) => pending.some((entry, slot) => !claimed.has(slot) && !coolingNow(slot, now) && permitted(entry[0], targetEngine))
+      const takeable = (now = Date.now()) => !isFrozen() && pending.some((entry, slot) => !claimed.has(slot) && !coolingNow(slot, now) && permitted(entry[0], targetEngine))
       const cooled = (now = Date.now()) => pending.some((entry, slot) => !claimed.has(slot) && coolingNow(slot, now) && permitted(entry[0], targetEngine))
 
       async function worker(shouldStop) {
         while (!failure && !engSignal.aborted) {
-          if (shouldStop()) return
+          if (shouldStop() || isFrozen()) return
           const next = claim()
           if (!next) return
           const [part, index, slot] = next
@@ -1260,25 +1522,30 @@ export function createJobQueue({ library, editorial, llm, gatewayFor, errorCode,
         for (;;) {
           if (scoped.aborted || engSignal.aborted) break
           const now = Date.now()
-          while (!failure && !engSignal.aborted && running.size < target() && takeable(now)) {
+          while (!failure && !engSignal.aborted && !isFrozen() && running.size < target() && takeable(now)) {
             const run = worker(() => running.size > target()).catch(err => {
               if (targetEngine && engSignal.aborted && !scoped.aborted) return
               failWith(err)
-            }).finally(() => { running.delete(run); wake() })
+            }).finally(() => { running.delete(run); notifyDrainIfIdle(); wake() })
             running.add(run)
           }
           if (failure || engSignal.aborted) break
-          if (!running.size && !takeable(now) && !cooled(now) && (!(!targetEngine && open()))) break
-          if (!running.size && !takeable(now)) rearm(now)
+          if (!running.size && !takeable(now) && !cooled(now) && !isFrozen() && (!(!targetEngine && open()))) break
+          if (!running.size && !takeable(now) && !isFrozen()) rearm(now)
           await new Promise(resolve => { wakeUp = resolve })
         }
         await Promise.allSettled([...running])
       } finally {
+        notifyDrainIfIdle()
         unsubscribe()
         scoped.removeEventListener('abort', onParentAbort)
         if (onEngAbort) engSignal.removeEventListener('abort', onEngAbort)
         clearTimeout(wakeTimer)
-        if (!targetEngine) controls.wake = () => {}
+        if (!targetEngine) {
+          controls.wake = () => {}
+          controls.hasInflight = () => false
+          controls.drainInflight = () => Promise.resolve()
+        }
       }
     }
 
@@ -1363,7 +1630,7 @@ export function createJobQueue({ library, editorial, llm, gatewayFor, errorCode,
       job.progress.pauseReason = signal.reason?.message === 'JOB_SUPERSEDED' ? 'newer-task'
         : signal.reason?.message === 'PLUGIN_STOPPED' ? 'restart' : null
       delete job.progress.yieldWait
-      state = signal.reason?.message === 'JOB_CANCELLED' || job.progress.error === 'VERSION_CONFLICT' ? 'cancelled' : 'paused'
+      state = job.progress.error !== 'UNCERTAIN_RESULT' && (signal.reason?.message === 'JOB_CANCELLED' || job.progress.error === 'VERSION_CONFLICT') ? 'cancelled' : 'paused'
       if (job.progress.error) {
         logger?.warn?.('LaiVox job ' + job.id + ' failed: ' + job.progress.error
           + (job.progress.errorDetail ? ' · ' + job.progress.errorDetail : '')
@@ -1388,7 +1655,7 @@ export function createJobQueue({ library, editorial, llm, gatewayFor, errorCode,
     for (let attempt = 0; attempt < 3; attempt++) {
       try {
         await library.checkpoint(job.id, state, job.progress, { retake: job.spec?.retake === true })
-        if (state === 'completed' || state === 'partial') invalidateAudioDiffCache(job.chapter)
+        invalidateAudioDiffCache(job.chapter)
         return state
       } catch (error) {
         failure = error
@@ -1408,7 +1675,18 @@ export function createJobQueue({ library, editorial, llm, gatewayFor, errorCode,
 
   function launch(job) {
     if (!job) return null
-    const active = { job, controller: new AbortController(), committing: false }
+    const active = {
+      job,
+      runToken: randomUUID(),
+      controller: new AbortController(),
+      committing: false,
+      yieldRequested: false,
+      cancelWaitingTriggered: false,
+      cancelWaitingByWaitingJobId: null,
+      hasOverlapInflight: undefined,
+      drainOverlapInflight: undefined,
+      onYieldCleared: undefined,
+    }
     flight = active
     // A queued job no longer needs its pending retry, but the attempt count
     // stays so a job that keeps failing cannot retry forever.
@@ -1456,33 +1734,170 @@ export function createJobQueue({ library, editorial, llm, gatewayFor, errorCode,
   }
 
   async function prefer(priority) {
-    // A pending claim may already have selected an older job. The dispatcher
-    // handles claim failures independently of the submission we just saved.
-    const active = flight ?? await claiming?.catch(() => null)
-    if (active && active.job.priority < priority && !active.committing && !active.controller.signal.aborted) {
-      // Cloud SSE streams can last hundreds of seconds; abort immediately so the
-      // underlying TCP reader cancels and stops burning gateway tokens.
-      if (active.job.progress?.aiDispatch && active.job.progress.aiDispatch.provider !== EDITORIAL_PROVIDER_CLOUD) {
+    return enqueueControl(async () => {
+      if (closed) return
+      // A pending claim may already have selected an older job. The dispatcher
+      // handles claim failures independently of the submission we just saved.
+      if (claiming) {
+        await claiming.catch(() => null)
+      }
+      const active = flight
+      if (!active || active.committing || active.controller.signal.aborted) {
+        kick()
+        return
+      }
+      const currentPriority = active.job.priority
+      if (!Number.isFinite(currentPriority)) {
+        kick()
+        return
+      }
+      const higher = await peekHigherFor(currentPriority)
+      // Recheck flight identity, committing flag and abort signal after awaiting queue lookup.
+      if (flight !== active || active.committing || active.controller.signal.aborted) {
+        kick()
+        return
+      }
+      if (!higher || (Number.isFinite(priority) && higher.priority <= currentPriority)) {
+        kick()
+        return
+      }
+      if (isExplicitPureSynthesisJob(active.job)) {
+        active.controller.abort(new Error('JOB_SUPERSEDED'))
+      } else {
+        const alreadyRequested = active.yieldRequested === true
         active.yieldRequested = true
         active.job.progress.yieldWait = true
-        library.checkpoint(active.job.id, 'running', active.job.progress).catch(() => {})
-      } else active.controller.abort(new Error('JOB_SUPERSEDED'))
-    }
-    kick()
+        if (!alreadyRequested) {
+          library.checkpoint(active.job.id, 'running', active.job.progress).catch(() => {})
+        }
+      }
+      kick()
+    })
   }
 
   async function beforeNextModel(job, signal) {
-    const active = flight
-    if (!active || active.job.id !== job.id || !active.yieldRequested || active.controller.signal.aborted) return
-    const higher = Number.isFinite(job.priority) && await library.hasHigherQueued(job.priority)
-    if (!higher) {
-      active.yieldRequested = false
-      delete job.progress.yieldWait
+    for (;;) {
+      const active = flight
+      if (signal?.aborted || !active || active.job.id !== job.id || active.committing || active.controller.signal.aborted) {
+        signal?.throwIfAborted()
+        return
+      }
+      const token = active.runToken
+      const outcome = await enqueueControl(async () => {
+        if (signal?.aborted || flight !== active || active.runToken !== token || active.committing || active.controller.signal.aborted) {
+          return 'aborted'
+        }
+        if (!active.yieldRequested) return 'continue'
+        const higher = await peekHigherFor(job.priority)
+        if (signal?.aborted || flight !== active || active.runToken !== token || active.committing || active.controller.signal.aborted) {
+          return 'aborted'
+        }
+        if (!higher) {
+          active.yieldRequested = false
+          if (job.progress.yieldWait) {
+            delete job.progress.yieldWait
+            await library.checkpoint(job.id, 'running', job.progress).catch(() => {})
+          }
+          active.onYieldCleared?.()
+          return 'continue'
+        }
+        if (typeof active.drainOverlapInflight === 'function' && active.hasOverlapInflight?.() === true) {
+          return 'need-drain'
+        }
+        delete job.progress.yieldWait
+        await library.checkpoint(job.id, 'running', job.progress).catch(() => {})
+        if (signal?.aborted || flight !== active || active.runToken !== token || active.committing || active.controller.signal.aborted) {
+          return 'aborted'
+        }
+        active.controller.abort(new Error('JOB_SUPERSEDED'))
+        return 'aborted'
+      })
+      if (outcome === 'need-drain') {
+        await (active.drainOverlapInflight?.() ?? Promise.resolve())
+        continue
+      }
+      signal?.throwIfAborted()
       return
     }
-    delete job.progress.yieldWait
-    active.controller.abort(new Error('JOB_SUPERSEDED'))
-    signal.throwIfAborted()
+  }
+
+  async function waitingOnAiFor(waitingJob) {
+    if (!waitingJob || waitingJob.state !== 'queued') return null
+    const active = flight
+    if (!active || active.committing || active.controller.signal.aborted) return null
+    if (active.job.id === waitingJob.id) return null
+    if (!isProtectedAiJob(active.job)) return null
+    if (!Number.isFinite(waitingJob.priority) || !Number.isFinite(active.job.priority)
+      || waitingJob.priority <= active.job.priority) {
+      return null
+    }
+    const token = active.runToken
+    const head = await peekHigherFor(active.job.priority)
+    if (flight !== active || active.runToken !== token || active.committing || active.controller.signal.aborted) return null
+    if (!isProtectedAiJob(active.job)) return null
+    if (!head || head.id !== waitingJob.id) return null
+    const rawStage = active.job.progress?.stage
+    const stage = AI_PROTECTED_STAGES.has(rawStage) ? rawStage : null
+    const editorialProvider = stage ? normalizeEditorialProvider(active.job.spec?.editorialProvider) : null
+    const ch = await library.chapterHeader?.(active.job.chapter).catch(() => null)
+    if (flight !== active || active.runToken !== token || active.committing || active.controller.signal.aborted) return null
+    if (!isProtectedAiJob(active.job)) return null
+    return {
+      id: active.job.id,
+      title: typeof ch?.title === 'string' && ch.title.trim() ? ch.title : null,
+      stage,
+      editorialProvider,
+      waitingJobId: waitingJob.id,
+      runToken: token,
+    }
+  }
+
+  async function cancelWaitingAi({ waitingJobId, targetJobId, runToken } = {}) {
+    if (typeof waitingJobId !== 'string' || !waitingJobId
+      || typeof targetJobId !== 'string' || !targetJobId
+      || typeof runToken !== 'string' || !runToken) {
+      throw new Error('INVALID_INPUT')
+    }
+    return enqueueControl(async () => {
+      const activeBefore = flight
+      if (!activeBefore || activeBefore.job.id !== targetJobId || activeBefore.runToken !== runToken) {
+        throw new Error('JOB_STATE_CHANGED')
+      }
+      const waitingRow = await library.job(waitingJobId)
+      if (!waitingRow || waitingRow.state !== 'queued') {
+        throw new Error('JOB_STATE_CHANGED')
+      }
+      const head = await peekHigherFor(activeBefore.job.priority)
+      // No await allowed between final state checks and abort().
+      const active = flight
+      if (!active || active !== activeBefore || active.job.id !== targetJobId
+        || active.runToken !== runToken || active.committing) {
+        throw new Error('JOB_STATE_CHANGED')
+      }
+      if (active.cancelWaitingTriggered) {
+        if (active.cancelWaitingByWaitingJobId === waitingJobId) {
+          return { ok: true, alreadyCancelling: true, targetJobId, waitingJobId, runToken }
+        }
+        throw new Error('JOB_STATE_CHANGED')
+      }
+      if (active.controller.signal.aborted) {
+        throw new Error('JOB_STATE_CHANGED')
+      }
+      if (!isProtectedAiJob(active.job)) {
+        throw new Error('JOB_STATE_CHANGED')
+      }
+      if (!head || head.id !== waitingJobId
+        || !Number.isFinite(waitingRow.priority)
+        || !Number.isFinite(active.job.priority)
+        || waitingRow.priority <= active.job.priority) {
+        throw new Error('JOB_STATE_CHANGED')
+      }
+      forgetAutoResume(targetJobId)
+      active.cancelWaitingTriggered = true
+      active.cancelWaitingByWaitingJobId = waitingJobId
+      active.controller.abort(new Error('JOB_CANCELLED'))
+      return { ok: true, alreadyCancelling: false, targetJobId, waitingJobId, runToken }
+    })
   }
 
   async function narratorSnapshot(signal) {
@@ -1521,25 +1936,64 @@ export function createJobQueue({ library, editorial, llm, gatewayFor, errorCode,
     return { jobs: out, woke }
   }
 
-  async function readingKeyFor(chapterId, frozenSpec) {
+  async function readingKeyFor(chapterId, frozenSpec, catalog = null, overrides = null) {
     if (frozenSpec?.purpose !== 'generate' || frozenSpec?.mode !== 'reading' || frozenSpec?.clean) return null
     const chapter = await library.chapter(chapterId)
     if (!chapter) return null
-    const roles = await library.roles(chapter.book)
-    const narratorRole = roles.find(role => role.id === 'narrator') ?? null
     const settings = (await library.settings?.())?.values ?? null
+    const readingVoices = overrides?.readingVoices !== undefined
+      ? overrides.readingVoices
+      : (chapter.readingVoices ?? ((await library.roles(chapter.book)).find(role => role.id === 'narrator')?.voices ?? null))
+    const readingRole = { id: 'narrator', name: '旁白', gender: '', voices: readingVoices ?? {} }
+    let voiceRevision = null
+    if (frozenSpec.engine === 'laivox' && Array.isArray(catalog)) {
+      const ov = readingVoices?.override
+      const leg = typeof readingVoices?.laivox === 'string' ? readingVoices.laivox.trim() : ''
+      const voiceId = (ov?.engine === 'laivox' ? ov.voiceId : null) || leg || frozenSpec?.laivoxNarratorDefault?.voiceId || settings?.laivoxNarratorDefault?.voiceId || 'narrator_female'
+      const matched = catalog.find(item => item?.id === voiceId)
+      if (typeof matched?.revision === 'string' && matched.revision.trim()) voiceRevision = matched.revision.trim()
+    }
+    const removed = Array.isArray(overrides?.removed) ? overrides.removed : (chapter.editorial?.removed ?? [])
     return computeReadingCacheKey(
       chapter.text,
-      chapter.editorial?.removed ?? [],
-      narratorVoiceFingerprint(frozenSpec.engine, narratorRole, settings, frozenSpec),
+      removed,
+      narratorVoiceFingerprint(frozenSpec.engine, readingRole, settings, frozenSpec, voiceRevision ? { voiceRevision } : {}),
+      frozenSpec?.redoSalt ?? null,
     )
   }
 
   async function enqueue(chapters, spec, session, priority, signal) {
     const frozen = freezeNarrator(spec, spec?.engine === 'laivox' ? await narratorSnapshot(signal) : null)
+    let lvCatalog = null
+    if (frozen?.engine === 'laivox' && frozen?.mode === 'reading' && frozen?.purpose === 'generate' && !frozen?.clean) {
+      try {
+        const gw = typeof gatewayFor === 'function' ? await gatewayFor(undefined, signal) : null
+        if (gw) lvCatalog = await laivoxCatalog(gw, signal).catch(() => null)
+      } catch {}
+    }
+    const isWholeGenerate = frozen?.purpose === 'generate'
+      && frozen?.retake !== true
+      && !frozen?.only
+      && !(Array.isArray(frozen?.ranges) && frozen.ranges.length > 0)
+      && !(Array.isArray(frozen?.partIds) && frozen.partIds.length > 0)
     const entries = await Promise.all(chapters.map(async chapter => {
-      const readingKey = await readingKeyFor(chapter.id, frozen)
-      return { id: randomUUID(), chapter: chapter.id, rev: chapter.rev, session, spec: readingKey ? { ...frozen, readingKey } : frozen }
+      const readingKey = await readingKeyFor(chapter.id, frozen, lvCatalog)
+      const mode = frozen?.mode === 'reading' ? 'reading' : 'multi'
+      let freshnessFields = null
+      if (isWholeGenerate) {
+        const freshness = typeof library.chapterModeFreshness === 'function'
+          ? await library.chapterModeFreshness(chapter.id, mode).catch(() => null)
+          : null
+        const modeDirtyRev = Number.isSafeInteger(freshness?.dirty_rev) ? freshness.dirty_rev : 0
+        const frozenRolesRev = Number.isSafeInteger(chapter?.rolesRev) ? chapter.rolesRev : null
+        freshnessFields = { modeDirtyRev, frozenRolesRev }
+      }
+      const nextSpec = {
+        ...frozen,
+        ...(readingKey ? { readingKey } : {}),
+        ...(freshnessFields ?? {}),
+      }
+      return { id: randomUUID(), chapter: chapter.id, rev: chapter.rev, session, spec: nextSpec }
     }))
     const inserted = await library.enqueue(entries, priority)
     const { jobs, woke } = await resumeMatchedPaused(inserted, entries, priority)
@@ -1575,63 +2029,69 @@ export function createJobQueue({ library, editorial, llm, gatewayFor, errorCode,
     }
   }
 
-  async function resolveSynthQuotaBlock(rows, input, signal) {
+  async function resolveSynthQuotaBlock(rows, input, signal, overrides = null) {
     if (input?.purpose !== 'generate') return null
-    const defaultEngine = input?.engine || 'edge'
     let usesLaivox = false
     let affectedMode = 'default'
     let laivoxRoleCount = 0
-    if (defaultEngine === 'laivox') {
-      const rolesByBook = new Map()
-      let anyLaivox = false
-      for (const row of rows ?? []) {
-        let ch = null
-        if (typeof library.chapter === 'function') {
-          try { ch = await library.chapter(row.id) } catch {}
-        }
-        const bookId = row?.book || ch?.book || null
-        if (!bookId) { anyLaivox = true; break }
-        if (!rolesByBook.has(bookId)) {
-          try { rolesByBook.set(bookId, (await library.roles(bookId)) ?? []) }
-          catch { rolesByBook.set(bookId, []) }
-        }
-        const allRoles = rolesByBook.get(bookId)
-        const scopedRoles = input?.mode === 'reading'
-          ? allRoles.filter(role => role?.id === 'narrator')
-          : chapterRolesInScope(allRoles, ch)
-        const hasUncast = input?.mode !== 'reading' && Boolean(row?.spec?.cast || input?.cast)
-        const eff = effectiveEnginesForChapter(scopedRoles, 'laivox', input?.mode || row?.spec?.mode || 'reading', { hasUncast })
-        if (eff.has('laivox')) { anyLaivox = true; break }
-      }
-      usesLaivox = !rows?.length || anyLaivox
+    if (overrides && typeof overrides.usesLaivox === 'boolean') {
+      usesLaivox = overrides.usesLaivox
+      affectedMode = overrides.affectedMode ?? (input?.engine === 'laivox' ? 'default' : 'mixed')
+      laivoxRoleCount = Number.isInteger(overrides.laivoxRoleCount) ? overrides.laivoxRoleCount : 0
     } else {
-      const rolesByBook = new Map()
-      const countedRoleIds = new Set()
-      for (const row of rows ?? []) {
-        let ch = null
-        if (typeof library.chapter === 'function') {
-          try { ch = await library.chapter(row.id) } catch {}
+      const defaultEngine = input?.engine || 'edge'
+      if (defaultEngine === 'laivox') {
+        const rolesByBook = new Map()
+        let anyLaivox = false
+        for (const row of rows ?? []) {
+          let ch = null
+          if (typeof library.chapter === 'function') {
+            try { ch = await library.chapter(row.id) } catch {}
+          }
+          const bookId = row?.book || ch?.book || null
+          if (!bookId) { anyLaivox = true; break }
+          if (!rolesByBook.has(bookId)) {
+            try { rolesByBook.set(bookId, (await library.roles(bookId)) ?? []) }
+            catch { rolesByBook.set(bookId, []) }
+          }
+          const allRoles = rolesByBook.get(bookId)
+          const scopedRoles = input?.mode === 'reading'
+            ? allRoles.filter(role => role?.id === 'narrator')
+            : chapterRolesInScope(allRoles, ch)
+          const hasUncast = input?.mode !== 'reading' && Boolean(row?.spec?.cast || input?.cast)
+          const eff = effectiveEnginesForChapter(scopedRoles, 'laivox', input?.mode || row?.spec?.mode || 'reading', { hasUncast })
+          if (eff.has('laivox')) { anyLaivox = true; break }
         }
-        const bookId = row?.book || ch?.book || null
-        if (!bookId) continue
-        if (!rolesByBook.has(bookId)) {
-          try { rolesByBook.set(bookId, (await library.roles(bookId)) ?? []) }
-          catch { rolesByBook.set(bookId, []) }
-        }
-        const allRoles = rolesByBook.get(bookId)
-        const scopedRoles = input?.mode === 'reading'
-          ? allRoles.filter(role => role?.id === 'narrator')
-          : chapterRolesInScope(allRoles, ch)
-        for (const role of scopedRoles) {
-          if (role?.voices?.override?.engine === 'laivox' && typeof role.voices.override.voiceId === 'string' && role.voices.override.voiceId.trim()) {
-            countedRoleIds.add(`${bookId}:${role.id}`)
+        usesLaivox = !rows?.length || anyLaivox
+      } else {
+        const rolesByBook = new Map()
+        const countedRoleIds = new Set()
+        for (const row of rows ?? []) {
+          let ch = null
+          if (typeof library.chapter === 'function') {
+            try { ch = await library.chapter(row.id) } catch {}
+          }
+          const bookId = row?.book || ch?.book || null
+          if (!bookId) continue
+          if (!rolesByBook.has(bookId)) {
+            try { rolesByBook.set(bookId, (await library.roles(bookId)) ?? []) }
+            catch { rolesByBook.set(bookId, []) }
+          }
+          const allRoles = rolesByBook.get(bookId)
+          const scopedRoles = input?.mode === 'reading'
+            ? allRoles.filter(role => role?.id === 'narrator')
+            : chapterRolesInScope(allRoles, ch)
+          for (const role of scopedRoles) {
+            if (role?.voices?.override?.engine === 'laivox' && typeof role.voices.override.voiceId === 'string' && role.voices.override.voiceId.trim()) {
+              countedRoleIds.add(`${bookId}:${role.id}`)
+            }
           }
         }
-      }
-      if (countedRoleIds.size > 0) {
-        usesLaivox = true
-        affectedMode = 'mixed'
-        laivoxRoleCount = countedRoleIds.size
+        if (countedRoleIds.size > 0) {
+          usesLaivox = true
+          affectedMode = 'mixed'
+          laivoxRoleCount = countedRoleIds.size
+        }
       }
     }
     if (!usesLaivox) return null
@@ -1697,7 +2157,7 @@ export function createJobQueue({ library, editorial, llm, gatewayFor, errorCode,
       const roles = rolesByBook.get(row.book)
       const chapter = await library.chapter?.(row.id ?? row.chapter)
       const scoped = row.spec.cast ? roles : chapterRolesInScope(roles, chapter)
-      for (const engine of effectiveEnginesForChapter(scoped, row.spec.engine, row.spec.mode, { hasUncast: row.spec.cast })) extra.add(engine)
+      for (const engine of effectiveEnginesForChapter(scoped, row.spec.engine, row.spec.mode, { hasUncast: row.spec.cast, readingVoices: chapter?.readingVoices ?? null })) extra.add(engine)
     }
     let gateway = null
     if (collectPlanEngines(rows, input, settings, extra).some(item => item.engine === 'laivox')) {
@@ -1732,45 +2192,72 @@ export function createJobQueue({ library, editorial, llm, gatewayFor, errorCode,
     let lastImpactSig = null
     let lastMissingKeys = []
     let lastMeta = null
+    let lastActualEngines = null
+    let lastByEngine = null
+    let lastRedoSalt = null
     const catalogsCache = new Map()
     const manifests = registry.manifestMap(settings)
+    const enginesMeta = typeof registry.listManifests === 'function' ? registry.listManifests(settings) : []
     for (const row of rows) {
       const ch = await library.chapter?.(row.id)
       if (!ch) return null
-      // 无任何缓存音频时必然零复用，直接跳过云端目录查询避免无谓联网
+      // 无任何缓存音频时必然零复用，仅非单章已核对路径跳过云端目录查询避免无谓联网
       const readyRows = await library.audioKeys?.(ch.id)
-      if (!Array.isArray(readyRows) || !readyRows.length) return null
+      const allowZeroReadyQuote = input?.castReviewPolicy === 'reviewed' && rows.length === 1
+      if (!Array.isArray(readyRows) || (!readyRows.length && !allowZeroReadyQuote)) return null
       const roles = (await library.roles?.(ch.book)) ?? []
       const plain = plainSegments(ch, row.spec)
       if (!plain) return null
       const engine = row.spec.engine
       const mode = row.spec.mode
+      const usedEngines = effectiveEnginesForChapter(chapterRolesInScope(roles, ch), engine, mode, {
+        readingVoices: ch.readingVoices ?? null,
+      })
       let catalog = edgeVoices
       let sessionAccount
       if (engine === 'laivox') {
-        if (!catalogsCache.has('laivox')) {
-          try {
-            const session = await gatewayFor?.(undefined, signal)
-            sessionAccount = session?.account
-            catalogsCache.set('laivox', await laivoxCatalog(session, signal, { refresh: input?.refreshCatalog === true }))
-            catalogsCache.set('laivox:account', sessionAccount)
-          } catch { return null }
+        if (usedEngines.has('laivox')) {
+          if (!catalogsCache.has('laivox')) {
+            try {
+              const session = await gatewayFor?.(undefined, signal)
+              sessionAccount = session?.account
+              catalogsCache.set('laivox', await laivoxCatalog(session, signal, { refresh: input?.refreshCatalog === true }))
+              catalogsCache.set('laivox:account', sessionAccount)
+              catalogsCache.set('laivox:session', {
+                account: session?.account ?? null,
+                credentialFingerprint: session?.credentialFingerprint ?? null,
+              })
+            } catch { return null }
+          } else {
+            sessionAccount = catalogsCache.get('laivox:account')
+          }
+          catalog = catalogsCache.get('laivox')
         } else {
-          sessionAccount = catalogsCache.get('laivox:account')
+          catalog = []
         }
-        catalog = catalogsCache.get('laivox')
       } else if (isCustomEngineId(engine)) {
-        if (!catalogsCache.has(engine)) {
-          try { catalogsCache.set(engine, await registry.resolveCatalog(engine, { settings, roles, signal, refresh: input?.refreshCatalog === true })) }
-          catch { return null }
+        if (usedEngines.has(engine)) {
+          if (!catalogsCache.has(engine)) {
+            try { catalogsCache.set(engine, await registry.resolveCatalog(engine, { settings, roles, signal, refresh: input?.refreshCatalog === true })) }
+            catch { return null }
+          }
+          catalog = catalogsCache.get(engine)
+        } else {
+          catalog = []
         }
-        catalog = catalogsCache.get(engine)
       }
       const narratorDefault = narratorDefaultFor(engine, sessionAccount, catalog, settings?.laivoxNarratorDefault)
+      const rowSalt = await resolveRedoSalt({
+        library,
+        chapterId: row.id,
+        mode,
+        explicitSalt: input?.redoSalt ?? row.spec?.redoSalt ?? null,
+      })
       const mixed = await resolveMixedCatalogs({
         engine,
         mode,
         roles,
+        readingVoices: ch.readingVoices ?? null,
         chapter: ch,
         settings,
         registry,
@@ -1788,19 +2275,30 @@ export function createJobQueue({ library, editorial, llm, gatewayFor, errorCode,
       try {
         planned = toSynthesisParts(plain.segments, narratorDefault ? { ...row.spec, laivoxNarratorDefault: narratorDefault } : row.spec, plain.version, roles, catalog, scriptVariant(ch.text), ch.voiceRule, {
           speakText: plain.version === 3 ? 'extract-v1' : 'role-prefix-v1',
-          roles, manifests, catalogs, lexiconRules,
+          roles, readingVoices: ch.readingVoices ?? null, manifests, catalogs, lexiconRules,
           trimSilence: Boolean(settings?.audioDsp?.trimSilence),
+          redoSalt: rowSalt,
         })
       } catch { return null }
       const readySet = new Set(readyRows.map(item => item.key))
       const jobsList = (await library.chapterJobs?.(ch.id, ch.rev)) ?? []
       const playable = jobsList.find(j => j.spec?.purpose === 'generate' && j.state === 'completed' && planComplete(j.progress) && (j.progress.parts ?? []).every(p => readySet.has(p.key))) ?? null
+      const baselineRes = typeof library.completeBaselineJob === 'function'
+        ? await library.completeBaselineJob(ch.id, mode, ch.playback?.job ?? null)
+        : (playable ? { hasCompleteBaseline: true, baselineJobId: playable.id, job: playable } : { hasCompleteBaseline: false, baselineJobId: null, job: null })
+      const hasBaseline = baselineRes?.hasCompleteBaseline === true
+      const baselineJob = hasBaseline ? (baselineRes.job ?? null) : null
+      const normalizedRanges = normalizePlanRanges(input?.ranges ?? (input?.only ? [input.only] : null))
+      const isPartialRanges = Boolean(normalizedRanges?.length && !coversFullChapterText(normalizedRanges, ch.text.length))
       const diff = diffChapterAudio({
         mode,
         plannedParts: planned.parts,
         existingKeys: readySet,
         playableJobId: playable?.id ?? null,
         playableParts: playable?.progress?.parts ?? [],
+        hasCompleteBaseline: hasBaseline,
+        baselineJobId: hasBaseline ? (baselineRes.baselineJobId ?? baselineJob?.id ?? null) : null,
+        baselineParts: hasBaseline ? (baselineJob?.progress?.parts ?? null) : null,
         chapterRev: ch.rev,
         rolesRev: ch.rolesRev,
         engine,
@@ -1810,21 +2308,42 @@ export function createJobQueue({ library, editorial, llm, gatewayFor, errorCode,
         ranges: input?.ranges ?? null,
         partIds: input?.partIds ?? null,
       })
-      if (input?.retake === true) {
+      const independentFullRedo = isIndependentFullRedo(input, ch.text.length)
+      if (rows.length === 1) lastRedoSalt = rowSalt
+      if (input?.retake === true && !independentFullRedo) {
         const targetParts = diff.totalParts > 0
           ? planned.parts.filter(p => partCovered(p, input))
           : planned.parts
         totalNewParts += targetParts.length
         totalNewChars += targetParts.reduce((s, p) => s + [...String(p.text ?? '')].length, 0)
         canInstantSwitchAll = false
+        if (rows.length === 1 && allowZeroReadyQuote) {
+          lastByEngine = summarizeByEngine(targetParts, new Set(), engine, enginesMeta)
+          const actualSet = new Set((targetParts ?? []).map(p => (typeof p?.engine === 'string' && p.engine ? p.engine : engine)))
+          lastActualEngines = actualSet.size ? [...actualSet].sort() : [engine]
+        }
       } else {
-        totalNewParts += diff.missingCount
-        totalReusedParts += diff.reusedCount
-        totalNewChars += diff.missingChars
+        const billedParts = isPartialRanges
+          ? planned.parts.filter(p => normalizedRanges.some(r => p.start < r.end && p.end > r.start))
+          : planned.parts
+        if (independentFullRedo) {
+          totalNewParts += billedParts.length
+          totalNewChars += billedParts.reduce((s, p) => s + [...String(p.text ?? '')].length, 0)
+          canInstantSwitchAll = false
+        } else {
+          totalNewParts += diff.missingCount
+          totalReusedParts += diff.reusedCount
+          totalNewChars += diff.missingChars
+          if (!diff.canInstantSwitch) canInstantSwitchAll = false
+        }
         lastImpactSig = diff.impactSig ?? null
         lastMissingKeys = Array.isArray(diff.missingParts) ? [...new Set(diff.missingParts.map(p => p?.key).filter(Boolean))] : []
         lastMeta = { mode, engine, provider: ch.editorial?.provider ?? 'builtin' }
-        if (!diff.canInstantSwitch) canInstantSwitchAll = false
+        if (rows.length === 1 && allowZeroReadyQuote) {
+          lastByEngine = summarizeByEngine(billedParts, independentFullRedo ? new Set() : readySet, engine, enginesMeta)
+          const actualSet = new Set((billedParts ?? []).map(p => (typeof p?.engine === 'string' && p.engine ? p.engine : engine)))
+          lastActualEngines = actualSet.size ? [...actualSet].sort() : [engine]
+        }
       }
     }
     return {
@@ -1834,6 +2353,9 @@ export function createJobQueue({ library, editorial, llm, gatewayFor, errorCode,
       impactSig: rows.length === 1 ? lastImpactSig : null,
       missingKeys: rows.length === 1 ? lastMissingKeys : [],
       ...(rows.length === 1 && lastMeta ? lastMeta : {}),
+      ...(rows.length === 1 && lastRedoSalt ? { redoSalt: lastRedoSalt } : {}),
+      ...(rows.length === 1 && Array.isArray(lastByEngine) ? { byEngine: lastByEngine } : {}),
+      ...(rows.length === 1 && Array.isArray(lastActualEngines) ? { actualEngines: lastActualEngines } : {}),
       canInstantSwitch: canInstantSwitchAll && totalNewParts === 0,
     }
   }
@@ -1841,8 +2363,25 @@ export function createJobQueue({ library, editorial, llm, gatewayFor, errorCode,
   async function attachCostPlan(result, input, planSubject, signal) {
     const settings = (await library.settings?.())?.values ?? {}
     const preset = input?.presetId && library.getPreset ? await library.getPreset(input.presetId) : null
-    const engines = await costEngines(result.rows, input, settings, signal, preset)
+    const rawEngines = await costEngines(result.rows, input, settings, signal, preset)
     const incQuote = result.incrementalQuote ?? null
+    let engines = rawEngines
+    if (Array.isArray(incQuote?.actualEngines) && incQuote.actualEngines.length > 0) {
+      const byId = new Map(rawEngines.map(item => [item.engine, item]))
+      let extraGateway = null
+      const needsMissingLaivox = incQuote.actualEngines.includes('laivox') && !byId.has('laivox')
+      if (needsMissingLaivox) {
+        try { extraGateway = await gatewayFor?.(undefined, signal) }
+        catch (error) { if (signal?.aborted) throw error }
+      }
+      const selected = []
+      for (const eng of [...new Set(incQuote.actualEngines)].sort()) {
+        if (byId.has(eng)) selected.push(byId.get(eng))
+        else if (eng === 'laivox') selected.push(engineCostIdentity(eng, settings, extraGateway?.account ?? null, extraGateway?.credentialFingerprint ?? null))
+        else selected.push(engineCostIdentity(eng, settings, null, null))
+      }
+      engines = selected
+    }
     const quotedChars = incQuote ? incQuote.newChars : (result.characters ?? 0)
     // Cloud AI uses a separate entitlement from narration, but must bind the
     // very same verified account/key at preview and dispatch.
@@ -1879,7 +2418,13 @@ export function createJobQueue({ library, editorial, llm, gatewayFor, errorCode,
           newParts: incQuote.newParts,
           reusedParts: incQuote.reusedParts,
           approvedNewChars: incQuote.newChars,
+          ...(Array.isArray(incQuote.byEngine) ? { byEngine: incQuote.byEngine } : {}),
         } : {}),
+        ...((incQuote?.redoSalt ?? normalizeRedoSalt(input?.redoSalt)) ? { redoSalt: incQuote?.redoSalt ?? normalizeRedoSalt(input?.redoSalt) } : {}),
+        ...(typeof input?.castReviewPolicy === 'string' && input.castReviewPolicy ? { castReviewPolicy: input.castReviewPolicy } : {}),
+        ...(typeof input?.reviewSig === 'string' && input.reviewSig ? { reviewSig: input.reviewSig } : {}),
+        ...(typeof input?.effectivePlanSig === 'string' && input.effectivePlanSig ? { effectivePlanSig: input.effectivePlanSig } : {}),
+        ...(input?.autoConfirmed === true ? { autoConfirmed: true } : {}),
       },
       engines,
       segments: incQuote ? incQuote.newParts : (result.rows ?? []).length,
@@ -1890,7 +2435,1228 @@ export function createJobQueue({ library, editorial, llm, gatewayFor, errorCode,
     return { ...result, costPlan }
   }
 
+  const CANDIDATE_REVIEW_TTL_MS = 15 * 60 * 1000
+  const SYNTH_PERM_FRESH_WINDOW_MS = 15_000
+
+  function synthBlockToError(synthBlock) {
+    const rawCode = synthBlock?.code
+    const code = typeof rawCode === 'string' && /^[A-Z][A-Z0-9_]+$/u.test(rawCode)
+      ? rawCode
+      : 'LAIVOX_STATUS_UNKNOWN'
+    return Object.assign(new Error(code), { details: { synthBlock } })
+  }
+
+  async function verifyLiveSynthPermissionForReplacement({
+    usesLaivox,
+    affectedMode,
+    laivoxRoleCount,
+    expectedCredentialFingerprint = null,
+    expectedAccount = null,
+    signal,
+  }) {
+    if (!usesLaivox) return { ok: true, checkedAt: Date.now() }
+    try {
+      const gw = await gatewayFor(undefined, signal)
+      const status = laivoxStatusView(gw)
+      if (gw?.status?.synthesis_allowed !== true) {
+        const block = gw?.status?.synthesis_allowed === false
+          ? {
+              code: status.denyCode || 'MEMBERSHIP_EXPIRED',
+              ledger: status.ledger ?? 'membership',
+              accountState: status.accountState ?? null,
+              refundHeld: status.denyCode === 'REFUND_PENDING',
+              membershipAvailable: status.membershipAvailable === true,
+              packAvailable: status.packAvailable === true,
+              packOnSale: status.features?.pack !== false,
+              affectedMode,
+              laivoxRoleCount,
+            }
+          : {
+              code: 'LAIVOX_STATUS_UNKNOWN',
+              retryable: true,
+              ledger: 'membership',
+              accountState: null,
+              refundHeld: false,
+              membershipAvailable: false,
+              packAvailable: false,
+              packOnSale: true,
+              affectedMode,
+              laivoxRoleCount,
+            }
+        return { ok: false, block }
+      }
+      const liveFp = gw?.credentialFingerprint ?? null
+      const liveAccount = gw?.account ?? null
+      if (
+        (expectedCredentialFingerprint !== null && liveFp !== expectedCredentialFingerprint)
+        || (expectedAccount !== null && liveAccount !== expectedAccount)
+      ) {
+        return { ok: false, identityChanged: true }
+      }
+      return { ok: true, checkedAt: Date.now(), account: liveAccount, credentialFingerprint: liveFp }
+    } catch (error) {
+      if (signal?.aborted) throw error
+      if (error?.message === 'LAIVOX_KEY_REQUIRED') {
+        return {
+          ok: false,
+          block: {
+            code: 'LAIVOX_KEY_REQUIRED',
+            ledger: 'membership',
+            accountState: null,
+            refundHeld: false,
+            membershipAvailable: false,
+            packAvailable: false,
+            packOnSale: true,
+            affectedMode,
+            laivoxRoleCount,
+          },
+        }
+      }
+      return {
+        ok: false,
+        block: {
+          code: 'LAIVOX_STATUS_UNKNOWN',
+          retryable: true,
+          ledger: 'membership',
+          accountState: null,
+          refundHeld: false,
+          membershipAvailable: false,
+          packAvailable: false,
+          packOnSale: true,
+          affectedMode,
+          laivoxRoleCount,
+        },
+      }
+    }
+  }
+
+  function buildCandidateReviewProofSnapshot({
+    operationId,
+    chapterId,
+    candidateVersionId,
+    candidateContentDigest,
+    base,
+    mode,
+    engine,
+    draftChoicesHash,
+    droppedRoleIds,
+    presetId,
+    configDigest,
+    targetPlanDigest,
+    finalTargetStateDigest,
+    oldAudioSnapshot,
+    engines,
+    chars,
+    expiresAt,
+  }) {
+    return {
+      v: 1,
+      kind: 'candidate-review',
+      operationId,
+      chapterId,
+      candidateVersionId,
+      candidateContentDigest,
+      base: {
+        rev: base.rev,
+        rolesRev: base.rolesRev,
+        editorialSig: base.editorialSig ?? null,
+      },
+      mode,
+      engine,
+      draftChoicesHash,
+      droppedRoleIds: Array.isArray(droppedRoleIds) ? [...droppedRoleIds] : [],
+      presetId: presetId ?? null,
+      configDigest,
+      targetPlanDigest,
+      finalTargetStateDigest,
+      oldAudioHasAudio: Boolean(oldAudioSnapshot?.hasOldAudio),
+      oldAudioScopeDigest: oldAudioSnapshot?.scopeDigest ?? '',
+      oldAudioClearedAt: Number.isSafeInteger(oldAudioSnapshot?.audioClearedAt) ? oldAudioSnapshot.audioClearedAt : 0,
+      engines,
+      chars,
+      expiresAt,
+    }
+  }
+
+  function verifyCandidateReviewConfirmation(confirmation, expected) {
+    let snap
+    try {
+      snap = verifyAiPlan(confirmation)
+    } catch {
+      throw Object.assign(new Error('PLAN_SIGNATURE_MISMATCH'), { details: { latestReview: expected.latestReview, reason: 'invalid_review_proof' } })
+    }
+    if (snap.v !== 1 || snap.kind !== 'candidate-review') {
+      throw Object.assign(new Error('PLAN_SIGNATURE_MISMATCH'), { details: { latestReview: expected.latestReview, reason: 'invalid_review_proof' } })
+    }
+    if (!Number.isFinite(snap.expiresAt) || snap.expiresAt < Date.now()) {
+      throw Object.assign(new Error('PLAN_SIGNATURE_MISMATCH'), { details: { latestReview: expected.latestReview, reason: 'review_proof_expired' } })
+    }
+    const left = { ...snap, expiresAt: undefined }
+    const right = { ...expected.snapshot, expiresAt: undefined }
+    if (stableCanonicalJson(left) !== stableCanonicalJson(right)) {
+      throw Object.assign(new Error('PLAN_SIGNATURE_MISMATCH'), { details: { latestReview: expected.latestReview, reason: 'review_scope_changed' } })
+    }
+    return snap
+  }
+
+  async function prepareReplacementInternal(ids, input, signal, planSubject, { softReviewErrors = false } = {}) {
+    if (!Array.isArray(ids) || ids.length !== 1 || typeof ids[0] !== 'string' || !ids[0]) {
+      throw new Error('INVALID_INPUT')
+    }
+    if (input?.purpose && input.purpose !== 'generate') throw new Error('INVALID_INPUT')
+    const chapterId = ids[0]
+    const chapter = await library.chapter(chapterId)
+    if (!chapter) throw new Error('CHAPTER_NOT_FOUND')
+    const settings = (await library.settings?.())?.values ?? {}
+    const mode = input?.mode === 'reading' ? 'reading' : 'multi'
+    const engine = typeof input?.engine === 'string' && input.engine.trim()
+      ? input.engine.trim()
+      : (chapter.bookDefaultEngine || settings.engine || 'edge')
+    if (!registry.isKnownEngine(engine, settings)) throw new Error('INVALID_INPUT')
+
+    const rawBookRoles = (await library.roles?.(chapter.book)) ?? []
+    const rawById = new Map(rawBookRoles.filter(Boolean).map(r => [r.id, r]))
+    let targetChapter = chapter
+    let baseTargetRoles = rawBookRoles
+    const candidateVersionId = typeof input?.candidateVersionId === 'string' && input.candidateVersionId.trim()
+      ? input.candidateVersionId.trim()
+      : null
+    let currentEditorialSig = editorialSignature(chapter.editorial)
+    let effectivePresetId = typeof input?.presetId === 'string' && input.presetId.trim() ? input.presetId.trim() : null
+    let candidatePreview = null
+
+    if (candidateVersionId) {
+      candidatePreview = await resolveCandidatePreview({
+        library,
+        chapter,
+        rawRoles: rawBookRoles,
+        candidateVersionId,
+        presetId: effectivePresetId,
+        forceOverwriteEdits: input?.forceOverwriteEdits === true,
+        defaultEngine: chapter.bookDefaultEngine ?? settings.engine ?? engine,
+      })
+      targetChapter = candidatePreview.targetChapter
+      baseTargetRoles = candidatePreview.targetRoles
+      currentEditorialSig = candidatePreview.currentEditorialSig
+      effectivePresetId = candidatePreview.effectivePresetId
+    }
+
+    const baseSpec = resolveGenerationOptions(
+      { engine, mode, purpose: 'generate', clean: false, reuse: false },
+      targetChapter,
+      baseTargetRoles,
+      { registry, settings },
+    )
+    if (baseSpec.cast) throw new Error('VERSION_CONFLICT')
+    const spec = { ...baseSpec, purpose: 'generate', clean: false, cast: false, reuse: false, retake: false }
+    delete spec.redoSalt
+
+    const plain = plainSegments(targetChapter, spec)
+    if (!plain) throw new Error('CHAPTER_EMPTY')
+
+    const usedRoleIds = new Set(
+      mode === 'reading'
+        ? ['narrator']
+        : plain.segments.map(seg => seg?.roleId || 'narrator'),
+    )
+    const baseTargetById = new Map(baseTargetRoles.filter(Boolean).map(r => [r.id, r]))
+    const knownRolesById = new Map([...rawById.entries(), ...baseTargetById.entries()])
+    const rawDraftInput = Array.isArray(input?.roleDraftChoices)
+      ? input.roleDraftChoices
+      : (Array.isArray(input?.draftChoices) ? input.draftChoices : [])
+
+    const draftNorm = candidateVersionId && mode === 'multi'
+      ? normalizeCandidateDraftChoices({
+          rawChoices: rawDraftInput,
+          roleRemap: candidatePreview?.roleRemap ?? {},
+          validRoleIds: usedRoleIds,
+          targetRolesById: baseTargetById,
+          knownRolesById,
+          isEngineKnown: id => registry.isKnownEngine(id, settings),
+        })
+      : {
+          normalizedChoices: [],
+          droppedRoleIds: [],
+          droppedDetails: [],
+          conflictRoleIds: [],
+          invalidChoices: [],
+          draftChoicesHash: computeNormalizedDraftHash([]),
+        }
+
+    const workingTargetRoles = candidateVersionId && mode === 'multi'
+      ? applyNormalizedChoicesToRoles(baseTargetRoles, draftNorm.normalizedChoices, engine)
+      : baseTargetRoles
+
+    const effectiveRoles = mode === 'reading' && targetChapter.readingVoices != null
+      ? projectVoiceRoles({ mode: 'reading', roles: workingTargetRoles, readingVoices: targetChapter.readingVoices })
+      : workingTargetRoles
+    const usedEngines = effectiveEnginesForChapter(chapterRolesInScope(effectiveRoles, targetChapter), engine, mode, {
+      readingVoices: targetChapter.readingVoices ?? null,
+    })
+
+    let catalog = edgeVoices
+    let sessionAccount = null
+    let credentialFingerprint = null
+    let laivoxCatalogBlock = null
+    const unverifiedEngines = new Set()
+    if (engine === 'laivox') {
+      if (usedEngines.has('laivox')) {
+        try {
+          const session = await gatewayFor?.(undefined, signal)
+          sessionAccount = session?.account ?? null
+          credentialFingerprint = session?.credentialFingerprint ?? null
+          catalog = await laivoxCatalog(session, signal, { refresh: input?.refreshCatalog === true })
+        } catch (err) {
+          if (signal?.aborted) throw err
+          laivoxCatalogBlock = {
+            code: err?.message === 'LAIVOX_KEY_REQUIRED' ? 'LAIVOX_KEY_REQUIRED' : 'LAIVOX_STATUS_UNKNOWN',
+            ...(err?.message === 'LAIVOX_KEY_REQUIRED' ? {} : { retryable: true }),
+            ledger: 'membership',
+            accountState: null,
+            refundHeld: false,
+            membershipAvailable: false,
+            packAvailable: false,
+            packOnSale: true,
+            affectedMode: 'default',
+            laivoxRoleCount: 0,
+          }
+          unverifiedEngines.add('laivox')
+          catalog = []
+        }
+      } else {
+        catalog = []
+      }
+    } else if (isCustomEngineId(engine)) {
+      if (usedEngines.has(engine)) {
+        try {
+          catalog = await registry.resolveCatalog(engine, { settings, roles: effectiveRoles, signal, refresh: input?.refreshCatalog === true })
+        } catch (err) {
+          if (signal?.aborted) throw err
+          if (!softReviewErrors) throw err
+          if (!registry.getManifest(engine, settings)?.configured) unverifiedEngines.add(engine)
+          catalog = []
+        }
+      } else {
+        catalog = []
+      }
+    }
+
+    const narratorDefault = narratorDefaultFor(engine, sessionAccount, catalog, settings?.laivoxNarratorDefault)
+    const manifests = registry.manifestMap(settings)
+    const catalogsCache = new Map()
+    if (engine === 'laivox' && catalog.length) {
+      catalogsCache.set('laivox', catalog)
+      catalogsCache.set('laivox:account', sessionAccount)
+      catalogsCache.set('laivox:session', { account: sessionAccount, credentialFingerprint })
+    }
+    const mixed = await resolveMixedCatalogs({
+      engine,
+      mode,
+      roles: effectiveRoles,
+      readingVoices: targetChapter.readingVoices ?? null,
+      chapter: targetChapter,
+      settings,
+      registry,
+      gatewayFor,
+      primaryCatalog: catalog,
+      signal,
+      refresh: input?.refreshCatalog === true,
+      catalogsCache,
+      loadLaivoxCatalog: laivoxCatalog,
+    })
+    const needsLaivoxForUnverified = Boolean(
+      laivoxCatalogBlock
+      || ((mixed.usedEngines?.has?.('laivox') || usedEngines.has('laivox'))
+        && !(mixed.catalogs?.laivox?.length || (engine === 'laivox' && catalog.length))),
+    )
+    if (mixed.freshnessStatus !== 'verified' || laivoxCatalogBlock) {
+      for (const eng of mixed.usedEngines ?? []) {
+        if (eng === 'laivox' && !(mixed.catalogs?.laivox?.length || (engine === 'laivox' && catalog.length))) {
+          unverifiedEngines.add('laivox')
+        } else if (isCustomEngineId(eng) && !registry.getManifest(eng, settings)?.configured) {
+          unverifiedEngines.add(eng)
+        }
+      }
+    }
+    if (sessionAccount === null && credentialFingerprint === null && mixed.laivoxSession) {
+      sessionAccount = mixed.laivoxSession.account ?? null
+      credentialFingerprint = mixed.laivoxSession.credentialFingerprint ?? null
+    }
+
+    const lexiconRules = (await library.listEffectiveLexicon?.(chapter.book)) ?? []
+    const configDigest = computeReplacementConfigDigest({
+      presetId: candidatePreview?.preset?.id ?? effectivePresetId,
+      presetVoiceMap: candidatePreview?.preset?.voiceMap ?? null,
+      trimSilence: Boolean(settings?.audioDsp?.trimSilence),
+      lexiconRules,
+    })
+    const oldAudioSnapshot = await library.inspectChapterAudioScope(chapterId)
+    const blocking = typeof library.inspectChapterGuardBlocking === 'function'
+      ? await library.inspectChapterGuardBlocking(chapterId)
+      : null
+    const exporting = Boolean(isScopeBusyCheck({ book: chapter.book, chapter: chapterId }))
+    const operationId = typeof input?.operationId === 'string' && input.operationId.trim()
+      ? input.operationId.trim()
+      : randomUUID()
+
+    if ((mixed.freshnessStatus !== 'verified' || laivoxCatalogBlock) && !softReviewErrors) {
+      if (needsLaivoxForUnverified) {
+        const earlyRowSummary = {
+          id: chapter.id,
+          book: chapter.book,
+          rev: chapter.rev,
+          rolesRev: chapter.rolesRev,
+          editorialResultJob: chapter.editorial?.resultJob ?? null,
+          characters: chapter.characters ?? [...String(chapter.text ?? '')].length,
+          spec,
+        }
+        const earlySynthBlock = (await resolveSynthQuotaBlock(
+          [earlyRowSummary],
+          { ...input, purpose: 'generate', engine, mode },
+          signal,
+          {
+            usesLaivox: true,
+            affectedMode: engine === 'laivox' ? 'default' : 'mixed',
+            laivoxRoleCount: engine === 'laivox' ? 0 : Math.max(1, [...usedRoleIds].filter(rid => {
+              const role = effectiveRoles.find(r => r.id === rid)
+              const ov = role?.voices?.override
+              return ov?.engine === 'laivox'
+            }).length),
+          },
+        )) ?? laivoxCatalogBlock
+        if (earlySynthBlock) {
+          const earlyBaseInfo = {
+            rev: chapter.rev,
+            rolesRev: chapter.rolesRev,
+            editorialResultJob: chapter.editorial?.resultJob ?? null,
+            editorialSig: currentEditorialSig,
+            playbackRev: oldAudioSnapshot.playbackRev,
+            playbackSnapshot: oldAudioSnapshot.playback,
+          }
+          return {
+            rows: [earlyRowSummary],
+            characters: earlyRowSummary.characters,
+            clean: 0,
+            cast: 0,
+            needsModel: false,
+            synthBlock: earlySynthBlock,
+            aiPlan: { selection: null, requests: 0, clean: 0, cast: 0, provisional: false, confirmation: null },
+            costPlan: null,
+            replacement: {
+              chapterId: chapter.id,
+              bookId: chapter.book,
+              mode,
+              engine,
+              base: earlyBaseInfo,
+              candidateVersionId,
+              candidateContentDigest: candidatePreview?.candidateContentDigest ?? null,
+              currentEditorialSig,
+              presetId: effectivePresetId,
+              configDigest,
+              targetPlanDigest: null,
+              oldAudioSnapshot,
+              blocking,
+              exporting,
+            },
+            _internal: {
+              serverRolePatches: [],
+              configDigest,
+              finalTargetStateDigest: null,
+              usedRoleIds: [...usedRoleIds],
+              usesLaivox: true,
+              affectedMode: engine === 'laivox' ? 'default' : 'mixed',
+              laivoxRoleCount: earlySynthBlock.laivoxRoleCount ?? 0,
+              laivoxAccount: sessionAccount,
+              laivoxCredentialFingerprint: credentialFingerprint,
+              narratorDefault,
+              catalog,
+              targetEditorialRemoved: targetChapter.editorial?.removed ?? [],
+              expectedProofSnapshot: null,
+            },
+          }
+        }
+      }
+      throw new Error('VOICE_UNAVAILABLE')
+    }
+
+    let planned
+    try {
+      planned = toSynthesisParts(
+        plain.segments,
+        narratorDefault ? { ...spec, laivoxNarratorDefault: narratorDefault } : spec,
+        plain.version,
+        effectiveRoles,
+        catalog,
+        scriptVariant(targetChapter.text),
+        targetChapter.voiceRule,
+        {
+          speakText: plain.version === 3 ? 'extract-v1' : 'role-prefix-v1',
+          roles: effectiveRoles,
+          readingVoices: targetChapter.readingVoices ?? null,
+          manifests,
+          catalogs: mixed.catalogs,
+          lexiconRules,
+          trimSilence: Boolean(settings?.audioDsp?.trimSilence),
+          redoSalt: null,
+        },
+      )
+    } catch (error) {
+      if (softReviewErrors && candidateVersionId) {
+        const catalogOffline = usedEngines.has('laivox') && unverifiedEngines.has('laivox') && error?.message === 'VOICE_CATALOG_EMPTY'
+        return {
+          candidateReview: {
+            chapterId: chapter.id,
+            bookId: chapter.book,
+            mode,
+            engine,
+            operationId,
+            candidateVersionId,
+            candidateContentDigest: candidatePreview?.candidateContentDigest ?? null,
+            isReplacement: true,
+            base: {
+              rev: chapter.rev,
+              rolesRev: chapter.rolesRev,
+              editorialResultJob: chapter.editorial?.resultJob ?? null,
+              editorialSig: currentEditorialSig,
+              playbackRev: oldAudioSnapshot.playbackRev,
+              playbackSnapshot: oldAudioSnapshot.playback,
+            },
+            reviewState: 'invalid',
+            required: true,
+            requiresReview: true,
+            blocked: true,
+            blockedReason: catalogOffline ? 'CATALOG_UNVERIFIED' : (error?.message || 'VOICE_UNAVAILABLE'),
+            roles: [],
+            roleRemap: candidatePreview?.roleRemap ?? {},
+            draftChoices: draftNorm.normalizedChoices,
+            draftChoicesHash: draftNorm.draftChoicesHash,
+            droppedRoleIds: draftNorm.droppedRoleIds,
+            droppedDetails: draftNorm.droppedDetails,
+            conflictRoleIds: draftNorm.conflictRoleIds,
+            invalidChoices: draftNorm.invalidChoices,
+            byEngine: [],
+            newParts: 0,
+            newChars: 0,
+            reusedParts: 0,
+            oldAudioSnapshot,
+            blocking,
+            exporting,
+            previewCostPlan: null,
+            costPlan: null,
+            candidateReviewProof: null,
+          },
+        }
+      }
+      throw error
+    }
+    if (!planned?.parts?.length) throw new Error('CHAPTER_EMPTY')
+
+    const enginesMeta = typeof registry.listManifests === 'function' ? registry.listManifests(settings) : []
+    const byEngine = summarizeByEngine(planned.parts, new Set(), engine, enginesMeta)
+    const newParts = planned.parts.length
+    const newChars = byEngine.reduce((sum, item) => sum + item.newChars, 0)
+    const actualEngines = [...new Set(byEngine.map(item => item.engine))].sort()
+
+    function buildPlanDisplayRoles() {
+      const partsByRole = new Map()
+      const voiceByRoleFromPlan = new Map()
+      for (const part of planned.parts) {
+        const rid = mode === 'reading' ? 'narrator' : (part.roleId || 'narrator')
+        partsByRole.set(rid, (partsByRole.get(rid) ?? 0) + 1)
+        if (!voiceByRoleFromPlan.has(rid)) voiceByRoleFromPlan.set(rid, part)
+      }
+      const workingById = new Map(effectiveRoles.map(role => [role.id, role]))
+      if (!workingById.has('narrator')) {
+        workingById.set('narrator', { id: 'narrator', name: '旁白', gender: '', age: '', voices: {} })
+      }
+      const autoVoiceMap = new Map([...voiceByRoleFromPlan.entries()].map(([rid, p]) => [rid, p.voiceId]))
+      const catalogsByEngine = mixed.catalogs ?? { [engine]: catalog }
+      const choiceSet = new Set(draftNorm.normalizedChoices.map(c => c.roleId))
+      const list = []
+      for (const [rid, partCount] of partsByRole.entries()) {
+        const role = workingById.get(rid) ?? { id: rid, name: rid, gender: '', age: '', voices: {} }
+        const plannedPart = voiceByRoleFromPlan.get(rid)
+        const info = resolveRoleVoice(role, engine, autoVoiceMap, {
+          engines: enginesMeta,
+          catalogsByEngine,
+          defaultCatalog: catalog,
+        })
+        const effectiveEngine = plannedPart?.engine || info.engine || engine
+        const effectiveVoiceId = plannedPart?.voiceId || info.voiceId || ''
+        const hasDraft = Boolean(candidateVersionId && mode === 'multi' && choiceSet.has(rid))
+        const historyCandidate = role.voices?.historyCandidates?.[engine] ?? null
+        const roleOrigin = candidateVersionId && mode === 'multi'
+          ? classifyRoleOrigin({
+              roleId: rid,
+              rawRole: rawById.get(rid) ?? null,
+              explicitNewRoleIds: candidatePreview?.createdRoleIds ?? null,
+              remappedExistingRoleIds: candidatePreview?.remappedExistingRoleIds ?? null,
+            })
+          : 'existing'
+        const locked = mode === 'reading'
+          ? Boolean(targetChapter.readingVoices?.locked === true)
+          : Boolean(baseTargetById.get(rid)?.voices?.locked === true)
+        list.push({
+          roleId: rid,
+          name: role.name ?? rid,
+          gender: role.gender ?? '',
+          age: role.age ?? '',
+          engine: effectiveEngine,
+          engineLabel: resolveEngineLabel(effectiveEngine, enginesMeta),
+          voiceId: effectiveVoiceId,
+          voiceName: info.voiceName || effectiveVoiceId,
+          voiceRevision: typeof plannedPart?.voiceRevision === 'string' ? plannedPart.voiceRevision : null,
+          source: info.source,
+          bindingSource: hasDraft ? 'override' : info.bindingSource,
+          confirmed: hasDraft ? true : Boolean(info.confirmed),
+          usable: unverifiedEngines.has(effectiveEngine) ? false : Boolean(info.usable && effectiveVoiceId),
+          ...(unverifiedEngines.has(effectiveEngine) ? { reason: 'catalog_unverified' } : (info.reason ? { reason: info.reason } : {})),
+          locked,
+          roleOrigin,
+          partCount,
+          historyCandidate,
+        })
+      }
+      list.sort((a, b) => (a.roleId === 'narrator' ? -1 : b.roleId === 'narrator' ? 1 : a.name.localeCompare(b.name)))
+      return list
+    }
+
+    const displayRoles = buildPlanDisplayRoles()
+    const resolvedScriptProvider = typeof targetChapter.editorial?.provider === 'string' && targetChapter.editorial.provider.trim()
+      ? targetChapter.editorial.provider.trim()
+      : null
+    const planDisplay = {
+      scriptProvider: resolvedScriptProvider,
+      targetRoles: displayRoles.map(role => ({
+        roleId: role.roleId,
+        name: role.name,
+        engine: role.engine,
+        engineLabel: role.engineLabel,
+        voiceId: role.voiceId,
+        voiceName: role.voiceName,
+        partCount: role.partCount,
+        confirmed: role.confirmed,
+        locked: role.locked,
+      })),
+      newParts,
+      newChars,
+      reusedParts: 0,
+      clearOldAudio: Boolean(oldAudioSnapshot?.hasOldAudio),
+      reusable: false,
+      byEngine,
+      actualEngines,
+    }
+
+    // 仅候选采用（多角色）进入候选核对推导、草稿冲突检查与服务端角色补丁生成；普通全量重做绝不触发候选写入副作用
+    let resolvedRoles = []
+    let serverRolePatches = []
+    let reviewState = 'ready'
+    let reviewRequired = false
+    let reviewBlocked = false
+    let reviewBlockedReason = null
+    if (candidateVersionId && mode === 'multi') {
+      resolvedRoles = displayRoles
+      const hasConflict = draftNorm.conflictRoleIds.length > 0
+      const hasInvalid = draftNorm.invalidChoices.length > 0
+      const hasUnverified = resolvedRoles.some(r => r.reason === 'catalog_unverified')
+      reviewState = (hasConflict || hasInvalid || hasUnverified)
+        ? 'invalid'
+        : deriveCastReviewState({
+            chapter: targetChapter,
+            roles: effectiveRoles,
+            resolvedRoles,
+            mode: 'multi',
+            hasGaps: Boolean(targetChapter.editorial?.gaps?.length),
+          })
+      reviewBlocked = reviewState === 'invalid' || hasConflict || hasInvalid
+      reviewRequired = reviewState === 'required' || reviewBlocked
+      if (hasConflict) reviewBlockedReason = 'DRAFT_CHOICE_CONFLICT'
+      else if (hasInvalid) reviewBlockedReason = draftNorm.invalidChoices[0]?.reason === 'role_locked' ? 'ROLE_LOCKED' : 'INVALID_DRAFT_CHOICE'
+      else if (hasUnverified) reviewBlockedReason = 'CATALOG_UNVERIFIED'
+      else if (reviewBlocked) reviewBlockedReason = 'CAST_VOICE_UNAVAILABLE'
+
+      if (!reviewBlocked) {
+        serverRolePatches = buildServerCandidateRolePatches({
+          resolvedRoles,
+          normalizedChoices: draftNorm.normalizedChoices,
+          contextEngine: engine,
+          targetRolesById: baseTargetById,
+        })
+      }
+    }
+
+    const projectedFinalRoles = serverRolePatches.length
+      ? applyServerRolePatchesReadonly(baseTargetRoles, serverRolePatches)
+      : baseTargetRoles
+    const finalTargetStateDigest = computeFinalTargetStateDigest({
+      roles: projectedFinalRoles,
+      editorial: targetChapter.editorial,
+      usedRoleIds,
+    })
+
+    const targetPlanDigest = createHash('sha256')
+      .update(stableCanonicalJson({
+        mode,
+        engine,
+        candidateVersionId,
+        candidateContentDigest: candidatePreview?.candidateContentDigest ?? null,
+        draftChoicesHash: draftNorm.draftChoicesHash,
+        configDigest,
+        finalTargetStateDigest,
+        parts: planned.parts.map(p => ({ key: p.key, engine: p.engine ?? engine, voiceId: p.voiceId })),
+      }))
+      .digest('hex')
+
+    const rowSummary = {
+      id: chapter.id,
+      book: chapter.book,
+      rev: chapter.rev,
+      rolesRev: chapter.rolesRev,
+      editorialResultJob: chapter.editorial?.resultJob ?? null,
+      characters: chapter.characters ?? [...String(chapter.text ?? '')].length,
+      spec,
+    }
+    const usesLaivox = actualEngines.includes('laivox')
+    const laivoxRoleIds = new Set(
+      planned.parts.filter(p => (p.engine ?? engine) === 'laivox').map(p => p.roleId || 'narrator'),
+    )
+    const synthBlock = await resolveSynthQuotaBlock(
+      [rowSummary],
+      { ...input, purpose: 'generate', engine, mode },
+      signal,
+      {
+        usesLaivox,
+        affectedMode: engine === 'laivox' ? 'default' : 'mixed',
+        laivoxRoleCount: laivoxRoleIds.size,
+      },
+    )
+
+    if (usesLaivox && sessionAccount === null && credentialFingerprint === null && typeof gatewayFor === 'function') {
+      try {
+        const gw = await gatewayFor(undefined, signal)
+        sessionAccount = gw?.account ?? null
+        credentialFingerprint = gw?.credentialFingerprint ?? null
+      } catch (err) {
+        if (signal?.aborted) throw err
+      }
+    }
+
+    const engineIdentities = actualEngines.map(eng =>
+      engineCostIdentity(eng, settings, eng === 'laivox' ? sessionAccount : null, eng === 'laivox' ? credentialFingerprint : null),
+    )
+    const effectiveEngineIdentities = engineIdentities.length
+      ? engineIdentities
+      : [engineCostIdentity(engine, settings, sessionAccount, credentialFingerprint)]
+    const libraryKey = typeof library.libraryId === 'function' ? await library.libraryId() : 'local'
+    const costPlan = buildCostPlan({
+      operationId,
+      libraryId: libraryKey,
+      planSubject: planSubject ?? input?.planSubject ?? null,
+      purpose: 'generate',
+      scope: {
+        replacement: true,
+        chapterId: chapter.id,
+        rev: chapter.rev,
+        rolesRev: chapter.rolesRev,
+        editorialResultJob: chapter.editorial?.resultJob ?? null,
+        mode,
+        engine,
+        candidateVersionId,
+        ...(candidatePreview ? { candidateContentDigest: candidatePreview.candidateContentDigest } : {}),
+        forceOverwriteEdits: input?.forceOverwriteEdits === true,
+        presetId: effectivePresetId,
+        configDigest,
+        ...(candidateVersionId ? {
+          draftChoicesHash: draftNorm.draftChoicesHash,
+          droppedRoleIds: draftNorm.droppedRoleIds,
+          finalTargetStateDigest,
+        } : {}),
+        targetPlanDigest,
+        oldAudioHasAudio: oldAudioSnapshot.hasOldAudio,
+        oldAudioScopeDigest: oldAudioSnapshot.scopeDigest,
+        oldAudioClearedAt: oldAudioSnapshot.audioClearedAt,
+        newParts,
+        newChars,
+        reusedParts: 0,
+        approvedNewChars: newChars,
+        byEngine,
+        redoSalt: null,
+      },
+      engines: effectiveEngineIdentities,
+      segments: newParts,
+      chars: newChars,
+      modelRequests: 0,
+      provisional: false,
+    })
+
+    const baseInfo = {
+      rev: chapter.rev,
+      rolesRev: chapter.rolesRev,
+      editorialResultJob: chapter.editorial?.resultJob ?? null,
+      editorialSig: currentEditorialSig,
+      playbackRev: oldAudioSnapshot.playbackRev,
+      playbackSnapshot: oldAudioSnapshot.playback,
+    }
+
+    let candidateReview = null
+    let expectedProofSnapshot = null
+    if (candidateVersionId) {
+      const requiresReview = Boolean(
+        mode === 'multi'
+        && (reviewRequired || reviewBlocked || draftNorm.normalizedChoices.length > 0 || draftNorm.droppedRoleIds.length > 0),
+      )
+      expectedProofSnapshot = buildCandidateReviewProofSnapshot({
+        operationId,
+        chapterId: chapter.id,
+        candidateVersionId,
+        candidateContentDigest: candidatePreview.candidateContentDigest,
+        base: baseInfo,
+        mode,
+        engine,
+        draftChoicesHash: draftNorm.draftChoicesHash,
+        droppedRoleIds: draftNorm.droppedRoleIds,
+        presetId: effectivePresetId,
+        configDigest,
+        targetPlanDigest,
+        finalTargetStateDigest,
+        oldAudioSnapshot,
+        engines: costPlan.engines,
+        chars: costPlan.chars,
+        expiresAt: Date.now() + CANDIDATE_REVIEW_TTL_MS,
+      })
+      const candidateReviewProof = !reviewBlocked ? signAiPlan(expectedProofSnapshot) : null
+      candidateReview = {
+        chapterId: chapter.id,
+        bookId: chapter.book,
+        mode,
+        engine,
+        operationId,
+        candidateVersionId,
+        candidateContentDigest: candidatePreview.candidateContentDigest,
+        isReplacement: true,
+        base: baseInfo,
+        reviewState,
+        required: reviewRequired,
+        requiresReview,
+        blocked: reviewBlocked,
+        ...(reviewBlockedReason ? { blockedReason: reviewBlockedReason } : {}),
+        roles: resolvedRoles,
+        roleRemap: candidatePreview.roleRemap,
+        draftChoices: draftNorm.normalizedChoices,
+        draftChoicesHash: draftNorm.draftChoicesHash,
+        droppedRoleIds: draftNorm.droppedRoleIds,
+        droppedDetails: draftNorm.droppedDetails,
+        conflictRoleIds: draftNorm.conflictRoleIds,
+        invalidChoices: draftNorm.invalidChoices,
+        byEngine,
+        newParts,
+        newChars,
+        reusedParts: 0,
+        targetPlanDigest,
+        oldAudioSnapshot,
+        blocking,
+        exporting,
+        ...(synthBlock ? { synthBlock } : {}),
+        previewCostPlan: costPlan,
+        costPlan,
+        candidateReviewProof,
+      }
+    }
+
+    return {
+      rows: [rowSummary],
+      characters: newChars,
+      clean: 0,
+      cast: 0,
+      needsModel: false,
+      incrementalQuote: {
+        newParts,
+        reusedParts: 0,
+        newChars,
+        impactSig: null,
+        missingKeys: planned.parts.map(p => p.key),
+        mode,
+        engine,
+        provider: resolvedScriptProvider,
+        byEngine,
+        actualEngines,
+        canInstantSwitch: false,
+      },
+      planDisplay,
+      ...(synthBlock ? { synthBlock } : {}),
+      aiPlan: { selection: null, requests: 0, clean: 0, cast: 0, provisional: false, confirmation: null },
+      costPlan,
+      ...(candidateReview ? { candidateReview } : {}),
+      replacement: {
+        chapterId: chapter.id,
+        bookId: chapter.book,
+        mode,
+        engine,
+        base: baseInfo,
+        candidateVersionId,
+        candidateContentDigest: candidatePreview?.candidateContentDigest ?? null,
+        currentEditorialSig,
+        presetId: effectivePresetId,
+        configDigest,
+        targetPlanDigest,
+        oldAudioSnapshot,
+        blocking,
+        exporting,
+      },
+      _internal: {
+        serverRolePatches,
+        configDigest,
+        finalTargetStateDigest,
+        usedRoleIds: [...usedRoleIds],
+        usesLaivox,
+        affectedMode: engine === 'laivox' ? 'default' : 'mixed',
+        laivoxRoleCount: laivoxRoleIds.size,
+        laivoxAccount: usesLaivox ? sessionAccount : null,
+        laivoxCredentialFingerprint: usesLaivox ? credentialFingerprint : null,
+        narratorDefault,
+        catalog,
+        targetEditorialRemoved: targetChapter.editorial?.removed ?? [],
+        expectedProofSnapshot,
+      },
+    }
+  }
+
+  async function prepareReplacement(ids, input, signal, planSubject) {
+    const full = await prepareReplacementInternal(ids, input, signal, planSubject)
+    const { _internal: _hidden, ...publicResult } = full
+    return publicResult
+  }
+
+  async function prepareCandidateReview({
+    chapterId,
+    candidateVersionId,
+    engine = null,
+    mode = 'multi',
+    draftChoices = null,
+    operationId = null,
+    presetId = null,
+    forceOverwriteEdits = false,
+    refreshCatalog = false,
+    signal,
+    planSubject = null,
+  } = {}) {
+    if (typeof chapterId !== 'string' || !chapterId || typeof candidateVersionId !== 'string' || !candidateVersionId.trim()) {
+      throw new Error('INVALID_INPUT')
+    }
+    const full = await prepareReplacementInternal(
+      [chapterId],
+      {
+        replacement: true,
+        candidateVersionId: candidateVersionId.trim(),
+        engine,
+        mode,
+        roleDraftChoices: Array.isArray(draftChoices) ? draftChoices : [],
+        operationId,
+        presetId,
+        forceOverwriteEdits: forceOverwriteEdits === true,
+        refreshCatalog: refreshCatalog === true,
+      },
+      signal,
+      planSubject,
+      { softReviewErrors: true },
+    )
+    return full.candidateReview
+  }
+
+  function normalizeOldAudioAuth(input) {
+    const raw = input?.oldAudioAuthorization
+    if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
+      return {
+        confirmed: raw.confirmed === true,
+        hasOldAudio: raw.hasOldAudio === true,
+        scopeDigest: typeof raw.scopeDigest === 'string' ? raw.scopeDigest : '',
+        audioClearedAt: Number.isSafeInteger(raw.audioClearedAt) ? raw.audioClearedAt : 0,
+      }
+    }
+    if (
+      Object.hasOwn(input ?? {}, 'clearAudioConfirmed')
+      || Object.hasOwn(input ?? {}, 'expectedOldAudioScopeDigest')
+      || Object.hasOwn(input ?? {}, 'expectedOldAudioHasAudio')
+    ) {
+      return {
+        confirmed: input.clearAudioConfirmed === true,
+        hasOldAudio: input.expectedOldAudioHasAudio === true,
+        scopeDigest: typeof input.expectedOldAudioScopeDigest === 'string' ? input.expectedOldAudioScopeDigest : '',
+        audioClearedAt: Number.isSafeInteger(input.expectedAudioClearedAt) ? input.expectedAudioClearedAt : 0,
+      }
+    }
+    return null
+  }
+
+  function replacementReceiptInput(chapterId, input, auth) {
+    const rawDrafts = Array.isArray(input?.roleDraftChoices)
+      ? input.roleDraftChoices
+      : (Array.isArray(input?.draftChoices) ? input.draftChoices : [])
+    const reviewSnap = input?.candidateReviewConfirmation?.snapshot
+    const reviewScopeDigest = reviewSnap && typeof reviewSnap === 'object' && !Array.isArray(reviewSnap)
+      ? createHash('sha256').update(stableCanonicalJson({ ...reviewSnap, expiresAt: undefined })).digest('hex').slice(0, 32)
+      : null
+    return {
+      operationId: input?.operationId,
+      replacement: true,
+      chapter: chapterId,
+      mode: input?.mode === 'reading' ? 'reading' : 'multi',
+      engine: typeof input?.engine === 'string' ? input.engine.trim() : null,
+      baseRev: Number.isSafeInteger(input?.base?.rev)
+        ? input.base.rev
+        : (Array.isArray(input?.bases) && input.bases.length === 1 && input.bases[0]?.id === chapterId && Number.isSafeInteger(input.bases[0]?.rev) ? input.bases[0].rev : null),
+      baseRolesRev: Number.isSafeInteger(input?.base?.rolesRev)
+        ? input.base.rolesRev
+        : (Array.isArray(input?.bases) && input.bases.length === 1 && input.bases[0]?.id === chapterId && Number.isSafeInteger(input.bases[0]?.rolesRev) ? input.bases[0].rolesRev : null),
+      candidateVersionId: typeof input?.candidateVersionId === 'string' && input.candidateVersionId.trim() ? input.candidateVersionId.trim() : null,
+      forceOverwriteEdits: input?.forceOverwriteEdits === true,
+      presetId: typeof input?.presetId === 'string' && input.presetId.trim() ? input.presetId.trim() : null,
+      focusStart: Number.isSafeInteger(input?.focusStart) ? input.focusStart : null,
+      expectedTargetPlanDigest: typeof input?.expectedTargetPlanDigest === 'string' ? input.expectedTargetPlanDigest : null,
+      ...(rawDrafts.length ? { roleDraftChoicesHash: computeNormalizedDraftHash(rawDrafts) } : {}),
+      ...(reviewScopeDigest ? { reviewScopeDigest } : {}),
+      ...(Array.isArray(input?.confirmedPausedJobIds) && input.confirmedPausedJobIds.length
+        ? { confirmedPausedJobIds: [...new Set(input.confirmedPausedJobIds)].sort() }
+        : {}),
+      oldAudioAuthorization: auth ? {
+        confirmed: auth.confirmed === true,
+        hasOldAudio: auth.hasOldAudio === true,
+        scopeDigest: auth.scopeDigest ?? '',
+        audioClearedAt: auth.audioClearedAt ?? 0,
+      } : null,
+    }
+  }
+
+  async function enqueueReplacement(ids, input, signal, options = {}) {
+    assertTermsAccepted(await library.settings())
+    if (!Array.isArray(ids) || ids.length !== 1 || typeof ids[0] !== 'string' || !ids[0]) {
+      throw new Error('INVALID_INPUT')
+    }
+    const chapterId = ids[0]
+    const oldAudioAuthorization = normalizeOldAudioAuth(input)
+    const receipt = receiptFor('replace-audio', replacementReceiptInput(chapterId, input, oldAudioAuthorization))
+    const previous = await library.operation(receipt.id, receipt)
+    if (previous) {
+      const liveJob = previous.jobId ? await library.job(previous.jobId) : null
+      if (!liveJob) throw new Error('JOB_NOT_FOUND')
+      return { ...previous, job: liveJob, jobs: [liveJob], replay: true }
+    }
+    if (!oldAudioAuthorization) throw new Error('INVALID_INPUT')
+
+    // 排他区外完成所有只读准备、权限核验、审阅校验与费用校验，绝不持锁跨网络
+    const prepared = await prepareReplacementInternal(ids, input, signal, options.planSubject)
+    const internal = prepared._internal
+    if (prepared.synthBlock) {
+      throw synthBlockToError(prepared.synthBlock)
+    }
+
+    const rep = prepared.replacement
+    if (rep.candidateVersionId) {
+      const candReview = prepared.candidateReview
+      if (candReview?.blocked) {
+        const code = candReview.blockedReason === 'DRAFT_CHOICE_CONFLICT' || candReview.blockedReason === 'INVALID_DRAFT_CHOICE' || candReview.blockedReason === 'ROLE_LOCKED'
+          ? 'INVALID_INPUT'
+          : 'CAST_VOICE_UNAVAILABLE'
+        throw Object.assign(new Error(code), { details: { latestReview: candReview, reason: candReview.blockedReason } })
+      }
+      if (candReview?.requiresReview) {
+        if (!input?.candidateReviewConfirmation) {
+          throw Object.assign(new Error('CONFIRMATION_REQUIRED'), { details: { latestReview: candReview, reason: 'cast_review_required' } })
+        }
+        verifyCandidateReviewConfirmation(input.candidateReviewConfirmation, {
+          snapshot: internal.expectedProofSnapshot,
+          latestReview: candReview,
+        })
+      }
+    }
+
+    const liveOld = rep.oldAudioSnapshot
+    if (liveOld.hasOldAudio && oldAudioAuthorization.confirmed !== true) {
+      throw Object.assign(new Error('CONFIRMATION_REQUIRED'), { details: { oldAudioSnapshot: liveOld } })
+    }
+    if (
+      Boolean(oldAudioAuthorization.hasOldAudio) !== liveOld.hasOldAudio
+      || oldAudioAuthorization.scopeDigest !== liveOld.scopeDigest
+      || oldAudioAuthorization.audioClearedAt !== liveOld.audioClearedAt
+    ) {
+      throw Object.assign(new Error('PLAN_SIGNATURE_MISMATCH'), { details: { latestOldAudio: liveOld } })
+    }
+    if (typeof input?.expectedTargetPlanDigest === 'string' && input.expectedTargetPlanDigest && input.expectedTargetPlanDigest !== rep.targetPlanDigest) {
+      throw Object.assign(new Error('PLAN_SIGNATURE_MISMATCH'), { details: { latestTargetPlanDigest: rep.targetPlanDigest } })
+    }
+
+    const submittedBase = input?.base && typeof input.base === 'object'
+      ? input.base
+      : (Array.isArray(input?.bases) && input.bases.length === 1 && input.bases[0]?.id === chapterId ? input.bases[0] : null)
+    if (!submittedBase || !Number.isSafeInteger(submittedBase.rev) || !Number.isSafeInteger(submittedBase.rolesRev) || !Number.isSafeInteger(submittedBase.playbackRev)) {
+      throw new Error('INVALID_INPUT')
+    }
+    if (
+      submittedBase.rev !== rep.base.rev
+      || submittedBase.rolesRev !== rep.base.rolesRev
+      || (Object.hasOwn(submittedBase, 'editorialResultJob') && (submittedBase.editorialResultJob ?? null) !== (rep.base.editorialResultJob ?? null))
+    ) {
+      throw Object.assign(new Error('VERSION_CONFLICT'), { details: rep.base })
+    }
+
+    if (prepared.costPlan?.requiresConfirmation) {
+      if (!input.costConfirmation) throw confirmationRequiredError(prepared.costPlan)
+      verifyCostConfirmation(input.costConfirmation, {
+        costPlan: prepared.costPlan,
+        planSubject: options.planSubject ?? input.planSubject ?? null,
+        purpose: 'generate',
+      })
+    }
+
+    const row = prepared.rows[0]
+    const narrator = row.spec?.engine === 'laivox'
+      ? (internal.narratorDefault ?? LAIVOX_DEFAULT_NARRATOR)
+      : null
+    const baseSpec = freezeNarrator({
+      ...row.spec,
+      purpose: 'generate',
+      clean: false,
+      cast: false,
+      reuse: false,
+      retake: false,
+      ...(Number.isSafeInteger(input?.focusStart) && input.focusStart >= 0 ? { focusStart: input.focusStart } : {}),
+    }, narrator)
+    delete baseSpec.redoSalt
+    delete baseSpec.presetId
+    const readingKey = await readingKeyFor(
+      chapterId,
+      baseSpec,
+      internal.catalog ?? null,
+      { removed: internal.targetEditorialRemoved },
+    )
+    const finalSpec = readingKey ? { ...baseSpec, readingKey } : baseSpec
+    signal?.throwIfAborted()
+
+    const priority = Number.isSafeInteger(options.priority) ? options.priority : await library.reserveJobPriority()
+    const newJobId = randomUUID()
+    const libraryKey = typeof library.libraryId === 'function' ? await library.libraryId() : 'local'
+    const grant = {
+      operationId: receipt.id,
+      ownerId: libraryKey,
+      scopeSubject: prepared.costPlan?.scopeSubject ?? libraryKey,
+      purpose: 'generate',
+      planDigest: prepared.costPlan?.digest ?? receipt.digest,
+      scope: { ...prepared.costPlan.scope, authorizedEngines: prepared.costPlan.engines },
+      termsVersion: CURRENT_TERMS_VERSION,
+      range: { ranges: null, partIds: null },
+      kind: receipt.kind,
+      receipt: null,
+    }
+    const candidatePayload = rep.candidateVersionId ? {
+      versionId: rep.candidateVersionId,
+      currentEditorialSig: rep.currentEditorialSig,
+      forceOverwriteEdits: input?.forceOverwriteEdits === true,
+      presetId: rep.presetId,
+    } : null
+    const allowCancelPaused = input?.allowCancelPaused === undefined ? 'safe-synth' : input.allowCancelPaused
+    const runExclusive = fn => guardScopeExport
+      ? guardScopeExport({ book: rep.bookId, chapter: chapterId }, fn)
+      : guardBookExport(rep.bookId, fn)
+
+    let committed = null
+    for (let permRetry = 0; permRetry < 2; permRetry += 1) {
+      // 排他区外获取最新短时权限快照，避免 prepare 与进入锁之间的 await 窗口发生静默失效
+      const livePerm = await verifyLiveSynthPermissionForReplacement({
+        usesLaivox: internal.usesLaivox,
+        affectedMode: internal.affectedMode,
+        laivoxRoleCount: internal.laivoxRoleCount,
+        expectedCredentialFingerprint: internal.laivoxCredentialFingerprint,
+        expectedAccount: internal.laivoxAccount,
+        signal,
+      })
+      if (!livePerm.ok) {
+        if (livePerm.identityChanged) {
+          throw Object.assign(new Error('PLAN_SIGNATURE_MISMATCH'), { details: { reason: 'credential_changed' } })
+        }
+        throw synthBlockToError(livePerm.block)
+      }
+      signal?.throwIfAborted()
+
+      let staleAfterLockWait = false
+      await runExclusive(async () => {
+        if (internal.usesLaivox && (Date.now() - livePerm.checkedAt) > SYNTH_PERM_FRESH_WINDOW_MS) {
+          staleAfterLockWait = true
+          return
+        }
+        clearChapters.add(chapterId)
+        try {
+          if (flight?.job?.chapter === chapterId && !flight.controller.signal.aborted) {
+            throw new Error('TASKS_BLOCK_SAVE')
+          }
+          committed = await library.replaceChapterAudio({
+            chapter: chapterId,
+            base: {
+              rev: submittedBase.rev,
+              rolesRev: submittedBase.rolesRev,
+              editorialResultJob: Object.hasOwn(submittedBase, 'editorialResultJob') ? submittedBase.editorialResultJob : rep.base.editorialResultJob,
+              playbackRev: submittedBase.playbackRev,
+              playbackSnapshot: Object.hasOwn(submittedBase, 'playbackSnapshot') ? submittedBase.playbackSnapshot : undefined,
+            },
+            candidate: candidatePayload,
+            oldAudioAuthorization,
+            job: {
+              id: newJobId,
+              session: options.session ?? null,
+              spec: finalSpec,
+              priority,
+            },
+            rolePatches: internal.serverRolePatches,
+            expectedConfigDigest: internal.configDigest,
+            expectedFinalRolesDigest: internal.finalTargetStateDigest,
+            usedRoleIds: internal.usedRoleIds,
+            allowCancelPaused,
+            confirmedPausedJobIds: Array.isArray(input?.confirmedPausedJobIds) ? input.confirmedPausedJobIds : null,
+            confirmedPausedJobs: Array.isArray(input?.confirmedPausedJobs) ? input.confirmedPausedJobs : null,
+            bookmarkStartOverride: Number.isSafeInteger(input?.bookmarkStartOverride) ? input.bookmarkStartOverride : undefined,
+            receipt,
+            grant,
+          })
+          if (!committed.replay) {
+            invalidateAudioDiffCache(chapterId)
+            if (typeof mediaEvict === 'function') {
+              try {
+                mediaEvict(chapterId, { keys: committed.clearedKeys ?? [], beforeAt: committed.audioClearedAt })
+              } catch (err) {
+                logger?.warn?.('Post-replacement cache evict failed (deferred to sweep): ' + (err?.message ?? err))
+              }
+            }
+          }
+        } finally {
+          clearChapters.delete(chapterId)
+        }
+      })
+      if (!staleAfterLockWait) break
+      if (permRetry === 1) {
+        throw synthBlockToError({
+          code: 'LAIVOX_STATUS_UNKNOWN',
+          retryable: true,
+          ledger: 'membership',
+          accountState: null,
+          refundHeld: false,
+          membershipAvailable: false,
+          packAvailable: false,
+          packOnSale: true,
+          affectedMode: internal.affectedMode,
+          laivoxRoleCount: internal.laivoxRoleCount,
+        })
+      }
+    }
+
+    if (!committed.replay && !options.deferKick) {
+      await prefer(priority)
+    }
+    return { ...committed, jobs: committed?.job ? [committed.job] : [] }
+  }
+
   async function prepare(ids, input, signal, planSubject) {
+    if (input?.replacement === true) {
+      return prepareReplacement(ids, input, signal, planSubject)
+    }
     const result = await prepareCore(ids, input, signal, planSubject)
     if (input?.estimateAi !== true && !result?.aiPlan) {
       return attachCostPlan({ ...result, aiPlan: { requests: 0, provisional: false } }, input, planSubject, signal)
@@ -2048,13 +3814,112 @@ export function createJobQueue({ library, editorial, llm, gatewayFor, errorCode,
     }
     const { rows } = prepared
     if (!Array.isArray(input.bases) || input.bases.length !== rows.length) throw new Error('INVALID_INPUT')
+    const frozenSalt = normalizeRedoSalt(input.redoSalt) ?? (rows.length === 1 ? (prepared.incrementalQuote?.redoSalt ?? null) : null)
+    const normalizedInputRanges = normalizePlanRanges(input.ranges)
+    const singleChapter = rows.length === 1 ? await library.chapter?.(rows[0].id).catch(() => null) : null
+    const singleTextLen = typeof singleChapter?.text === 'string'
+      ? singleChapter.text.length
+      : (Number.isFinite(rows[0]?.characters) ? rows[0].characters : 0)
+    const coversWhole = rows.length === 1 && !input.partIds?.length && (
+      coversFullChapterText(normalizedInputRanges, singleTextLen)
+      || coversFullChapterText(normalizePlanRanges(input.only ? [input.only] : null), singleTextLen)
+    )
+    const isIndependentRedo = rows.length === 1 && isIndependentFullRedo(input, singleTextLen)
     if (prepared.costPlan?.requiresConfirmation) {
       if (!input.costConfirmation) throw confirmationRequiredError(prepared.costPlan)
-      verifyCostConfirmation(input.costConfirmation, {
+      const useEffectiveMatch = input.castReviewPolicy === 'reviewed' && typeof input.effectivePlanSig === 'string' && input.effectivePlanSig.length > 0
+      verifyCostConfirmation(input.costConfirmation, useEffectiveMatch ? {
+        matchEffectivePlanSig: true,
+        effectivePlanSig: input.effectivePlanSig,
+        engines: prepared.costPlan.engines,
+        chars: prepared.costPlan.chars,
+        ...(Array.isArray(prepared.incrementalQuote?.byEngine) ? { byEngine: prepared.incrementalQuote.byEngine } : {}),
+        planSubject: options.planSubject ?? input.planSubject ?? null,
+        purpose: input.purpose ?? 'generate',
+      } : {
         costPlan: prepared.costPlan,
         planSubject: options.planSubject ?? input.planSubject ?? null,
         purpose: input.purpose ?? 'generate',
       })
+    }
+    // 两阶段与自动授权策略校验：禁止未确认的付费多角色章节静默开始 TTS
+    const isAutoConfirmPolicy = input.castReviewPolicy === 'auto_confirm'
+    if (isAutoConfirmPolicy) {
+      if (!input.costConfirmation?.snapshot?.scope?.options?.autoConfirmed) {
+        const err = new Error('CONFIRMATION_REQUIRED')
+        err.status = 409
+        throw err
+      }
+    }
+    const isReviewedPolicy = input.castReviewPolicy === 'reviewed'
+    const hasTrueSubRange = Boolean((input.only || input.ranges?.length || input.partIds?.length) && !coversWhole)
+    const isScopedOrUpdate = Boolean((input.retake && !isIndependentRedo) || input.voiceUpdateOnly || hasTrueSubRange)
+    const hasPaidEngine = (prepared.costPlan?.engines ?? []).some(e => e?.engine && e.engine !== 'edge')
+    if (input.purpose === 'generate' && (input.mode ?? rows[0]?.spec?.mode) === 'multi' && !isScopedOrUpdate) {
+      if (isReviewedPolicy) {
+        if (rows.some(r => r.spec.cast)) {
+          const err = new Error('CAST_REVIEW_REQUIRED')
+          err.status = 409
+          throw err
+        }
+        if (rows.length === 1) {
+          if (typeof input.reviewSig !== 'string' || !input.reviewSig) {
+            const err = new Error('CAST_REVIEW_REQUIRED')
+            err.status = 409
+            throw err
+          }
+          const currentReview = await buildCastReview({
+            library,
+            chapterId: rows[0].id,
+            engine: rows[0].spec.engine,
+            mode: 'multi',
+            redoSalt: frozenSalt,
+            ranges: normalizedInputRanges,
+            gatewayFor,
+            registry,
+            signal,
+          })
+          if (currentReview.required || currentReview.blocked) {
+            const err = new Error('CAST_REVIEW_REQUIRED')
+            err.status = 409
+            err.details = { latest: currentReview }
+            throw err
+          }
+          if (currentReview.reviewSig !== input.reviewSig) {
+            const err = new Error('CAST_REVIEW_STALE')
+            err.status = 409
+            err.details = { latest: currentReview }
+            throw err
+          }
+        }
+      } else if (!isAutoConfirmPolicy && hasPaidEngine) {
+        if (rows.some(r => r.spec.cast)) {
+          const err = new Error('CAST_REVIEW_REQUIRED')
+          err.status = 409
+          throw err
+        }
+        if (rows.length === 1) {
+          const currentReview = await buildCastReview({
+            library,
+            chapterId: rows[0].id,
+            engine: rows[0].spec.engine,
+            mode: 'multi',
+            redoSalt: frozenSalt,
+            ranges: normalizedInputRanges,
+            gatewayFor,
+            registry,
+            signal,
+          })
+          const isOfflineConfirmed = currentReview.blockedReason === 'CATALOG_UNVERIFIED'
+            && (currentReview.catalogOnlyBlocked === true || currentReview.allPersistedConfirmed === true)
+          if ((currentReview.required || currentReview.blocked) && !isOfflineConfirmed) {
+            const err = new Error('CAST_REVIEW_REQUIRED')
+            err.status = 409
+            err.details = { latest: currentReview }
+            throw err
+          }
+        }
+      }
     }
     const bases = new Map(input.bases.map(base => [base?.id, base]))
     for (const row of rows) {
@@ -2089,20 +3954,49 @@ export function createJobQueue({ library, editorial, llm, gatewayFor, errorCode,
     }
     const narrator = rows.some(row => row.spec?.engine === 'laivox') ? await narratorSnapshot(signal) : null
     const entries = await Promise.all(rows.map(async ({ id, rev, rolesRev, editorialResultJob, spec }) => {
-      // A retake keeps the saved script as it is: no AI cleaning or scripting.
-      const base = listen?.retake ? { ...spec, ...listen, clean: false, cast: false, reuse: true } : listen ? { ...spec, ...listen } : spec
+      // 单句重录保留原剧本并走旧 key 归档；整章独立新版重做使用新标识且不设 retake，确保完整收口。
+      const base = listen?.retake && !isIndependentRedo
+        ? { ...spec, ...listen, clean: false, cast: false, reuse: true }
+        : isIndependentRedo
+          ? { ...spec, ...(listen ? { ...listen, retake: false } : {}), clean: false, cast: false, reuse: false, redoSalt: frozenSalt }
+          : listen ? { ...spec, ...listen } : spec
       const frozen = freezeNarrator({
         ...(base.clean || base.cast ? { ...base, selection } : base),
+        ...(frozenSalt && !base.redoSalt ? { redoSalt: frozenSalt } : {}),
         ...(typeof input.presetId === 'string' && input.presetId.trim() ? { presetId: input.presetId.trim() } : {}),
         ...(input.candidateMode === true ? { candidateMode: true } : {}),
         ...(input.autoAdoptEditorial === true ? { autoAdoptEditorial: true } : {}),
         ...(input.unlockLockedLines === true ? { unlockLockedLines: true } : {}),
         ...(input.voiceUpdateOnly === true ? { voiceUpdateOnly: true } : {}),
+        ...(typeof input.castReviewPolicy === 'string' && input.castReviewPolicy ? { castReviewPolicy: input.castReviewPolicy } : {}),
+        ...(typeof input.reviewSig === 'string' && input.reviewSig ? { reviewSig: input.reviewSig } : {}),
+        ...(typeof input.effectivePlanSig === 'string' && input.effectivePlanSig ? { effectivePlanSig: input.effectivePlanSig } : {}),
+        ...(input.allowOverlap === false ? { allowOverlap: false } : {}),
+        ...(input.autoConfirmed === true ? { autoConfirmed: true } : {}),
+        ...(typeof input.parentBatchOperationId === 'string' && input.parentBatchOperationId ? { parentBatchOperationId: input.parentBatchOperationId } : {}),
       }, narrator)
       const readingKey = await readingKeyFor(id, frozen)
+      const isWholeGenerate = frozen?.purpose === 'generate'
+        && frozen?.retake !== true
+        && (!hasTrueSubRange || frozen?.voiceUpdateOnly === true)
+      let freshnessFields = null
+      if (isWholeGenerate) {
+        const mode = frozen?.mode === 'reading' ? 'reading' : 'multi'
+        const freshness = typeof library.chapterModeFreshness === 'function'
+          ? await library.chapterModeFreshness(id, mode).catch(() => null)
+          : null
+        const modeDirtyRev = Number.isSafeInteger(freshness?.dirty_rev) ? freshness.dirty_rev : 0
+        const frozenRolesRev = Number.isSafeInteger(rolesRev) ? rolesRev : null
+        freshnessFields = { modeDirtyRev, frozenRolesRev }
+      }
+      const nextSpec = {
+        ...frozen,
+        ...(readingKey ? { readingKey } : {}),
+        ...(freshnessFields ?? {}),
+      }
       return {
         id: randomUUID(), chapter: id, rev, rolesRev, editorialResultJob, session: options.session ?? null,
-        spec: readingKey ? { ...frozen, readingKey } : frozen,
+        spec: nextSpec,
       }
     }))
     signal?.throwIfAborted()
@@ -2468,7 +4362,7 @@ export function createJobQueue({ library, editorial, llm, gatewayFor, errorCode,
             catalog,
             'laivox',
             part.variant ?? scriptVariant(chapter.text),
-            { version: p.segmentVersion, rule: chapter.voiceRule, narratorDefault: job.spec?.laivoxNarratorDefault ?? null, manifests, lexiconRules, trimSilence: Boolean(settings?.audioDsp?.trimSilence) },
+            { version: p.segmentVersion, rule: chapter.voiceRule, narratorDefault: job.spec?.laivoxNarratorDefault ?? null, manifests, lexiconRules, trimSilence: Boolean(settings?.audioDsp?.trimSilence), redoSalt: job.spec?.redoSalt ?? null },
           )
           updatedParts += 1
           const next = { ...replanned, voiceRevision: item.revision }
@@ -2543,6 +4437,7 @@ export function createJobQueue({ library, editorial, llm, gatewayFor, errorCode,
     for (let attempt = 0; attempt < 3; attempt++) {
       const job = await library.job(id)
       if (!job) throw new Error('JOB_NOT_FOUND')
+      if (extra?.blockingJob) assertConfirmedJob(job, extra.blockingJob)
       if (job.state === target || (action === 'resume' && job.state === 'running')) return job
       if (action === 'resume' && job.spec?.purpose === 'generate') {
         await ensureJobGrant(job, 'resume', extra, signal)
@@ -2550,13 +4445,14 @@ export function createJobQueue({ library, editorial, llm, gatewayFor, errorCode,
       if (job.state === 'running' && action !== 'resume') {
         const active = flight ?? await claiming
         if (active?.job.id !== id) continue
+        if (extra?.blockingJob) assertConfirmedJob(active.job, extra.blockingJob)
         if (!active.committing && !active.controller.signal.aborted) {
           active.controller.abort(new Error(action === 'cancel' ? 'JOB_CANCELLED' : 'JOB_PAUSED'))
         }
         const { row, error } = await active.settled
         if (error) throw error
         // Cancel may follow a concurrent pause and can still apply to the paused row.
-        if (action === 'cancel' && row.state === 'paused') continue
+        if (action === 'cancel' && row.state === 'paused' && !hasUncertain(row)) continue
         return row
       }
       const allowed = (job.state === 'queued' && action !== 'resume')
@@ -2564,8 +4460,9 @@ export function createJobQueue({ library, editorial, llm, gatewayFor, errorCode,
         || (job.state === 'partial' && action !== 'pause')
       if (!allowed) throw new Error('JOB_STATE_CHANGED')
       try {
-        const row = await library.transition(id, job.state, target, priority)
+        const row = await library.transition(id, job.state, target, priority, extra?.blockingJob ? job : null)
         if (action === 'resume' && batchPriority === undefined) await prefer(row.priority)
+        else if (job.state === 'queued' && (action === 'cancel' || action === 'pause')) await reconcileYieldWait()
         return row
       } catch (error) {
         if (error.message !== 'JOB_STATE_CHANGED') throw error
@@ -2589,12 +4486,36 @@ export function createJobQueue({ library, editorial, llm, gatewayFor, errorCode,
     return states.length ? library.bulkIds({ book: scope?.book ?? undefined, chapter: scope?.chapter ?? undefined, states, ids }) : []
   }
 
-  async function bulk(mode, scope, confirmed) {
+  function assertConfirmedJob(job, snapshot) {
+    if (!job || job.id !== snapshot.id || job.chapter !== snapshot.chapter || job.rev !== snapshot.rev
+      || job.state !== snapshot.state || (job.spec?.purpose ?? 'generate') !== snapshot.purpose
+      || (job.spec?.mode ?? null) !== snapshot.mode || (job.spec?.engine ?? null) !== snapshot.engine
+      || (job.progress?.error || null) !== snapshot.error
+      || Boolean(job.progress?.laivoxPause) !== snapshot.laivoxPause
+      || hasUncertain(job) !== Boolean(snapshot.uncertain)
+      || (Object.hasOwn(snapshot, 'stage') && (job.progress?.stage ?? null) !== (snapshot.stage ?? null))
+      || (Object.hasOwn(snapshot, 'partsOpen') && Boolean(job.progress?.partsOpen) !== Boolean(snapshot.partsOpen))
+      || (Object.hasOwn(snapshot, 'aiDispatch') && Boolean(job.progress?.aiDispatch) !== Boolean(snapshot.aiDispatch))) throw new Error('JOB_STATE_CHANGED')
+  }
+
+  async function bulk(mode, scope, confirmed, blockingJobs) {
     if (confirmed !== undefined && (!Array.isArray(confirmed) || confirmed.length > 1000 ||
         confirmed.some(id => typeof id !== 'string' || !id) || new Set(confirmed).size !== confirmed.length)) {
       throw new Error('INVALID_INPUT')
     }
+    const guarded = blockingJobs !== undefined
+    if (guarded && (mode !== 'cancel' || !Array.isArray(confirmed) || !Array.isArray(blockingJobs)
+      || blockingJobs.length !== confirmed.length || blockingJobs.some((j, i) => j?.id !== confirmed[i]
+        || !['queued', 'running'].includes(j.state)))) throw new Error('INVALID_INPUT')
     const ids = await bulkTargets(mode, scope, confirmed)
+    const snapshots = guarded ? new Map(blockingJobs.map(j => [j.id, j])) : null
+    if (guarded) {
+      if (ids.length !== confirmed.length) throw new Error('JOB_STATE_CHANGED')
+      // Check the entire selection before stopping anything, then recheck at each transition.
+      for (const id of ids) assertConfirmedJob(await library.job(id), snapshots.get(id))
+      // Stopping a running job wakes the queue. Remove its confirmed waiting jobs first.
+      ids.sort((a, b) => Number(snapshots.get(a).state === 'running') - Number(snapshots.get(b).state === 'running'))
+    }
     let priority
     if (mode === 'resume' && ids.length) {
       const { used, limit } = await library.space()
@@ -2608,10 +4529,12 @@ export function createJobQueue({ library, editorial, llm, gatewayFor, errorCode,
     let resumed = false
     for (const id of ids) {
       try {
-        const row = await performAction(id, mode, undefined, priority)
+        const row = await performAction(id, mode, undefined, priority, { blockingJob: snapshots?.get(id) })
+        if (guarded && row.state !== 'cancelled') throw new Error('JOB_STATE_CHANGED')
         if (mode === 'resume' && row.state === 'queued' && row.priority === priority) resumed = true
         applied++
       } catch (error) {
+        if (guarded) throw error
         if (['JOB_STATE_CHANGED', 'JOB_NOT_FOUND'].includes(error.message)) { skipped++; continue }
         failed++
         const code = errorCode(error)
@@ -2644,18 +4567,21 @@ export function createJobQueue({ library, editorial, llm, gatewayFor, errorCode,
   return {
     kick,
     preferAndKick: prefer,
+    waitingOnAiFor,
+    cancelWaitingAi,
     prepare,
     enqueuePrepared,
+    enqueueReplacement,
     bulkTargets,
     cancelForBook,
     beginClear(target = {}) {
       if (target.book) clearBooks.add(target.book)
       if (target.chapter) clearChapters.add(target.chapter)
     },
-    endClear(target = {}) {
+    endClear(target = {}, { deferKick = false } = {}) {
       if (target.book) clearBooks.delete(target.book)
       if (target.chapter) clearChapters.delete(target.chapter)
-      kick()
+      if (!deferKick) kick()
     },
     async stopForClear(target = {}) {
       const ids = target.book
@@ -2680,7 +4606,17 @@ export function createJobQueue({ library, editorial, llm, gatewayFor, errorCode,
           return run()
         }
     },
+    bindScopeGuard(fn) {
+      guardScopeExport = typeof fn === 'function' ? fn : null
+    },
+    bindScopeBusyCheck(fn) {
+      isScopeBusyCheck = typeof fn === 'function' ? fn : () => false
+    },
+    bindMediaEvict(fn) {
+      mediaEvict = typeof fn === 'function' ? fn : null
+    },
     async enqueue(ids, input, signal) {
+      if (input?.replacement === true) return enqueueReplacement(ids, input, signal)
       if (input.mode !== undefined || input.operationId !== undefined) return enqueuePrepared(ids, input, signal)
       if (normalizeEditorialProvider(input?.editorialProvider) === EDITORIAL_PROVIDER_CLOUD) throw new Error('CONFIRMATION_REQUIRED')
       if (!Array.isArray(ids) || !ids.length || ids.length > 500) throw new Error('INVALID_INPUT')
@@ -2710,6 +4646,7 @@ export function createJobQueue({ library, editorial, llm, gatewayFor, errorCode,
       return enqueue(chapters, spec, null, priority, signal)
     },
     prepareChatCost,
+    prepareCandidateReview,
     async submitText(title, text, input, session, proposal, resolvedSelection) {
       assertTermsAccepted(await library.settings())
       const plan = await prepareChatCost(text, input, session, proposal?.id)

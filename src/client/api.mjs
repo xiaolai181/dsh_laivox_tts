@@ -95,3 +95,7 @@ export function explain(error) {
 const names = { queued: '排队中', running: '处理中', paused: '已暂停', partial: '部分完成', completed: '已完成', cancelled: '已取消',
   cleaning: 'AI 清洗', metadata: '角色建档', scripting: '角色与情绪标注', synthesizing: '合成音频' }
 export const statusLabel = job => t(job?.state === 'running' ? names[job.stage] ?? names.running : names[job?.state])
+
+export const fetchCastReview = (body, signal) => post('chapter/cast-review', body, false, signal)
+export const submitCastReview = (body, signal) => post('chapter/confirm-cast-review', body, false, signal)
+export const submitCastReviewAndStart = (body, signal) => post('chapter/confirm-and-start', body, false, signal)

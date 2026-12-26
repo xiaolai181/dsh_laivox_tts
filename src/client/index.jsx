@@ -15,7 +15,8 @@ import { OutcomeLine } from './chat/OutcomeLine.jsx'
 import { createSessionFeed } from './chat/sessionFeed.mjs'
 import { createProposalActions } from './chat/proposalActions.mjs'
 import { createChatPlayback } from './chat/playback.mjs'
-import { continueDecision } from './player/continuePlan.mjs'
+import { continueDecision, hasPendingNewVersionTarget } from './player/continuePlan.mjs'
+import { readListenPolicies } from './workbench/trackArbiter.mjs'
 import { isLastTurn } from './chat/dockModel.mjs'
 import { createSpeechPlayer } from './speech/speechPlayer.mjs'
 import { SpeakAction } from './chat/SpeakAction.jsx'
@@ -146,7 +147,9 @@ export function apply(ctx) {
       try { autoContinue = (await get('settings')).values?.autoContinue } catch {}
       const snap = player.getSnapshot()
       if (snap.chapter !== endedChapter || snap.job !== endedJob || !['ended', 'idle'].includes(snap.phase)) return
-      const decision = continueDecision({ panelActive: isPanelActive(), autoContinue, nextId, segments: snap.segments, open: snap.growing === true })
+      const listenPolicy = readListenPolicies().get(endedChapter) ?? null
+      const hasPendingNewVersion = hasPendingNewVersionTarget(memory?.listenTargets, endedChapter, endedJob, { onlySwitching: true, listenPolicy })
+      const decision = continueDecision({ panelActive: isPanelActive(), autoContinue, nextId, segments: snap.segments, open: snap.growing === true, hasPendingNewVersion })
       if (decision.action !== 'capsule') return
       try { await playback.listen(decision.chapter) }
       catch { capsule.show(deferText(() => t('下一章还没有音频'))) }
@@ -265,8 +268,9 @@ export function apply(ctx) {
     const session = sessionKey ?? sessionId
     useAnnouncedSpeech(session)
     const mode = useSyncExternalStore(dockPrefs.subscribe, dockPrefs.getSnapshot)
+    const capsuleMode = useSyncExternalStore(capsulePrefs.subscribe, capsulePrefs.getSnapshot)
     return <NovelDock key={session} session={session} player={player} feed={feed} actions={proposals} listen={playback.listen}
-      mode={mode} dismissals={dismissals}
+      mode={mode} capsuleMode={capsuleMode} dismissals={dismissals}
       open={openChapter} openWorkbench={openWorkbench} manage={openSnippets} preview={(id, owner) => navigate({ import: id, session: owner })}/>
   }
 

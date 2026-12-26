@@ -18,6 +18,8 @@ jobs:
           node-version: 24
       - name: Install and build
         run: npx --yes pnpm@10.34.9 install --frozen-lockfile
+      - name: Check static symbols
+        run: node scripts/check-symbols.mjs
       - name: Check build outputs
         run: |
           test -f lib/index.mjs

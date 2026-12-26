@@ -27,6 +27,7 @@ export function Overlay({ title, close, children, variant = 'drawer', dismissibl
     }
     position()
     dialog.showModal()
+    dialog.querySelector('[data-default-focus="true"]')?.focus()
     const observer = new ResizeObserver(position)
     if (workbench) observer.observe(workbench)
     window.addEventListener('resize', position)
@@ -56,6 +57,6 @@ export function Decision({ dialog, answer, theme, skin }) {
     <p>{displayText(dialog.text)}</p>
     <div className="lv-inline lv-dialog-actions">{dialog.choices.map(([value, label], index) =>
       <button type="button" key={index} className={index === 0 ? (dialog.destructive ? 'lv-destructive' : 'lv-primary') : ''}
-        autoFocus={value === null} onClick={() => answer(value)}>{displayText(label)}</button>)}</div>
+        autoFocus={value === null} data-default-focus={value === null ? 'true' : undefined} onClick={() => answer(value)}>{displayText(label)}</button>)}</div>
   </Overlay>
 }

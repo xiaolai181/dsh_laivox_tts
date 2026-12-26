@@ -12,7 +12,7 @@ import { speechParts } from './plan.mjs'
 export function planPrefix(prefix, final, { spec, roles, catalog, variant, version, rule, speakText, manifests = null, catalogs = null, lexiconRules = null, trimSilence = false }) {
   const shaped = speechParts(prefix, spec, { speakText, roles })
   const groups = final ? shaped.parts : shaped.parts.slice(0, -1)
-  return { parts: groups.length ? chooseVoices(groups, roles, catalog, spec.engine, variant, { version, rule, narratorDefault: spec.laivoxNarratorDefault ?? null, manifests, catalogs, lexiconRules, trimSilence }) : [], skipped: shaped.skipped }
+  return { parts: groups.length ? chooseVoices(groups, roles, catalog, spec.engine, variant, { version, rule, narratorDefault: spec.laivoxNarratorDefault ?? null, manifests, catalogs, lexiconRules, trimSilence, redoSalt: spec?.redoSalt ?? null }) : [], skipped: shaped.skipped }
 }
 
 // Every speakable segment of the finished chapter appears once, in order, across

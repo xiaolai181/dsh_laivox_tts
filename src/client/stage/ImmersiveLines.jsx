@@ -33,7 +33,7 @@ function resolveLineRoleName(chapter, roleId) {
   return chapter?.roles?.find?.(role => role.id === roleId)?.name ?? t('历史角色')
 }
 
-export function ImmersiveLines({ chapter, player, engines = [], listenFrom, seekPlayback, onRetryPart, notify, reviewMarks, onToggleMark, openLineInStudio, auditionOperationId = null, onExitAudition = null }) {
+export function ImmersiveLines({ chapter, player, engines = [], listenFrom, seekPlayback, onRetryPart, notify, reviewMarks, onToggleMark, openLineInStudio, onOpenRoleVoice = null, auditionOperationId = null, onExitAudition = null }) {
   const s = useSyncExternalStore(player.subscribe, player.getSnapshot)
   const here = s.chapter === chapter.id
   const segments = here ? s.segments : chapter.media
@@ -46,9 +46,7 @@ export function ImmersiveLines({ chapter, player, engines = [], listenFrom, seek
   const ratio = currentText.length ? position.read / currentText.length : 0
   const from = Math.max(0, current - 2)
   const isMultiCast = chapter?.playbackJob?.mode === 'multi' || segments.some(item => item?.roleId && item.roleId !== 'narrator')
-  const isStaleTrack = Boolean(here ? s.stale : chapter?.playbackStale)
   const isAuditioning = Boolean(auditionOperationId && here && s.job === auditionOperationId)
-  const opActive = chapter?.operation && ['queued', 'running'].includes(chapter.operation.state) ? chapter.operation : null
   const onLineClick = start => (seekPlayback ? seekPlayback(start) : listenFrom?.(start))
   const currentRef = useRef(null)
   const lastFocusRef = useRef({ chapterId: null, n: null })
@@ -87,15 +85,9 @@ export function ImmersiveLines({ chapter, player, engines = [], listenFrom, seek
   }, [current, chapter?.id])
 
   return <div className="lv-immersive" aria-label={t("沉浸收听")} data-timing={marks?.length ? 'word' : 'estimate'}>
-    {(isAuditioning || isStaleTrack) && <div className="lv-track-status-bar" role="status">
-      {isAuditioning ? <>
-        <span>{t('正在试听新版片段')}</span>
-        {onExitAudition && <button type="button" className="lv-link" onClick={() => onExitAudition()}>{t('返回完整旧版音轨')}</button>}
-      </> : <>
-        <span>{opActive?.synthesis?.total > 0
-          ? t('正在收听旧版音轨 · 新版制作中 {done} / {total}', { done: opActive.synthesis.done ?? 0, total: opActive.synthesis.total })
-          : t('正在收听旧版音轨')}</span>
-      </>}
+    {isAuditioning && <div className="lv-track-status-bar" role="status">
+      <span>{t('正在试听新版片段')}</span>
+      {onExitAudition && <button type="button" className="lv-link" onClick={() => onExitAudition()}>{t('返回完整旧版音轨')}</button>}
     </div>}
     {segments.slice(from, current + 3).map((line, index) => {
     const n = from + index
@@ -122,9 +114,11 @@ export function ImmersiveLines({ chapter, player, engines = [], listenFrom, seek
     return <div ref={selected ? currentRef : undefined} key={line.id ?? n} className={selected ? 'lv-current-line' : 'lv-context-line'} data-dialogue={isDialogue} data-distance={!selected ? distance : undefined} data-playing={playingHere || undefined} data-review-marked={marked || undefined} style={{ '--lv-role-color': roleColor(line.roleId) }}>
       {selected && <div className="lv-speaking">
         <span className="lv-speaking-who">
-          {isDialogue
-            ? <span className="lv-speaking-badge"><i className="lv-role-dot"/><strong>{role}</strong></span>
-            : <><i className="lv-role-dot"/><strong>{role}</strong></>}
+          {onOpenRoleVoice
+            ? <button type="button" className="lv-speaking-badge lv-speaking-badge-btn" title={t('更换 {name} 音色', { name: role })} onClick={() => onOpenRoleVoice(line.roleId)}><i className="lv-role-dot"/><strong>{role}</strong></button>
+            : isDialogue
+              ? <span className="lv-speaking-badge"><i className="lv-role-dot"/><strong>{role}</strong></span>
+              : <><i className="lv-role-dot"/><strong>{role}</strong></>}
           {playingHere && <span className="lv-mini-wave" aria-hidden="true"><i/><i/><i/><i/></span>}
           {!isDirectedNeutral(line) && <span>· {line.intensity === 2 ? t('强烈 · ') : ''}{t(emotions[line.emotion] ?? '平静')}</span>}
           {line.instruct && <span>· {deliveryLabel(line.instruct)}</span>}

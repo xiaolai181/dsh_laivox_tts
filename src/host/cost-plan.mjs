@@ -113,6 +113,17 @@ export function verifyCostConfirmation(confirmation, expected = {}) {
   // The signature is not authorization for an arbitrary subsequent request.
   // Estimates may be refreshed independently; the actual authorized scope and
   // engine identities must be identical to the preview.
+  if (expected.matchEffectivePlanSig === true && expected.effectivePlanSig) {
+    if (
+      snapshot.scope?.effectivePlanSig !== expected.effectivePlanSig ||
+      (expected.engines && canonicalPlan(snapshot.engines) !== canonicalPlan(expected.engines)) ||
+      (Number.isSafeInteger(expected.chars) && snapshot.chars !== expected.chars) ||
+      (expected.byEngine && canonicalPlan(snapshot.scope?.byEngine ?? null) !== canonicalPlan(expected.byEngine))
+    ) throw new Error('MODEL_PLAN_STALE')
+    if ((expected.planSubject ?? null) !== (snapshot.planSubject ?? null)) throw new Error('MODEL_PLAN_STALE')
+    if (expected.purpose && snapshot.purpose !== expected.purpose) throw new Error('MODEL_PLAN_STALE')
+    return snapshot
+  }
   if (expected.costPlan && (
     snapshot.operationId !== expected.costPlan.operationId ||
     snapshot.scopeSubject !== expected.costPlan.scopeSubject ||

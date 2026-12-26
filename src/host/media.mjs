@@ -557,21 +557,24 @@ export function registerMediaRoutes(route, library, encodePcm = sharedEncodePcm,
   const inflightSegments = new Map()
   let segmentCacheBytes = 0
 
-  function evictChapter(chapterId) {
+  function evictChapter(chapterId, options = null) {
     if (!chapterId) {
       segmentCache.clear()
       segmentCacheBytes = 0
       return
     }
+    const keySet = Array.isArray(options?.keys) ? new Set(options.keys.filter(k => typeof k === 'string' && k)) : null
+    const beforeAt = Number.isFinite(options?.beforeAt) ? options.beforeAt : null
     for (const [cacheKey, entry] of segmentCache) {
-      if (entry.chapter === chapterId) {
-        segmentCache.delete(cacheKey)
-        segmentCacheBytes -= entry.bytes
-      }
+      if (entry.chapter !== chapterId) continue
+      if (keySet && (!entry.key || !keySet.has(entry.key))) continue
+      if (beforeAt !== null && Number.isFinite(entry.cachedAt) && entry.cachedAt > beforeAt) continue
+      segmentCache.delete(cacheKey)
+      segmentCacheBytes -= entry.bytes
     }
   }
 
-  function touchSegmentCache(cacheKey, chapter, wavBuf) {
+  function touchSegmentCache(cacheKey, chapter, wavBuf, key = null) {
     const size = wavBuf.byteLength
     if (size > MAX_SEGMENT_CACHE_BYTES) return
     if (segmentCache.has(cacheKey)) {
@@ -585,7 +588,7 @@ export function registerMediaRoutes(route, library, encodePcm = sharedEncodePcm,
       segmentCache.delete(oldestKey)
       segmentCacheBytes -= oldest.bytes
     }
-    segmentCache.set(cacheKey, { chapter, wav: wavBuf, bytes: size })
+    segmentCache.set(cacheKey, { chapter, key, wav: wavBuf, bytes: size, cachedAt: Date.now() })
     segmentCacheBytes += size
   }
 
@@ -615,7 +618,7 @@ export function registerMediaRoutes(route, library, encodePcm = sharedEncodePcm,
     if (existing) return existing
     const promise = (async () => {
       const wav = await renderNormalizedWav(row, loudnessTarget, signal, { lane: 'playback' })
-      touchSegmentCache(cacheKey, chapterId, wav)
+      touchSegmentCache(cacheKey, chapterId, wav, key)
       return wav
     })()
     inflightSegments.set(cacheKey, promise)
@@ -1391,9 +1394,22 @@ export function registerMediaRoutes(route, library, encodePcm = sharedEncodePcm,
       await jobsApi?.stopForClear?.(scope)
       const release = occupy({ ...scope, clear: true })
       try {
-        const res = await library.clearAudio(target)
-        evictChapter(target.chapter ?? null)
-        return res
+        let res
+        try {
+          res = await library.clearAudio(target)
+        } catch (error) {
+          if (error?.message === 'PLAYBACK_CONFLICT' && !target?.expectedPlaybackRevByChapter) {
+            res = await library.clearAudio({ chapter: target.chapter, book: target.book })
+          } else {
+            throw error
+          }
+        }
+        const clearedChapterIds = Array.isArray(res?.clearedChapterIds)
+          ? res.clearedChapterIds
+          : (target.chapter ? [target.chapter] : [])
+        if (target.chapter) evictChapter(target.chapter)
+        else for (const cid of clearedChapterIds) evictChapter(cid)
+        return { ...(res && typeof res === 'object' ? res : { ok: true }), clearedChapterIds }
       }
       finally { release() }
     } finally {
@@ -1401,8 +1417,21 @@ export function registerMediaRoutes(route, library, encodePcm = sharedEncodePcm,
     }
   },
   evictChapter,
+  isScopeBusy(scope = {}) {
+    if (!scope?.book) return false
+    for (const other of active) {
+      if (other.book !== scope.book) continue
+      if (!other.chapter || !scope.chapter || other.chapter === scope.chapter) return true
+    }
+    return false
+  },
   // Books being exported or cleared right now; stale-audio cleanup leaves them alone.
   busyBooks: () => [...new Set([...active].map(scope => scope.book).filter(Boolean))],
+  async guardScope(scope, fn, errorCode = 'BOOK_EXPORTING') {
+    const release = occupy({ ...scope, clear: true }, errorCode)
+    try { return await fn() }
+    finally { release() }
+  },
   async guardBook(book, fn) {
     const release = occupy({ book, clear: true }, 'BOOK_EXPORTING')
     try { return await fn() }

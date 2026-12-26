@@ -34,18 +34,24 @@ function Paragraph({ line, span }) {
   </>
 }
 
-export function ProseView({ chapter, player, notify, onSeek, jumpAnchor, notes, openNotes, reviewMarks, onToggleMark, openLineInStudio }) {
-  const preferredTab = chapter?.editorial?.cleaned || chapter?.editorial?.removed?.length ? 'cleaned' : 'reader'
-  const [tab, setTab] = useState(preferredTab)
-  const [follow, setFollow] = useState(true)
-  const [page, setPage] = useState(0)
+export function ProseView({ chapter, player, notify, onSeek, jumpAnchor, notes, openNotes, reviewMarks, onToggleMark, openLineInStudio, openCasting = null, viewContext = null, onSaveViewContext = null }) {
+  const hasCleanSeed = Boolean(chapter?.cleanPreview || chapter?.editorial?.cleaned || chapter?.editorial?.removed?.length)
+  const preferredTab = hasCleanSeed ? 'cleaned' : 'reader'
+  const validSaved = viewContext && viewContext.proseRev === chapter?.rev
+  const [tab, setTab] = useState(() => (validSaved && (viewContext.proseTab === 'reader' || (viewContext.proseTab === 'cleaned' && hasCleanSeed))) ? viewContext.proseTab : preferredTab)
+  const [follow, setFollow] = useState(() => (validSaved && typeof viewContext.proseFollow === 'boolean') ? viewContext.proseFollow : true)
+  const [page, setPage] = useState(() => (validSaved && Number.isSafeInteger(viewContext.prosePage) && viewContext.prosePage >= 0) ? viewContext.prosePage : 0)
   const [seenChapter, setSeenChapter] = useState(chapter?.id ?? '')
   if ((chapter?.id ?? '') !== seenChapter) {
     setSeenChapter(chapter?.id ?? '')
-    setTab(preferredTab)
-    setFollow(true)
-    setPage(0)
+    setTab((validSaved && (viewContext.proseTab === 'reader' || (viewContext.proseTab === 'cleaned' && hasCleanSeed))) ? viewContext.proseTab : preferredTab)
+    setFollow((validSaved && typeof viewContext.proseFollow === 'boolean') ? viewContext.proseFollow : true)
+    setPage((validSaved && Number.isSafeInteger(viewContext.prosePage) && viewContext.prosePage >= 0) ? viewContext.prosePage : 0)
   }
+  useEffect(() => {
+    if (!chapter?.id || !onSaveViewContext) return
+    onSaveViewContext({ proseTab: tab, proseFollow: follow, prosePage: page, proseRev: chapter.rev })
+  }, [chapter?.id, chapter?.rev, tab, follow, page])
   const linesRef = useRef(null)
   const prevFollowChapterRef = useRef(null)
   const playing = useSyncExternalStore(player.subscribe, player.getSnapshot)

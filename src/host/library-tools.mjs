@@ -32,49 +32,6 @@ export const PROMPT_SECTION = { name: 'laivox:library-tools', order: 5100, inter
 const sessionOf = agent => agent?.session?.id
 const sessionImports = new Map()
 const sessionNoteWrites = new Map()
-const sessionBooks = new Map()
-const sessionNotes = new Map()
-const sessionSpoilers = new Map()
-function grantSet(store, session, book) {
-  if (typeof session !== 'string' || !session || typeof book !== 'string' || !book) throw new Error('INVALID_INPUT')
-  const set = store.get(session) ?? new Set()
-  set.add(book)
-  store.set(session, set)
-}
-function revokeSet(store, session, book) {
-  store.get(session)?.delete(book)
-}
-export function grantSessionBook(session, book) {
-  grantSet(sessionBooks, session, book)
-  return { session, book, granted: true }
-}
-export function revokeSessionBook(session, book) {
-  revokeSet(sessionBooks, session, book)
-  revokeSet(sessionNotes, session, book)
-  revokeSet(sessionSpoilers, session, book)
-  return { session, book, granted: false }
-}
-export function grantSessionNotes(session, book) {
-  grantSet(sessionBooks, session, book)
-  grantSet(sessionNotes, session, book)
-  return { session, book, notes: true }
-}
-export function grantSessionSpoilers(session, book) {
-  grantSet(sessionBooks, session, book)
-  grantSet(sessionSpoilers, session, book)
-  return { session, book, spoilers: true }
-}
-function assertSessionBook(session, book) {
-  if (!book) throw new Error('BOOK_SCOPE_REQUIRED')
-  if (!sessionBooks.get(session || '')?.has(book)) throw new Error('BOOK_SCOPE_REQUIRED')
-}
-function assertSessionNotes(session, book) {
-  assertSessionBook(session, book)
-  if (!sessionNotes.get(session || '')?.has(book)) throw new Error('NOTES_SCOPE_REQUIRED')
-}
-function spoilerAllowed(session, book) {
-  return Boolean(book && sessionSpoilers.get(session || '')?.has(book))
-}
 const SESSION_IMPORTS = 10
 const SESSION_NOTES = 30
 const SESSION_WINDOW = 60 * 60 * 1000
@@ -424,13 +381,11 @@ export function createLibraryTools({ library, jobs, imports, services = {}, regi
         if (!recent) throw new Error('BOOK_NOT_FOUND')
         book = recent.id
       }
-      const session = sessionOf(agent)
-      assertSessionBook(session, book)
       return library.chapterReadingContext({
         book,
         mode: args?.mode === 'chapter' ? 'chapter' : 'recent',
         chapter: typeof args?.chapter === 'string' ? args.chapter : undefined,
-        allowSpoilers: spoilerAllowed(session, book),
+        allowSpoilers: false,
         limit: Number.isSafeInteger(args?.limit) ? args.limit : 3000,
       })
     },
@@ -485,14 +440,12 @@ export function createLibraryTools({ library, jobs, imports, services = {}, regi
         if (!recent) throw new Error('BOOK_NOT_FOUND')
         book = recent.id
       }
-      const session = sessionOf(agent)
-      assertSessionBook(session, book)
       return library.searchBookContent({
         book,
         query,
         roleName,
         limit: Number.isSafeInteger(args?.limit) ? args.limit : 40,
-        allowSpoilers: spoilerAllowed(session, book),
+        allowSpoilers: false,
       })
     },
   }
@@ -536,7 +489,6 @@ export function createLibraryTools({ library, jobs, imports, services = {}, regi
         if (!recent) throw new Error('BOOK_NOT_FOUND')
         book = recent.id
       }
-      assertSessionBook(sessionOf(agent), book)
       return library.locateChapterPosition({
         book,
         chapter: typeof args?.chapter === 'string' ? args.chapter : undefined,
@@ -578,7 +530,6 @@ export function createLibraryTools({ library, jobs, imports, services = {}, regi
         if (!recent) throw new Error('BOOK_NOT_FOUND')
         bookId = recent.id
       }
-      assertSessionNotes(sessionOf(agent), bookId)
       return library.listNotes({
         book: bookId,
         q: typeof args?.q === 'string' ? args.q : undefined,
@@ -621,11 +572,10 @@ export function createLibraryTools({ library, jobs, imports, services = {}, regi
         if (!recent) throw new Error('BOOK_NOT_FOUND')
         bookId = recent.id
       }
-      assertSessionNotes(session, bookId)
       noteSessionAddNote(session)
       let chapterId = typeof args?.chapter === 'string' && args.chapter.trim() ? args.chapter.trim() : undefined
       if (!chapterId) {
-        const ctx = await library.chapterReadingContext({ book: bookId, allowSpoilers: spoilerAllowed(session, bookId), limit: 200 })
+        const ctx = await library.chapterReadingContext({ book: bookId, allowSpoilers: false, limit: 200 })
         chapterId = ctx.chapter
       }
       if ((await library.proposals(session)).length >= 10) throw new Error('PROPOSAL_LIMIT')
@@ -656,17 +606,14 @@ export function createLibraryTools({ library, jobs, imports, services = {}, regi
     },
     async execute(args, { agent, signal }) {
       signal.throwIfAborted()
-      const session = sessionOf(agent)
-      if (typeof args?.book === 'string' && args.book.trim()) assertSessionBook(session, args.book.trim())
       let chapterId = typeof args?.chapter === 'string' && args.chapter.trim() ? args.chapter.trim() : undefined
       if (!chapterId) {
-        const ctx = await library.chapterReadingContext?.({ book: args?.book, allowSpoilers: spoilerAllowed(session, args?.book), limit: 120 })
+        const ctx = await library.chapterReadingContext?.({ book: args?.book, allowSpoilers: false, limit: 120 })
         chapterId = ctx?.chapter
       }
       if (!chapterId) throw new Error('CHAPTER_NOT_FOUND')
       const detail = await library.chapterDetail(chapterId)
       if (!detail) throw new Error('CHAPTER_NOT_FOUND')
-      assertSessionBook(session, detail.book)
       const roles = detail.roles ?? await library.roles(detail.book)
       const roleMap = new Map((roles ?? []).map(r => [r.id, r]))
       const settings = (await library.settings?.())?.values ?? null
@@ -780,7 +727,6 @@ export function createLibraryTools({ library, jobs, imports, services = {}, regi
       }
       const detail = await library.chapterDetail(args.chapter)
       if (!detail) throw new Error('CHAPTER_NOT_FOUND')
-      assertSessionBook(session, detail.book)
       if (args.expectedRev !== detail.rev) throw new Error('VERSION_CONFLICT')
 
       const roles = detail.roles ?? await library.roles(detail.book)
@@ -860,7 +806,6 @@ export function createLibraryTools({ library, jobs, imports, services = {}, regi
     async execute(args, { agent, signal }) {
       signal.throwIfAborted()
       const book = await shelf(args?.book)
-      assertSessionBook(sessionOf(agent), book.id)
       const roles = await library.roles(book.id)
       const roleCounts = new Map()
       if (typeof args?.chapter === 'string' && args.chapter.trim()) {

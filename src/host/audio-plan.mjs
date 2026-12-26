@@ -18,8 +18,12 @@ export function buildPublicAudioDiff(diffInput) {
     accepted: diff.accepted,
     needsRegen: diff.needsRegen,
     planSig: diff.planSig,
+    partsSig: diff.partsSig,
     impactSig: diff.impactSig,
     playableJobId: diff.playableJobId,
+    hasCompleteBaseline: diff.hasCompleteBaseline,
+    baselineJobId: diff.baselineJobId,
+    keysMatchPlayable: diff.keysMatchPlayable,
     matchesPlayable: diff.matchesPlayable,
   }
 }

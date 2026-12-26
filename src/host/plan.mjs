@@ -2,6 +2,7 @@ import { groupSpeech } from '../domain/segment.mjs'
 import { isCustomEngineId } from '../domain/engine-caps.mjs'
 import { applySpokenParts } from '../domain/spoken-text.mjs'
 import { speakableParts } from '../domain/voice-assignment.mjs'
+import { projectVoiceRoles, readAutoBinding } from '../domain/book-voice-config.mjs'
 import { edgeVoices } from './edge.mjs'
 import { chooseVoices } from './editorial.mjs'
 
@@ -17,22 +18,29 @@ export function chapterRolesInScope(roles, chapter) {
   return list
 }
 
-export function effectiveEnginesForChapter(roles, mainEngine, mode, { hasUncast = false } = {}) {
-  const list = Array.isArray(roles) ? roles : []
+export function effectiveEnginesForChapter(roles, mainEngine, mode, { hasUncast = false, readingVoices = null } = {}) {
+  const effectiveRoles = mode === 'reading' && readingVoices != null
+    ? projectVoiceRoles({ mode, roles, readingVoices })
+    : (Array.isArray(roles) ? roles : [])
+  const list = Array.isArray(effectiveRoles) ? effectiveRoles : []
   if (mode === 'reading') {
     const narratorRole = list.find(r => r?.id === 'narrator')
+    const bound = readAutoBinding(narratorRole?.voices, mainEngine)
     const eff = narratorRole?.voices?.override?.engine
       || (mainEngine && typeof narratorRole?.voices?.[mainEngine] === 'string' && narratorRole.voices[mainEngine].trim() ? mainEngine : null)
+      || bound?.engine
       || mainEngine
     return new Set([eff].filter(Boolean))
   }
   const engines = new Set()
   const narratorRole = list.find(r => r?.id === 'narrator')
-  const navEng = narratorRole?.voices?.override?.engine || mainEngine
+  const navBound = readAutoBinding(narratorRole?.voices, mainEngine)
+  const navEng = narratorRole?.voices?.override?.engine || navBound?.engine || mainEngine
   if (navEng) engines.add(navEng)
   for (const role of list) {
     if (!role || role.id === 'narrator') continue
-    const eng = role.voices?.override?.engine || mainEngine
+    const bound = readAutoBinding(role.voices, mainEngine)
+    const eng = role.voices?.override?.engine || bound?.engine || mainEngine
     if (eng) engines.add(eng)
   }
   if (hasUncast && mainEngine) engines.add(mainEngine)
@@ -47,6 +55,7 @@ export async function resolveMixedCatalogs({
   engine,
   mode,
   roles,
+  readingVoices = null,
   chapter = null,
   prepared = null,
   settings = null,
@@ -66,9 +75,13 @@ export async function resolveMixedCatalogs({
     ? { ...(chapter ?? {}), editorial: { ...(chapter?.editorial ?? {}), lines: prepared } }
     : chapter
   const scopedRoles = chapterRolesInScope(roles, scopedChapter)
-  const used = effectiveEnginesForChapter(scopedRoles, engine, mode, { hasUncast })
+  const effectiveReadingVoices = readingVoices ?? scopedChapter?.readingVoices ?? null
+  const used = effectiveEnginesForChapter(scopedRoles, engine, mode, { hasUncast, readingVoices: effectiveReadingVoices })
   const catalogs = {}
   let freshnessStatus = 'verified'
+  let laivoxSession = gateway
+    ? { account: gateway.account ?? null, credentialFingerprint: gateway.credentialFingerprint ?? null }
+    : null
 
   if (engine !== 'edge' && used.has('edge')) {
     catalogs.edge = edgeVoices
@@ -79,13 +92,20 @@ export async function resolveMixedCatalogs({
       catalogs.laivox = fallbackLaivoxCatalog
     } else if (catalogsCache?.has?.('laivox')) {
       catalogs.laivox = catalogsCache.get('laivox')
+      const cachedSession = catalogsCache.get('laivox:session')
+      if (cachedSession && !laivoxSession) laivoxSession = cachedSession
     } else if (typeof loadLaivoxCatalog === 'function') {
       try {
         const session = gateway ?? (typeof gatewayFor === 'function' ? await gatewayFor(undefined, signal) : null)
         if (session) {
+          laivoxSession = {
+            account: session.account ?? null,
+            credentialFingerprint: session.credentialFingerprint ?? null,
+          }
           const cat = await loadLaivoxCatalog(session, signal, { refresh })
           catalogs.laivox = cat
           catalogsCache?.set?.('laivox', cat)
+          catalogsCache?.set?.('laivox:session', laivoxSession)
         } else if (fallbackLaivoxCatalog) {
           catalogs.laivox = fallbackLaivoxCatalog
         } else {
@@ -123,7 +143,7 @@ export async function resolveMixedCatalogs({
 
   const hasExtraCatalogs = Object.keys(catalogs).length > 0
   if (hasExtraCatalogs) catalogs[engine] = primaryCatalog
-  return { catalogs: hasExtraCatalogs ? catalogs : null, freshnessStatus, usedEngines: used }
+  return { catalogs: hasExtraCatalogs ? catalogs : null, freshnessStatus, usedEngines: used, laivoxSession }
 }
 
 // The same post-process execute applies once prepare has returned segments.
@@ -149,9 +169,12 @@ export function planComplete(progress) {
 }
 
 export function toSynthesisParts(prepared, spec, version, roles, catalog, variant, rule, options = {}) {
-  const shaped = speechParts(prepared, spec, { ...options, roles: options.roles ?? roles })
+  const effectiveRoles = spec?.mode === 'reading' && options?.readingVoices != null
+    ? projectVoiceRoles({ mode: 'reading', roles, readingVoices: options.readingVoices })
+    : roles
+  const shaped = speechParts(prepared, spec, { ...options, roles: options.roles ?? effectiveRoles })
   if (!shaped.parts.length) throw new Error('CHAPTER_EMPTY')
-  return { skipped: shaped.skipped, parts: chooseVoices(shaped.parts, roles, catalog, spec.engine, variant, {
+  return { skipped: shaped.skipped, parts: chooseVoices(shaped.parts, effectiveRoles, catalog, spec.engine, variant, {
     version,
     rule,
     narratorDefault: spec.laivoxNarratorDefault ?? null,
@@ -160,6 +183,7 @@ export function toSynthesisParts(prepared, spec, version, roles, catalog, varian
     catalogs: options.catalogs ?? null,
     lexiconRules: options.lexiconRules ?? null,
     trimSilence: Boolean(options.trimSilence),
+    redoSalt: options.redoSalt ?? spec?.redoSalt ?? null,
   }) }
 }
 

@@ -1,4 +1,5 @@
 import { isCustomEngineId } from './engine-caps.mjs'
+import { NON_ENGINE_VOICE_KEYS, projectVoiceRoles, readAutoBinding } from './book-voice-config.mjs'
 
 export const REMOVED_ENGINE_LABEL = '已删除的第三方平台'
 
@@ -82,23 +83,38 @@ export function resolveRoleVoice(role, defaultEngine, autoVoiceMap, opts = {}) {
   const ov = role?.voices?.override
   const hasOverride = Boolean(ov && typeof ov.engine === 'string' && ov.engine && typeof ov.voiceId === 'string' && ov.voiceId.trim())
   const legacyVoice = !hasOverride && defaultEngine && typeof role?.voices?.[defaultEngine] === 'string'
+    && !NON_ENGINE_VOICE_KEYS.has(defaultEngine)
     ? role.voices[defaultEngine].trim()
     : ''
+  const autoBound = !hasOverride && !legacyVoice ? readAutoBinding(role?.voices, defaultEngine) : null
 
   let mode = 'auto'
   let source = 'auto'
+  let bindingSource = 'suggested'
+  let confirmed = false
   let engine = defaultEngine || 'edge'
   let voiceId = ''
   if (hasOverride) {
     mode = 'pinned'
     source = 'override'
+    bindingSource = 'override'
+    confirmed = true
     engine = ov.engine
     voiceId = ov.voiceId.trim()
   } else if (legacyVoice) {
     mode = 'pinned'
     source = 'legacy'
+    bindingSource = 'legacy'
+    confirmed = true
     engine = defaultEngine
     voiceId = legacyVoice
+  } else if (autoBound) {
+    mode = 'auto'
+    source = 'auto'
+    bindingSource = autoBound.source === 'history' ? 'history' : 'auto_confirmed'
+    confirmed = true
+    engine = autoBound.engine || defaultEngine || 'edge'
+    voiceId = autoBound.voiceId
   } else {
     voiceId = autoVoiceMap?.get?.(role?.id) ?? ''
   }
@@ -114,6 +130,9 @@ export function resolveRoleVoice(role, defaultEngine, autoVoiceMap, opts = {}) {
   if (!knownEngine) {
     usable = false
     reason = 'engine_removed'
+  } else if (engine === 'edge' && voiceId && typeof opts?.expectedPrefix === 'string' && opts.expectedPrefix && !voiceId.startsWith(opts.expectedPrefix)) {
+    usable = false
+    reason = 'language_mismatch'
   } else if (voiceId && Array.isArray(catalog) && !isCustomEngineId(engine)) {
     if (!matchedVoice || matchedVoice.usable === false) {
       usable = false
@@ -127,6 +146,8 @@ export function resolveRoleVoice(role, defaultEngine, autoVoiceMap, opts = {}) {
   return {
     mode,
     source,
+    bindingSource,
+    confirmed,
     engine,
     engineLabel,
     voiceId,
@@ -134,6 +155,38 @@ export function resolveRoleVoice(role, defaultEngine, autoVoiceMap, opts = {}) {
     usable,
     ...(reason ? { reason } : {}),
   }
+}
+
+/**
+ * 解析章节在指定模式下真正生效的平台集合（去重）。
+ * 单人朗读经 projectVoiceRoles 投影 readingVoices，与多角色旁白物理隔离。
+ */
+export function resolveChapterEffectiveEngines({
+  chapter = null,
+  mode = 'reading',
+  defaultEngine = 'edge',
+  engines = [],
+  recast = false,
+} = {}) {
+  const fallback = typeof defaultEngine === 'string' && defaultEngine ? defaultEngine : 'edge'
+  if (mode === 'reading') {
+    const narrator = projectVoiceRoles({ mode: 'reading', readingVoices: chapter?.readingVoices ?? null })[0]
+    const eng = resolveRoleVoice(narrator, fallback, null, { engines }).engine
+    return eng ? [eng] : [fallback]
+  }
+  const lines = Array.isArray(chapter?.editorial?.lines) ? chapter.editorial.lines : null
+  if (!recast && chapter?.editorial?.version === 3 && lines && lines.length > 0) {
+    const roles = Array.isArray(chapter?.roles) ? chapter.roles : []
+    const used = new Set(['narrator', ...lines.map(l => l?.roleId).filter(Boolean)])
+    const out = []
+    for (const id of used) {
+      const role = roles.find(item => item?.id === id) ?? { id, voices: {} }
+      const eng = resolveRoleVoice(role, fallback, null, { engines }).engine || fallback
+      if (!out.includes(eng)) out.push(eng)
+    }
+    return out.length ? out : [fallback]
+  }
+  return [fallback]
 }
 
 /**

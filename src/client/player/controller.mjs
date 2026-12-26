@@ -47,7 +47,7 @@ export function createPlayerController({
   let active = audio ?? new Audio()
   let standby = useSingleBlob ? null : (spare !== undefined ? spare : (audio ? null : new Audio()))
   const elements = [active, standby].filter(Boolean)
-  let state = { chapter: null, title: '', bookTitle: '', job: null, nextId: null, segments: [], roleNames: {}, n: 0, offset: 0, rate: 1, volume: storedVolume(storage), phase: 'idle', sleep: null, swapped: '', pendingSwap: false, autoResuming: false, partialJob: false, skippedParts: 0, blockedPart: null }
+  let state = { chapter: null, book: null, title: '', bookTitle: '', job: null, nextId: null, segments: [], roleNames: {}, n: 0, offset: 0, rate: 1, volume: storedVolume(storage), phase: 'idle', sleep: null, swapped: '', pendingSwap: false, autoResuming: false, partialJob: false, skippedParts: 0, blockedPart: null, autoplayBlocked: false }
   const rolesRecord = (roles, fallback) => Array.isArray(roles)
     ? Object.fromEntries(roles.filter(r => r?.id).map(r => [r.id, r.name ?? '']))
     : (fallback ?? {})
@@ -74,7 +74,9 @@ export function createPlayerController({
   let sleepTimer = null
   let fadeTimer = null
   let loopRange = null
+  let switchBarrierSeq = 0
   const saves = new Map()
+  const switchTickets = new Map()
   const listeners = new Set()
   const endedListeners = new Set()
 
@@ -114,11 +116,12 @@ export function createPlayerController({
   // A failed bookmark stays retryable until it is saved: a later routine position
   // save must not clear it (it only supersedes a failed routine save).
   function drain(record) {
-    if (record.running || !record.queue.length || record.conflict) return
+    if (record.disposed || record.running || !record.queue.length || record.conflict) return
     const item = record.queue.shift()
     record.running = true
     function done(result, error) {
       record.running = false
+      if (record.disposed) return
       if (error) {
         if (!record.failed?.bookmark || item.bookmark) record.failed = item
         if (error.message === 'PLAYBACK_CONFLICT') {
@@ -147,9 +150,15 @@ export function createPlayerController({
     if (!chapter || !job) return
     persisted = Date.now()
     const record = saves.get(chapter)
-    if (!record || record.conflict || record.hold) return
+    if (!record || record.conflict) return
     const start = state.segments[n]?.start
     const snapshot = { chapter, job, n, offset, rate, volume, bookmark, ...(Number.isSafeInteger(start) ? { start } : {}) }
+    if (record.awaitingBind && !bookmark) return
+    if (record.awaitingBind) snapshot.bookmarkOnly = true
+    if (record.hold) {
+      if (bookmark) record.deferredBookmark = snapshot
+      return
+    }
     if (bookmark) {
       const first = record.queue.findIndex(item => item.bookmark)
       if (first !== -1) record.queue.splice(first, 1)
@@ -376,10 +385,11 @@ export function createPlayerController({
     active.volume = state.volume
     endedNotified = false
     publish({ phase: 'playing', blockedPart: null })
-    void Promise.resolve(active.play()).catch(() => {
+    void Promise.resolve(active.play()).catch(err => {
       if (version === request && intent) {
         intent = false
-        publish({ phase: 'error' })
+        if (err?.name === 'NotAllowedError') publish({ phase: 'paused', autoplayBlocked: true })
+        else publish({ phase: 'error' })
       }
     })
     preload()
@@ -651,8 +661,16 @@ export function createPlayerController({
   const api = {
     subscribe(listener) { listeners.add(listener); return () => listeners.delete(listener) },
     getSnapshot: () => state,
-    update(chapter, takeFocus = false, { immediateSwap = false, invalidate = false } = {}) {
+    update(chapter, takeFocus = false, { immediateSwap = false, invalidate = false, allowSwap = false } = {}) {
       const job = chapter.playbackJob?.id ?? null
+      const bound = saves.get(chapter.id)
+      if (bound?.conflict && !takeFocus) return
+      if (bound?.awaitingBind && !bound.hold) {
+        if (!takeFocus) return
+        // Reopen against an authoritative chapter before saving ordinary positions again.
+        bound.awaitingBind = false
+        bound.conflict = true
+      }
       const jobState = chapter.playbackJob?.state
       const settled = jobState !== 'running' && jobState !== 'queued'
       const partialJob = jobState === 'partial'
@@ -660,7 +678,7 @@ export function createPlayerController({
       const autoResuming = jobState === 'paused' && Number.isFinite(chapter.playbackJob?.autoResume?.at)
       // The job is still planning more parts (it scripts and synthesizes at once).
       const growing = chapter.playbackJob?.open === true
-      if (state.chapter === chapter.id && state.job && job && state.job !== job && !takeFocus && playbackReady(chapter, immediateSwap && invalidate)) {
+      if (allowSwap && state.chapter === chapter.id && state.job && job && state.job !== job && !takeFocus && playbackReady(chapter, immediateSwap && invalidate)) {
         const from = state.segments[state.n]
         if (immediateSwap || !intent) {
           let at = Number.isSafeInteger(from?.start) ? from.start : 0
@@ -747,7 +765,7 @@ export function createPlayerController({
       // "Stop at the end of this chapter" belongs to the chapter it was set on.
       if (state.sleep?.mode === 'chapter' && state.sleep.chapter !== chapter.id) publish({ sleep: null })
       publish({
-        chapter: chapter.id, title: chapter.title, bookTitle: chapter.bookTitle ?? '', job, nextId: chapter.nextId ?? null, segments: keptSegments(chapter.media, chapter.id),
+        chapter: chapter.id, book: chapter.book ?? null, title: chapter.title, bookTitle: chapter.bookTitle ?? '', job, nextId: chapter.nextId ?? null, segments: keptSegments(chapter.media, chapter.id),
         roleNames: rolesRecord(chapter.roles, {}),
         ...placed,
         rate: saved?.rate ?? state.rate, volume: state.volume, phase: 'idle',
@@ -791,6 +809,7 @@ export function createPlayerController({
       previewStop?.()
       // An element that failed does not pick a source again by itself: reload it.
       if (state.phase === 'error') source = ''
+      if (state.autoplayBlocked) publish({ autoplayBlocked: false })
       if (state.phase === 'ended') {
         this.seek(0)
         manualSeek = false
@@ -811,9 +830,12 @@ export function createPlayerController({
         })
         return
       }
-      if (!intent) return
+      if (!intent) {
+        if (state.autoplayBlocked) publish({ autoplayBlocked: false })
+        return
+      }
       suspend()
-      publish({ phase: 'paused' })
+      publish({ phase: 'paused', ...(state.autoplayBlocked ? { autoplayBlocked: false } : {}) })
       persist()
     },
     yieldMediaSession() {
@@ -874,7 +896,7 @@ export function createPlayerController({
       source = ''
       clearStandby()
       revokeActiveBlob()
-      publish({ n, offset, phase: intent ? 'buffering' : 'paused', blockedPart: seg.ready ? null : state.blockedPart })
+      publish({ n, offset, phase: intent ? 'buffering' : 'paused', blockedPart: seg.ready ? null : state.blockedPart, ...(state.autoplayBlocked ? { autoplayBlocked: false } : {}) })
       start()
       persist()
     },
@@ -935,6 +957,139 @@ export function createPlayerController({
     },
     bookmark() { persist(true) },
     flush() { persist() },
+    async beginSwitch(chapterId, signal) {
+      if (!chapterId) {
+        return {
+          token: null,
+          chapterId: null,
+          expectedRevision: null,
+          position: { n: state.n, offset: state.offset, start: state.segments[state.n]?.start },
+        }
+      }
+      let record = saves.get(chapterId)
+      if (!record) {
+        record = { chapter: chapterId, revision: null, queue: [] }
+        saves.set(chapterId, record)
+      }
+      const token = ++switchBarrierSeq
+      record.hold = true
+      record.switchToken = token
+      switchTickets.set(token, { chapterId, record })
+      try {
+        while (record.queue.length || record.running) {
+          if (signal?.aborted) {
+            const abortErr = new Error('ABORTED')
+            abortErr.name = 'AbortError'
+            throw abortErr
+          }
+          if (record.disposed || record.switchToken !== token) {
+            return {
+              token,
+              chapterId,
+              stale: true,
+              expectedRevision: record.revision ?? null,
+              position: { n: state.n, offset: state.offset, start: state.segments[state.n]?.start },
+            }
+          }
+          await new Promise(resolve => setTimeout(resolve, 15))
+        }
+        if (record.disposed || record.switchToken !== token) {
+          return {
+            token,
+            chapterId,
+            stale: true,
+            expectedRevision: record.revision ?? null,
+            position: { n: state.n, offset: state.offset, start: state.segments[state.n]?.start },
+          }
+        }
+        if (record.conflict) throw new Error('PLAYBACK_CONFLICT')
+        return {
+          token,
+          chapterId,
+          stale: false,
+          expectedRevision: record.revision ?? null,
+          position: { n: state.n, offset: state.offset, start: state.segments[state.n]?.start },
+        }
+      } catch (error) {
+        if (record.switchToken === token) {
+          record.hold = false
+          record.switchToken = null
+        }
+        switchTickets.delete(token)
+        throw error
+      }
+    },
+    commitSwitch(token, { chapter: nextChapter = null, playbackRev = null, takeFocus = true, invalidate = false, flushNew = false, restoredJob = null } = {}) {
+      const ticket = switchTickets.get(token)
+      if (!ticket) return false
+      switchTickets.delete(token)
+      const { record } = ticket
+      if (record.disposed || record.switchToken !== token) return false
+      const authRev = Number.isSafeInteger(playbackRev)
+        ? playbackRev
+        : (Number.isSafeInteger(nextChapter?.playbackRev) ? nextChapter.playbackRev : record.revision)
+      if (Number.isSafeInteger(authRev)) record.revision = authRev
+      record.queue.length = 0
+      record.conflict = false
+      record.awaitingBind = !(nextChapter && takeFocus) && !(restoredJob && state.job === restoredJob)
+      if (record.failed?.bookmark) record.failed.bookmarkOnly = true
+      else record.failed = null
+      const deferredBookmark = record.deferredBookmark ?? null
+      record.deferredBookmark = null
+      try {
+        if (nextChapter && takeFocus) {
+          // 仍在 record.hold=true 下绑定目标轨，防止 update() 先 flush 旧轨位置
+          api.update(
+            Number.isSafeInteger(authRev) ? { ...nextChapter, playbackRev: authRev } : nextChapter,
+            true,
+            { invalidate },
+          )
+        }
+      } finally {
+        if (record.switchToken === token) {
+          record.hold = false
+          record.switchToken = null
+        }
+      }
+      if (Number.isSafeInteger(authRev)) record.revision = authRev
+      if (deferredBookmark) {
+        // 切轨屏障期内的显式书签必须保真点击瞬间的原轨 job/n/offset/start，绝不可改写为新轨位置；
+        // 当已切往新轨时通过 bookmarkOnly 仅写 bookmark 字段，绝不覆盖新轨顶层播放位置。
+        record.queue.push({ ...deferredBookmark, bookmark: true, bookmarkOnly: true })
+        drain(record)
+      } else if (flushNew && nextChapter && takeFocus) {
+        persist()
+      }
+      return true
+    },
+    abortSwitch(token, { playbackRev = null, markConflict = false, hostCommitted = false } = {}) {
+      const ticket = switchTickets.get(token)
+      if (!ticket) return false
+      switchTickets.delete(token)
+      const { record } = ticket
+      if (record.disposed || record.switchToken !== token) return false
+      record.hold = false
+      record.switchToken = null
+      const deferredBookmark = record.deferredBookmark ?? null
+      record.deferredBookmark = null
+      if (markConflict) {
+        record.conflict = true
+        record.queue.length = 0
+        saveState(record, { saveMessage: '播放进度已在其他窗口更新。请重新打开本章。', saveFailed: true })
+        return true
+      }
+      if (Number.isSafeInteger(playbackRev)) record.revision = playbackRev
+      if (hostCommitted) {
+        record.awaitingBind = true
+        if (record.failed?.bookmark) record.failed.bookmarkOnly = true
+        else record.failed = null
+      }
+      if (deferredBookmark) {
+        record.queue.push({ ...deferredBookmark, bookmarkOnly: true })
+        drain(record)
+      }
+      return true
+    },
     async drainForSwitch(chapterId, signal) {
       persist()
       const record = saves.get(chapterId)
@@ -989,6 +1144,60 @@ export function createPlayerController({
       } else {
         loopRange = null
       }
+    },
+    unbind({ chapter = null, book = null, clearedChapterIds = [] } = {}) {
+      const ids = new Set((Array.isArray(clearedChapterIds) ? clearedChapterIds : []).filter(Boolean))
+      if (chapter) ids.add(chapter)
+      for (const cid of ids) {
+        const record = saves.get(cid)
+        if (record) {
+          record.disposed = true
+          record.hold = false
+          record.switchToken = null
+          record.deferredBookmark = null
+          record.queue.length = 0
+          if (saves.get(cid) === record) saves.delete(cid)
+        }
+      }
+      const hitCurrent = Boolean(
+        (state.chapter && ids.has(state.chapter))
+        || (book && state.book && state.book === book),
+      )
+      if (!hitCurrent) return false
+      if (state.chapter) {
+        const curRecord = saves.get(state.chapter)
+        if (curRecord) {
+          curRecord.disposed = true
+          curRecord.hold = false
+          curRecord.switchToken = null
+          curRecord.deferredBookmark = null
+          curRecord.queue.length = 0
+          if (saves.get(state.chapter) === curRecord) saves.delete(state.chapter)
+        }
+      }
+      intent = false
+      preloadAbort?.abort()
+      preloadAbort = null
+      previewStop?.()
+      clearPause()
+      clearSwappedTimer()
+      clearSleep()
+      pendingSwap = null
+      loopRange = null
+      suspend()
+      source = ''
+      clearStandby()
+      revokeActiveBlob()
+      endedNotified = false
+      manualSeek = false
+      overrun = false
+      publish({
+        chapter: null, book: null, title: '', bookTitle: '', job: null, nextId: null, segments: [],
+        roleNames: {}, n: 0, offset: 0, phase: 'idle', sleep: null, swapped: '', pendingSwap: false,
+        settled: true, partialJob: false, generationStopped: false, autoResuming: false, growing: false,
+        stale: false, skippedParts: 0, blockedPart: null, saveMessage: '', saveFailed: false,
+      })
+      return true
     },
     dispose() {
       persist()

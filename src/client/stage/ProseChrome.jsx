@@ -4,7 +4,7 @@ import React, { useEffect, useRef, useState } from 'react'
 // In full text the chapter title and the view switch live in the scrolling
 // column. Scrolling down tucks them away; scrolling up brings them back
 // without returning to the top of the chapter.
-export function ProseChrome({ enabled, forceOpen = false, children }) {
+export function ProseChrome({ enabled, forceOpen = false, showRail = true, children }) {
   const anchor = useRef(null)
   const rail = useRef(null)
   const [open, setOpen] = useState(true)
@@ -63,7 +63,7 @@ export function ProseChrome({ enabled, forceOpen = false, children }) {
     <div ref={anchor} className="lv-stage-chrome" data-open={open}>
       <div className="lv-stage-chrome-bar">{children}</div>
     </div>
-    {progress != null && <div className="lv-read-rail-slot">
+    {showRail && progress != null && <div className="lv-read-rail-slot">
       <div ref={rail} className="lv-read-rail" role="slider" aria-label={t("全文阅读进度")} aria-valuemin={0} aria-valuemax={100} aria-valuenow={percent} aria-valuetext={t("已读 {v1}%", { v1: percent })} tabIndex={0}
         onPointerDown={event => { event.currentTarget.setPointerCapture(event.pointerId); jump(event.clientY) }}
         onPointerMove={event => { if (event.currentTarget.hasPointerCapture(event.pointerId)) jump(event.clientY) }}

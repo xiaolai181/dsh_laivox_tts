@@ -6,21 +6,22 @@ import { Worker } from 'node:worker_threads'
 import { DatabaseSync, backup } from 'node:sqlite'
 import { proposalSummary } from '../input.mjs'
 import { VOICE_RULE_LATEST } from '../../domain/voice-assignment.mjs'
-import { completeJobOrder, latestCompleteAudioJobSQL } from './complete-job-sql.mjs'
+import { buildCompleteBaselineWhere, completeJobOrder, latestCompleteAudioJobSQL, normalizeBaselineMode } from './complete-job-sql.mjs'
 import { MAX_RESUBMITS } from '../../domain/production.mjs'
+import { resolveAudioClearedAt } from '../redo-salt.mjs'
 
 const parse = value => value ? JSON.parse(value) : null
 const json = value => value == null ? null : JSON.stringify(value)
 const sql = (sql, args = [], mode = 'run', expect) => ({ sql, args, mode, expect })
-// Every new book uses the latest voice rule; only migrated legacy work keeps rule 1.
-const newBook = (id, title, fingerprint, rule = VOICE_RULE_LATEST) => sql('INSERT INTO books(id,title,fingerprint,created,voice_rule,editorial_provider) VALUES(?,?,?,?,?,NULL)', [id, title, fingerprint, Date.now(), rule])
+// Every new book uses the latest voice rule and captures the effective default engine; only migrated legacy work keeps rule 1.
+const newBook = (id, title, fingerprint, rule = VOICE_RULE_LATEST, defaultEngine = 'edge') => sql('INSERT INTO books(id,title,fingerprint,created,voice_rule,default_engine,editorial_provider) VALUES(?,?,?,?,?,?,NULL)', [id, title, fingerprint, Date.now(), rule, defaultEngine || 'edge'])
 const newChapter = (id, book, n, title, text) => sql('INSERT INTO chapters(id,book,ordinal,title,text,characters) VALUES(?,?,?,?,?,length(?))', [id, book, n, title, text, text])
 const unpack = row => row && ({ ...row, spec: parse(row.spec), progress: parse(row.progress) })
 export const AUDIO_LIMIT = 2 * 1024 ** 3
 const titlePattern = value => '%' + value.replace(/[\\%_]/gu, '\\$&') + '%'
 const jobProjection = `SELECT j.id,j.chapter,j.rev,j.session,j.state,j.created,c.title,b.title bookTitle,
   EXISTS(SELECT 1 FROM chat_readings WHERE book=b.id) isSnippet,
-  json_object('engine',json_extract(j.spec,'$.engine'),'purpose',json_extract(j.spec,'$.purpose'),'mode',json_extract(j.spec,'$.mode')) spec,
+  json_object('engine',json_extract(j.spec,'$.engine'),'purpose',json_extract(j.spec,'$.purpose'),'mode',json_extract(j.spec,'$.mode'),'editorialProvider',json_extract(j.spec,'$.editorialProvider'),'candidateMode',json_extract(j.spec,'$.candidateMode')) spec,
   json_object('stage',json_extract(j.progress,'$.stage'),'error',json_extract(j.progress,'$.error'),
     'pauseReason',json_extract(j.progress,'$.pauseReason'),
     'uncertain',json_extract(j.progress,'$.uncertain'),
@@ -46,7 +47,7 @@ const jobsOrder = `ORDER BY CASE j.state WHEN 'running' THEN 0 WHEN 'paused' THE
   CASE WHEN j.state='queued' THEN j.created END, CASE WHEN j.state='queued' THEN j.rowid END,
   j.created DESC,j.rowid DESC`
 const header = `SELECT c.id,c.book,c.rev,c.title,c.playback,c.playback_rev playbackRev,c.accepted_plan_sig acceptedPlanSig,c.accepted_job_id acceptedJobId,c.voice_dirty voiceDirty,b.roles_rev rolesRev,b.voice_rule voiceRule,b.title bookTitle,
-  b.default_engine bookDefaultEngine,b.editorial_provider bookEditorialProvider,
+  b.default_engine bookDefaultEngine,b.editorial_provider bookEditorialProvider,b.reading_voices readingVoices,
   EXISTS(SELECT 1 FROM chat_readings WHERE book=b.id) isSnippet,
   json_extract(c.editorial,'$.resultJob') editorialResultJob,
   (SELECT id FROM chapters WHERE book=c.book AND ordinal>c.ordinal ORDER BY ordinal LIMIT 1) nextId
@@ -58,17 +59,17 @@ async function backupBeforeMigrate(root) {
   const inspect = new DatabaseSync(dbPath, { readOnly: true })
   try {
     const version = inspect.prepare('PRAGMA user_version').get().user_version
-    if (version > 24) throw new Error('LIBRARY_VERSION_UNSUPPORTED')
-    if (!version || version === 24) return null
+    if (version > 25) throw new Error('LIBRARY_VERSION_UNSUPPORTED')
+    if (!version || version === 25) return null
     const stamp = new Date().toISOString().replace(/[-:]/gu, '').replace(/\.\d+Z$/u, 'Z')
-    const dir = join(root, 'backups', 'pre-migrate', 'v' + version + '-to-v24-' + stamp + '-' + randomUUID())
+    const dir = join(root, 'backups', 'pre-migrate', 'v' + version + '-to-v25-' + stamp + '-' + randomUUID())
     await mkdir(dir, { recursive: true, mode: 0o700 })
     const dest = join(dir, 'library.sqlite')
     await backup(inspect, dest)
     const hash = createHash('sha256')
     for await (const chunk of createReadStream(dest)) hash.update(chunk)
     const manifest = {
-      from: version, to: 24, created: stamp,
+      from: version, to: 25, created: stamp,
       bytes: (await stat(dest)).size, sha256: hash.digest('hex'),
     }
     await writeFile(join(dir, 'manifest.json'), JSON.stringify(manifest, null, 2))
@@ -89,6 +90,7 @@ export async function openLibrary(root, { audioLimit: initialAudioLimit = AUDIO_
   let failure
   let generation = 0
   let closing = false
+  let closePromise = null
   let reopenPromise = null
   let recoveredHandler = null
   const sqlitePath = join(root, 'library.sqlite')
@@ -174,6 +176,10 @@ export async function openLibrary(root, { audioLimit: initialAudioLimit = AUDIO_
             await next.terminate().catch(() => {})
             throw error
           }
+          if (closing) {
+            await next.terminate().catch(() => {})
+            return
+          }
           generation += 1
           worker = next
           pending = new Map()
@@ -203,6 +209,7 @@ export async function openLibrary(root, { audioLimit: initialAudioLimit = AUDIO_
   attach(worker, generation)
 
   function execute(statements, transaction = false, close = false, extra = {}) {
+    if (closing && !close) return Promise.reject(new Error('LIBRARY_CLOSED'))
     if (failure) return Promise.reject(failure)
     return new Promise((resolve, reject) => {
       const id = sequence++
@@ -220,36 +227,60 @@ export async function openLibrary(root, { audioLimit: initialAudioLimit = AUDIO_
   await execute([], false, false, { command: 'configureAudioLimit', args: { bytes: audioLimit } })
 
   return {
-    close: async () => {
+    close: () => {
       closing = true
-      try { await execute([], false, true) } catch { /* already closed */ }
+      closePromise ??= execute([], false, true).catch(() => { /* already closed */ })
+      return closePromise
     },
     health: () => ({ ok: !failure, error: failure?.message ?? null, generation }),
     setRecoveredHandler: handler => { recoveredHandler = typeof handler === 'function' ? handler : null },
     simulateWorkerExit: () => worker.terminate(),
-    books: (offset = 0, q = '') => all(`SELECT b.id,b.title,b.default_engine defaultEngine,b.editorial_provider editorialProvider,
+    books: (offset = 0, q = '') => all(`SELECT b.id,b.title,b.default_engine defaultEngine,b.editorial_provider editorialProvider,b.reading_voices readingVoices,
       (SELECT count(*) FROM chapters WHERE book=b.id) chapters,
       (SELECT coalesce(sum(a.bytes),0) FROM audio a JOIN chapters c ON c.id=a.chapter WHERE c.book=b.id) audioBytes
       FROM books b WHERE NOT EXISTS(SELECT 1 FROM chat_readings WHERE book=b.id)
-      AND b.title LIKE ? ESCAPE '\\' ORDER BY created DESC,id LIMIT 40 OFFSET ?`, titlePattern(q), offset),
-    chapters: async (book, offset = 0, q = '') => {
+      AND b.title LIKE ? ESCAPE '\\' ORDER BY created DESC,id LIMIT 40 OFFSET ?`, titlePattern(q), offset).then(rows => rows.map(r => ({ ...r, readingVoices: parse(r.readingVoices) }))),
+    chapters: async (book, offset = 0, q = '', { mode = null, engine = null } = {}) => {
+      const filterMode = mode === 'reading' || mode === 'multi' ? mode : null
+      const rawFilterEngine = typeof engine === 'string' && engine.trim() ? engine.trim() : null
+      let filterEngine = rawFilterEngine
+      if (filterMode === 'reading' && rawFilterEngine) {
+        const bookRow = await get('SELECT reading_voices AS readingVoices FROM books WHERE id=?', book)
+        const parsedReading = parse(bookRow?.readingVoices)
+        const overrideEngine = typeof parsedReading?.override?.engine === 'string' && parsedReading.override.engine.trim()
+          ? parsedReading.override.engine.trim()
+          : null
+        if (overrideEngine) filterEngine = overrideEngine
+      }
+      const clearedAtExpr = "json_extract(chapters.playback,'$.audioClearedAt')"
+      const anyBaselineWhere = buildCompleteBaselineWhere('j', { chapterExpr: 'chapters.id', modeExpr: null, clearedAtExpr, allowVoiceUpdateOnly: true })
+      const modeBaselineWhere = buildCompleteBaselineWhere('j', { chapterExpr: 'chapters.id', modeExpr: '?', clearedAtExpr, allowVoiceUpdateOnly: true })
+      const activeBaselineOrder = `CASE
+        WHEN (coalesce(json_extract(chapters.playback,'$.pinMode'), '')='explicit'
+              OR coalesce(json_extract(chapters.playback,'$.pinnedAt'), 0) > 0)
+             AND j.id = coalesce(json_extract(chapters.playback,'$.pinnedJob'), json_extract(chapters.playback,'$.job'))
+        THEN 0
+        WHEN coalesce(json_extract(chapters.playback,'$.modeSwitchedAt'), 0) > 0
+             AND j.id = json_extract(chapters.playback,'$.job')
+        THEN 1
+        ELSE 2
+      END, ${completeJobOrder}`
       const rows = await all(`SELECT id,ordinal,title,rev,characters,
       voice_dirty voiceDirty, accepted_plan_sig acceptedPlanSig, accepted_job_id acceptedJobId,
       EXISTS(SELECT 1 FROM audio WHERE chapter=chapters.id) hasAudio,
-      EXISTS(SELECT 1 FROM jobs j WHERE j.chapter=chapters.id AND j.rev=chapters.rev AND j.state='completed' AND json_extract(j.spec,'$.purpose')='generate'
-        AND json_extract(j.spec,'$.only') IS NULL
-        AND coalesce(json_array_length(j.spec,'$.ranges'), 0) = 0
-        AND coalesce(json_array_length(j.spec,'$.partIds'), 0) = 0
-        AND coalesce(json_extract(j.spec,'$.retake'), 0) = 0
-        AND coalesce(json_array_length(j.progress,'$.ranges'), 0) = 0
-        AND coalesce(json_array_length(j.progress,'$.partIds'), 0) = 0) hasCurrentComplete,
-      EXISTS(SELECT 1 FROM jobs j WHERE j.chapter=chapters.id AND j.state='completed' AND json_extract(j.spec,'$.purpose')='generate'
-        AND json_extract(j.spec,'$.only') IS NULL
-        AND coalesce(json_array_length(j.spec,'$.ranges'), 0) = 0
-        AND coalesce(json_array_length(j.spec,'$.partIds'), 0) = 0
-        AND coalesce(json_extract(j.spec,'$.retake'), 0) = 0
-        AND coalesce(json_array_length(j.progress,'$.ranges'), 0) = 0
-        AND coalesce(json_array_length(j.progress,'$.partIds'), 0) = 0) hasAnyComplete,
+      EXISTS(SELECT 1 FROM jobs j WHERE ${anyBaselineWhere} AND j.rev=chapters.rev) hasCurrentComplete,
+      EXISTS(SELECT 1 FROM jobs j WHERE ${anyBaselineWhere}) hasAnyComplete,
+      ${filterMode ? `EXISTS(SELECT 1 FROM jobs j WHERE ${modeBaselineWhere}) hasModeBaseline,
+      EXISTS(SELECT 1 FROM jobs j WHERE ${modeBaselineWhere} AND j.rev=chapters.rev
+        ${filterEngine ? "AND json_extract(j.spec,'$.engine')=?" : ''}) hasTargetComplete,
+      (SELECT f.dirty FROM chapter_mode_freshness f WHERE f.chapter=chapters.id AND f.mode=?) modeDirty,
+      (SELECT f.target_engine FROM chapter_mode_freshness f WHERE f.chapter=chapters.id AND f.mode=?) modeTargetEngine,
+      (SELECT f.accepted_plan_sig FROM chapter_mode_freshness f WHERE f.chapter=chapters.id AND f.mode=?) modeAcceptedSig,` : `(SELECT json_extract(j.spec,'$.mode') FROM jobs j WHERE ${anyBaselineWhere} ORDER BY ${activeBaselineOrder} LIMIT 1) activeBaselineMode,
+      (SELECT j.rev=chapters.rev FROM jobs j WHERE ${anyBaselineWhere} ORDER BY ${activeBaselineOrder} LIMIT 1) activeBaselineCurrent,
+      (SELECT f.dirty FROM chapter_mode_freshness f WHERE f.chapter=chapters.id AND f.mode='reading') readingDirty,
+      (SELECT f.dirty FROM chapter_mode_freshness f WHERE f.chapter=chapters.id AND f.mode='multi') multiDirty,
+      (SELECT f.accepted_plan_sig FROM chapter_mode_freshness f WHERE f.chapter=chapters.id AND f.mode='reading') readingAcceptedSig,
+      (SELECT f.accepted_plan_sig FROM chapter_mode_freshness f WHERE f.chapter=chapters.id AND f.mode='multi') multiAcceptedSig,`}
       (SELECT j.state FROM jobs j WHERE j.chapter=chapters.id AND j.rev=chapters.rev
         ORDER BY CASE j.state WHEN 'running' THEN 0 WHEN 'queued' THEN 1 WHEN 'paused' THEN 2 ELSE 3 END,
           CASE WHEN j.state='queued' THEN j.priority END DESC, j.created DESC,j.rowid DESC LIMIT 1) jobState,
@@ -262,20 +293,58 @@ export async function openLibrary(root, { audioLimit: initialAudioLimit = AUDIO_
       (SELECT json_extract(j.progress,'$.autoResume') FROM jobs j WHERE j.chapter=chapters.id AND j.rev=chapters.rev
         ORDER BY CASE j.state WHEN 'running' THEN 0 WHEN 'queued' THEN 1 WHEN 'paused' THEN 2 ELSE 3 END,
           CASE WHEN j.state='queued' THEN j.priority END DESC, j.created DESC,j.rowid DESC LIMIT 1) jobAutoResume
-      FROM chapters WHERE book=? AND title LIKE ? ESCAPE '\\' ORDER BY ordinal LIMIT 80 OFFSET ?`, book, titlePattern(q), offset)
+      FROM chapters WHERE book=? AND title LIKE ? ESCAPE '\\' ORDER BY ordinal LIMIT 80 OFFSET ?`,
+      ...(filterMode ? [filterMode, filterMode, ...(filterEngine ? [filterEngine] : []), filterMode, filterMode, filterMode] : []),
+      book, titlePattern(q), offset)
       return rows.map(row => {
-        const audioStatus = !row.hasAudio
-          ? 'none'
-          : !row.hasAnyComplete
-            ? 'partial'
-            : (row.hasCurrentComplete && !row.voiceDirty)
-              ? 'ready'
-              : row.acceptedPlanSig
-                ? 'accepted'
-                : 'stale'
+        const hasCompleteBaseline = Boolean(filterMode ? row.hasModeBaseline : row.hasAnyComplete)
+        let audioStatus
+        let effectiveVoiceDirty
+        if (filterMode) {
+          const engineMismatch = Boolean(filterEngine && row.modeTargetEngine && row.modeTargetEngine !== filterEngine)
+          const targetDirty = row.modeDirty == null ? Boolean(row.voiceDirty) : Boolean(row.modeDirty)
+          const targetAccepted = row.modeAcceptedSig ?? null
+          const hasTargetReady = Boolean(row.hasTargetComplete || (filterMode === 'reading' && row.hasModeBaseline && row.modeDirty === 0))
+          effectiveVoiceDirty = targetDirty
+          audioStatus = !row.hasAudio
+            ? 'none'
+            : !hasCompleteBaseline
+              ? 'partial'
+              : (hasTargetReady && !targetDirty && !engineMismatch)
+                ? 'ready'
+                : (targetAccepted && !engineMismatch)
+                  ? 'accepted'
+                  : 'stale'
+        } else {
+          const activeMode = normalizeBaselineMode(row.activeBaselineMode)
+          const rawModeDirty = activeMode === 'reading'
+            ? row.readingDirty
+            : (activeMode === 'multi' ? row.multiDirty : null)
+          const rawModeAccepted = activeMode === 'reading'
+            ? row.readingAcceptedSig
+            : (activeMode === 'multi' ? row.multiAcceptedSig : null)
+          const targetDirty = rawModeDirty == null ? Boolean(row.voiceDirty) : Boolean(rawModeDirty)
+          const targetAccepted = rawModeAccepted ?? (activeMode ? null : row.acceptedPlanSig)
+          const activeReady = Boolean(
+            row.activeBaselineCurrent
+            || (activeMode === 'reading' && rawModeDirty === 0)
+            || (!activeMode && row.hasCurrentComplete),
+          )
+          effectiveVoiceDirty = targetDirty
+          audioStatus = !row.hasAudio
+            ? 'none'
+            : !hasCompleteBaseline
+              ? 'partial'
+              : (activeReady && !targetDirty)
+                ? 'ready'
+                : targetAccepted
+                  ? 'accepted'
+                  : 'stale'
+        }
         return {
           ...row,
-          voiceDirty: Boolean(row.voiceDirty),
+          hasCompleteBaseline,
+          voiceDirty: effectiveVoiceDirty,
           audioStatus,
         }
       })
@@ -312,7 +381,10 @@ export async function openLibrary(root, { audioLimit: initialAudioLimit = AUDIO_
       return all(`SELECT id, chapter, json_extract(spec,'$.engine') engine, json_extract(spec,'$.mode') mode,
         json_extract(spec,'$.purpose') purpose FROM jobs WHERE id IN (${list.map(() => '?').join(',')})`, ...list)
     },
-    chapterHeader: id => get(header + ' WHERE c.id=?', id),
+    chapterHeader: async id => {
+      const row = await get(header + ' WHERE c.id=?', id)
+      return row ? { ...row, readingVoices: parse(row.readingVoices) } : undefined
+    },
     operation: (id, receipt) => command('operation', receipt ?? { id }),
     operationGrant: id => command('operationGrant', { id }),
     jobGrants: jobId => command('jobGrants', { jobId }),
@@ -350,15 +422,15 @@ export async function openLibrary(root, { audioLimit: initialAudioLimit = AUDIO_
     revision: async id => (await get('SELECT rev FROM chapters WHERE id=?', id))?.rev,
     async chapter(id) {
       const row = await get(`SELECT c.*,b.title bookTitle,b.roles_rev rolesRev,b.voice_rule voiceRule,c.playback_rev playbackRev,
-        b.default_engine bookDefaultEngine,b.editorial_provider bookEditorialProvider,
+        b.default_engine bookDefaultEngine,b.editorial_provider bookEditorialProvider,b.reading_voices readingVoices,
         EXISTS(SELECT 1 FROM chat_readings WHERE book=b.id) isSnippet FROM chapters c JOIN books b ON b.id=c.book WHERE c.id=?`, id)
       if (!row) throw new Error('CHAPTER_NOT_FOUND')
-      return { ...row, editorial: parse(row.editorial), playback: parse(row.playback) }
+      return { ...row, editorial: parse(row.editorial), playback: parse(row.playback), readingVoices: parse(row.readingVoices) }
     },
     async chapterDetail(id) {
       const [row, roles] = await execute([
         sql(`SELECT c.*,b.title bookTitle,b.roles_rev rolesRev,b.voice_rule voiceRule,c.playback_rev playbackRev,
-          b.default_engine bookDefaultEngine,b.editorial_provider bookEditorialProvider,
+          b.default_engine bookDefaultEngine,b.editorial_provider bookEditorialProvider,b.reading_voices readingVoices,
           EXISTS(SELECT 1 FROM chat_readings WHERE book=b.id) isSnippet,
           (SELECT id FROM chapters WHERE book=c.book AND ordinal<c.ordinal ORDER BY ordinal DESC LIMIT 1) previousId,
           (SELECT id FROM chapters WHERE book=c.book AND ordinal>c.ordinal ORDER BY ordinal LIMIT 1) nextId
@@ -366,7 +438,7 @@ export async function openLibrary(root, { audioLimit: initialAudioLimit = AUDIO_
         sql('SELECT id,name,gender,age,voices,meta FROM roles WHERE book=(SELECT book FROM chapters WHERE id=?) ORDER BY rowid', [id], 'all'),
       ], 'read')
       if (!row) throw new Error('CHAPTER_NOT_FOUND')
-      return { ...row, editorial: parse(row.editorial), playback: parse(row.playback),
+      return { ...row, editorial: parse(row.editorial), playback: parse(row.playback), readingVoices: parse(row.readingVoices),
         roles: roles.map(role => ({ ...role, voices: parse(role.voices), meta: parse(role.meta) })) }
     },
     async manual(title, text, bookId) {
@@ -376,7 +448,11 @@ export async function openLibrary(root, { audioLimit: initialAudioLimit = AUDIO_
       if (bookId && await get('SELECT 1 FROM chat_readings WHERE book=?', bookId)) throw new Error('INVALID_INPUT')
       if (bookId && (await get('SELECT count(*) total FROM chapters WHERE book=?', bookId))?.total >= 5000) throw new Error('IMPORT_TOO_MANY_CHAPTERS')
       if (bookId) await run('INSERT INTO chapters(id,book,ordinal,title,text,characters) VALUES(?,?,coalesce((SELECT max(ordinal) FROM chapters WHERE book=?),0)+1,?,?,length(?))', id, book, book, title, text, text)
-      else await tx([newBook(book, title, null), newChapter(id, book, 1, title, text)])
+      else {
+        const currentSettings = (await command('settings'))?.values ?? null
+        const defaultEngine = typeof currentSettings?.engine === 'string' && currentSettings.engine.trim() ? currentSettings.engine.trim() : 'edge'
+        await tx([newBook(book, title, null, VOICE_RULE_LATEST, defaultEngine), newChapter(id, book, 1, title, text)])
+      }
       return this.chapter(id)
     },
     async saveChapter(id, expected, { title, text, editorial, baseEditorialResultJob }) {
@@ -386,7 +462,12 @@ export async function openLibrary(root, { audioLimit: initialAudioLimit = AUDIO_
       const args = [title, text, text, json(editorial), id, expected]
       if (guard) args.push(baseEditorialResultJob)
       const stmts = [sql('UPDATE chapters SET rev=rev+1,title=?,text=?,characters=length(?),editorial=? WHERE id=? AND rev=?' + guard, args, 'run', 1)]
-      if (textChanged) stmts.push(sql('DELETE FROM chapter_script_versions WHERE chapter=?', [id]))
+      if (textChanged) {
+        stmts.push(sql('DELETE FROM chapter_script_versions WHERE chapter=?', [id]))
+        stmts.push(sql(`INSERT INTO chapter_mode_freshness(chapter, mode, dirty, dirty_rev, accepted_plan_sig, accepted_job_id)
+          VALUES(?, 'reading', 1, 1, NULL, NULL)
+          ON CONFLICT(chapter, mode) DO UPDATE SET dirty=1, dirty_rev=chapter_mode_freshness.dirty_rev+1, desired_plan_sig=NULL, accepted_plan_sig=NULL, accepted_job_id=NULL`, [id]))
+      }
       await tx(stmts)
       return this.chapter(id)
     },
@@ -398,7 +479,12 @@ export async function openLibrary(root, { audioLimit: initialAudioLimit = AUDIO_
       }
       // The chapter moves forward so older audio is stale. This job moves with it,
       // otherwise the open chapter stops seeing the task that just published.
-      const commands = [sql('UPDATE chapters SET rev=rev+1, editorial=? WHERE id=? AND rev=?', [json(editorial), id, rev], 'run', 1)]
+      const commands = [
+        sql('UPDATE chapters SET rev=rev+1, editorial=? WHERE id=? AND rev=?', [json(editorial), id, rev], 'run', 1),
+        sql(`INSERT INTO chapter_mode_freshness(chapter, mode, dirty, dirty_rev, accepted_plan_sig, accepted_job_id)
+          VALUES(?, 'reading', 1, 1, NULL, NULL)
+          ON CONFLICT(chapter, mode) DO UPDATE SET dirty=1, dirty_rev=chapter_mode_freshness.dirty_rev+1, desired_plan_sig=NULL, accepted_plan_sig=NULL, accepted_job_id=NULL`, [id]),
+      ]
       if (typeof job === 'string') commands.push(sql('UPDATE jobs SET rev=rev+1 WHERE id=? AND chapter=? AND rev=?', [job, id, rev], 'run', 1))
       await tx(commands)
     },
@@ -431,6 +517,20 @@ export async function openLibrary(root, { audioLimit: initialAudioLimit = AUDIO_
       const result = await command('saveRoleBook', args, true, args.receipt)
       return args.receipt ? result.result : result
     },
+    async saveReadingVoice(args) {
+      const result = await command('saveReadingVoice', args, true, args.receipt)
+      return args.receipt ? result.result : result
+    },
+    bookReadingVoices: async book => (await get('SELECT reading_voices FROM books WHERE id=?', book))?.reading_voices ? parse((await get('SELECT reading_voices FROM books WHERE id=?', book)).reading_voices) : null,
+    chapterModeFreshness: async (chapter, mode = null) => command('chapterModeFreshness', { chapter, mode }, 'read'),
+    setChapterModeFreshness: args => command('setChapterModeFreshness', args, true),
+    clearModeDirtyIfCurrent: args => command('clearModeDirtyIfCurrent', args, true),
+    initBatchBudget: args => command('initBatchBudget', args, true),
+    reserveBatchBudget: args => command('reserveBatchBudget', args, true),
+    settleBatchBudget: args => command('settleBatchBudget', args, true),
+    releaseBatchBudget: args => command('releaseBatchBudget', args, true),
+    markBatchBudgetUncertain: args => command('markBatchBudgetUncertain', args, true),
+    recoverBatchBudgetLedger: args => command('recoverBatchBudgetLedger', args, true),
     async job(id) { return unpack(await get('SELECT * FROM jobs WHERE id=?', id)) },
     async jobs(session) {
       return (session ? await all(jobProjection + ' WHERE session=? ORDER BY j.created DESC LIMIT 60', session)
@@ -460,30 +560,90 @@ export async function openLibrary(root, { audioLimit: initialAudioLimit = AUDIO_
         job: typeof playback?.job === 'string' ? playback.job : null,
       }
     },
-    async jobsPage({ book, chapter, state, offset = 0, limit = 30 }) {
+    async jobsPage({ book, chapter, state, offset = 0, limit = 30, checkChapters = null }) {
       const scope = [book && 'c.book=?', chapter && 'c.id=?'].filter(Boolean)
       const values = [book, chapter].filter(Boolean)
       const where = list => list.length ? ' WHERE ' + list.join(' AND ') : ''
       const filtered = where(state ? [...scope, 'j.state=?'] : scope)
-      const [rows, counts] = await execute([
+      const safeCheckChapters = Array.isArray(checkChapters)
+        ? [...new Set(checkChapters.filter(id => typeof id === 'string' && id.trim()))].slice(0, 200)
+        : []
+      const statements = [
         sql(jobProjection + filtered + ' ' + jobsOrder + ' LIMIT ? OFFSET ?',
           [...values, ...(state ? [state] : []), limit, offset], 'all'),
         sql('SELECT j.state,count(*) count FROM jobs j JOIN chapters c ON c.id=j.chapter' + where(scope) + ' GROUP BY j.state', values, 'all'),
-      ], 'read')
+      ]
+      if (limit === 0) {
+        statements.push(
+          sql("SELECT DISTINCT c.book AS book FROM jobs j JOIN chapters c ON c.id=j.chapter WHERE j.state IN ('queued','running','paused') LIMIT 200", [], 'all'),
+          sql("SELECT DISTINCT c.id AS chapter FROM jobs j JOIN chapters c ON c.id=j.chapter WHERE j.state IN ('queued','running','paused') LIMIT 201", [], 'all'),
+        )
+        if (safeCheckChapters.length) {
+          statements.push(sql(
+            `SELECT DISTINCT j.chapter AS chapter FROM jobs j WHERE j.state IN ('queued','running','paused') AND j.chapter IN (${safeCheckChapters.map(() => '?').join(',')})`,
+            safeCheckChapters, 'all',
+          ))
+        }
+      }
+      const results = await execute(statements, 'read')
+      const [rows, counts] = results
       const breakdown = Object.fromEntries(counts.map(row => [row.state, row.count]))
-      return { jobs: rows.map(unpack), counts: breakdown, total: state ? breakdown[state] ?? 0 : counts.reduce((n, row) => n + row.count, 0) }
+      const page = { jobs: rows.map(unpack), counts: breakdown, total: state ? breakdown[state] ?? 0 : counts.reduce((n, row) => n + row.count, 0) }
+      if (limit === 0) {
+        const activeBookRows = results[2] ?? []
+        const activeChapterRows = results[3] ?? []
+        const activeChaptersTruncated = activeChapterRows.length > 200
+        page.activeBooks = activeBookRows.map(r => r.book)
+        page.activeChapters = activeChapterRows.slice(0, 200).map(r => r.chapter)
+        page.activeChaptersTruncated = activeChaptersTruncated
+        if (safeCheckChapters.length) {
+          page.activeMatchedChapters = (results[4] ?? []).map(r => r.chapter)
+        }
+      }
+      return page
     },
     async historicalAudioJob(chapter) {
+      const chRow = await get('SELECT playback FROM chapters WHERE id=?', chapter)
+      const clearedAt = resolveAudioClearedAt(parse(chRow?.playback))
+      const clearGuard = clearedAt > 0 ? 'AND j.created > ? AND coalesce(j.completed_at, j.created) > ?' : ''
+      const clearArgs = clearedAt > 0 ? [clearedAt, clearedAt] : []
       return unpack(await get(`SELECT j.* FROM jobs j WHERE j.chapter=? AND json_extract(j.spec,'$.purpose')='generate'
         AND EXISTS (SELECT 1 FROM audio WHERE chapter=j.chapter)
         AND EXISTS (SELECT 1 FROM json_each(j.progress,'$.parts') p
           JOIN audio a ON a.chapter=j.chapter AND a.key=json_extract(p.value,'$.key'))
-        ORDER BY coalesce(j.completed_at, j.created) DESC,j.created DESC,j.rowid DESC LIMIT 1`, chapter))
+        ${clearGuard}
+        ORDER BY coalesce(j.completed_at, j.created) DESC,j.created DESC,j.rowid DESC LIMIT 1`, chapter, ...clearArgs))
     },
+    listCompleteAudioJobs: async (chapter, limit = 5) => (await command('listCompleteAudioJobs', { chapter, limit }, 'read')).map(unpack),
     // Newest generate job whose plan is finished and whose every part has audio,
     // at any revision. Ordered so the first match is the one to keep playing.
     async latestCompleteAudioJob(chapter) {
       return unpack(await get(latestCompleteAudioJobSQL, chapter))
+    },
+    async completeBaselineJob(chapter, mode, preferredJobId = null) {
+      const targetMode = normalizeBaselineMode(mode)
+      if (typeof chapter !== 'string' || !chapter || !targetMode) {
+        return { hasCompleteBaseline: false, baselineJobId: null, job: null }
+      }
+      const pref = typeof preferredJobId === 'string' && preferredJobId ? preferredJobId : null
+      const baselineWhere = buildCompleteBaselineWhere('j', {
+        chapterExpr: 'c.id',
+        modeExpr: '?',
+        clearedAtExpr: "json_extract(c.playback,'$.audioClearedAt')",
+      })
+      const row = await get(
+        `SELECT j.* FROM jobs j JOIN chapters c ON c.id=j.chapter
+         WHERE ${baselineWhere} AND j.chapter=?
+         ORDER BY CASE WHEN ? IS NOT NULL AND j.id=? THEN 0 ELSE 1 END, ${completeJobOrder}
+         LIMIT 1`,
+        targetMode, chapter, pref, pref,
+      )
+      const job = unpack(row)
+      return {
+        hasCompleteBaseline: Boolean(job),
+        baselineJobId: job?.id ?? null,
+        job,
+      }
     },
     // Parts the gateway already accepted for this chapter, oldest job first so a
     // newer acceptance wins. Parts that have used up their resubmits are left
@@ -524,19 +684,69 @@ export async function openLibrary(root, { audioLimit: initialAudioLimit = AUDIO_
       if (!entries.length) return []
       const created = Date.now()
       const commands = entries.map(entry => sql(
-        "INSERT INTO jobs(id,chapter,rev,session,state,spec,created,priority) SELECT ?,id,rev,?,'queued',?,?,? FROM chapters WHERE id=? AND rev=? AND NOT EXISTS (SELECT 1 FROM jobs WHERE chapter=? AND rev=? AND session IS ? AND spec=? AND state IN ('queued','running','paused'))",
+        "INSERT INTO jobs(id,chapter,rev,session,state,spec,created,priority) SELECT ?,id,rev,?,'queued',?,MAX(?, coalesce(json_extract(chapters.playback,'$.audioClearedAt'),0)+1),? FROM chapters WHERE id=? AND rev=? AND NOT EXISTS (SELECT 1 FROM jobs WHERE chapter=? AND rev=? AND session IS ? AND spec=? AND state IN ('queued','running','paused'))",
         [entry.id, entry.session, json(entry.spec), created, priority, entry.chapter, entry.rev, entry.chapter, entry.rev, entry.session, json(entry.spec)]))
-      const guards = entries.map(entry => entry.rolesRev === undefined
-        ? sql('UPDATE chapters SET rev=rev WHERE id=? AND rev=?', [entry.chapter, entry.rev], 'run', 1)
-        : sql(`UPDATE chapters SET rev=rev WHERE id=? AND rev=? AND json_extract(editorial,'$.resultJob') IS ?
-          AND (SELECT roles_rev FROM books WHERE id=chapters.book)=?`,
-        [entry.chapter, entry.rev, entry.editorialResultJob, entry.rolesRev], 'run', 1))
+      const guards = entries.map(entry => {
+        const hasWholeModeDirtyRev = entry.spec?.purpose === 'generate'
+          && entry.spec?.retake !== true
+          && Number.isSafeInteger(entry.spec?.modeDirtyRev)
+        const entryMode = entry.spec?.mode === 'reading' ? 'reading' : 'multi'
+        if (entry.rolesRev === undefined) {
+          return hasWholeModeDirtyRev
+            ? sql(`UPDATE chapters SET rev=rev WHERE id=? AND rev=?
+                AND coalesce((SELECT dirty_rev FROM chapter_mode_freshness WHERE chapter=chapters.id AND mode=?), 0)=?`,
+              [entry.chapter, entry.rev, entryMode, entry.spec.modeDirtyRev], 'run', 1)
+            : sql('UPDATE chapters SET rev=rev WHERE id=? AND rev=?', [entry.chapter, entry.rev], 'run', 1)
+        }
+        return hasWholeModeDirtyRev
+          ? sql(`UPDATE chapters SET rev=rev WHERE id=? AND rev=? AND json_extract(editorial,'$.resultJob') IS ?
+              AND (SELECT roles_rev FROM books WHERE id=chapters.book)=?
+              AND coalesce((SELECT dirty_rev FROM chapter_mode_freshness WHERE chapter=chapters.id AND mode=?), 0)=?`,
+            [entry.chapter, entry.rev, entry.editorialResultJob, entry.rolesRev, entryMode, entry.spec.modeDirtyRev], 'run', 1)
+          : sql(`UPDATE chapters SET rev=rev WHERE id=? AND rev=? AND json_extract(editorial,'$.resultJob') IS ?
+              AND (SELECT roles_rev FROM books WHERE id=chapters.book)=?`,
+            [entry.chapter, entry.rev, entry.editorialResultJob, entry.rolesRev], 'run', 1)
+      })
+      const targetUpdates = []
+      for (const entry of entries) {
+        const isWholeGenerate = entry.spec?.purpose === 'generate'
+          && entry.spec?.retake !== true
+          && (entry.spec?.voiceUpdateOnly === true
+            || (!entry.spec?.only
+              && !(Array.isArray(entry.spec?.ranges) && entry.spec.ranges.length > 0)
+              && !(Array.isArray(entry.spec?.partIds) && entry.spec.partIds.length > 0)))
+        const targetEngine = typeof entry.spec?.engine === 'string' && entry.spec.engine.trim() ? entry.spec.engine.trim() : null
+        if (!isWholeGenerate || !targetEngine) continue
+        const entryMode = entry.spec?.mode === 'reading' ? 'reading' : 'multi'
+        targetUpdates.push(sql(
+          `INSERT INTO chapter_mode_freshness(chapter, mode, target_engine, desired_plan_sig, dirty, dirty_rev)
+           VALUES(?, ?,
+             CASE WHEN ?='reading'
+               THEN coalesce(
+                 nullif(trim(coalesce((SELECT json_extract(b.reading_voices, '$.override.engine') FROM chapters c JOIN books b ON b.id=c.book WHERE c.id=?), '')), ''),
+                 ?
+               )
+               ELSE ?
+             END,
+             NULL, 0, 0)
+           ON CONFLICT(chapter, mode) DO UPDATE SET
+             target_engine=excluded.target_engine,
+             desired_plan_sig=CASE
+               WHEN chapter_mode_freshness.target_engine IS NOT excluded.target_engine
+                 OR chapter_mode_freshness.desired_plan_sig LIKE 'parts:force-refresh:%'
+               THEN NULL
+               ELSE chapter_mode_freshness.desired_plan_sig
+             END`,
+          [entry.chapter, entryMode, entryMode, entry.chapter, targetEngine, targetEngine],
+          'run',
+        ))
+      }
       const reads = entries.map(entry => sql("SELECT * FROM jobs WHERE chapter=? AND rev=? AND session IS ? AND spec=? AND state IN ('queued','running','paused') ORDER BY rowid DESC LIMIT 1",
         [entry.chapter, entry.rev, entry.session, json(entry.spec)], 'get'))
       const statements = [
         ...(claim ? [sql("UPDATE proposals SET state='accepted',payload=? WHERE id=? AND session=? AND state='pending'",
           [json(claim.payload), claim.id, claim.session], 'run', 1)] : []),
-        ...guards, ...commands, ...reads,
+        ...guards, ...targetUpdates, ...commands, ...reads,
       ]
       const result = receipt ? await execute(statements, true, false, { receipt, args: { count: reads.length, grant, batchParentId } }) : await tx(statements)
       if (result.replay) {
@@ -592,7 +802,41 @@ export async function openLibrary(root, { audioLimit: initialAudioLimit = AUDIO_
           SELECT id FROM jobs WHERE state='queued'${extra} ORDER BY priority DESC,created,rowid LIMIT 1
         ) RETURNING *`, ...args))
     },
-    hasHigherQueued: async priority => Boolean(await get('SELECT 1 AS hit FROM jobs WHERE state=? AND priority>? LIMIT 1', 'queued', priority)),
+    async peekNextQueued(skip = {}) {
+      const books = Array.isArray(skip.books) ? skip.books.filter(id => typeof id === 'string' && id) : []
+      const chapters = Array.isArray(skip.chapters) ? skip.chapters.filter(id => typeof id === 'string' && id) : []
+      const blocked = []
+      const args = []
+      if (chapters.length) {
+        blocked.push(`chapter NOT IN (${chapters.map(() => '?').join(',')})`)
+        args.push(...chapters)
+      }
+      if (books.length) {
+        blocked.push(`chapter NOT IN (SELECT id FROM chapters WHERE book IN (${books.map(() => '?').join(',')}))`)
+        args.push(...books)
+      }
+      const extra = blocked.length ? ' AND ' + blocked.join(' AND ') : ''
+      return unpack(await get(
+        `SELECT * FROM jobs WHERE state='queued'${extra} ORDER BY priority DESC,created,rowid LIMIT 1`,
+        ...args,
+      ))
+    },
+    async hasHigherQueued(priority, skip = {}) {
+      const books = Array.isArray(skip?.books) ? skip.books.filter(id => typeof id === 'string' && id) : []
+      const chapters = Array.isArray(skip?.chapters) ? skip.chapters.filter(id => typeof id === 'string' && id) : []
+      const blocked = []
+      const args = ['queued', priority]
+      if (chapters.length) {
+        blocked.push(`chapter NOT IN (${chapters.map(() => '?').join(',')})`)
+        args.push(...chapters)
+      }
+      if (books.length) {
+        blocked.push(`chapter NOT IN (SELECT id FROM chapters WHERE book IN (${books.map(() => '?').join(',')}))`)
+        args.push(...books)
+      }
+      const extra = blocked.length ? ' AND ' + blocked.join(' AND ') : ''
+      return Boolean(await get(`SELECT 1 AS hit FROM jobs WHERE state=? AND priority>?${extra} LIMIT 1`, ...args))
+    },
     async previousCast(book, ordinal) {
       if (typeof book !== 'string' || !Number.isInteger(ordinal)) return null
       const rows = await all('SELECT id,ordinal,rev,editorial FROM chapters WHERE book=? AND ordinal<? ORDER BY ordinal DESC LIMIT 8', book, ordinal)
@@ -608,9 +852,19 @@ export async function openLibrary(root, { audioLimit: initialAudioLimit = AUDIO_
       return null
     },
     // A job still marked running at start-up was cut off by a restart or crash;
-    // clear any scheduled auto-resume timer across paused jobs too.
+    // clear any scheduled auto-resume timer or stale yield-wait marker too.
     async requeueInterrupted() {
-      await run("UPDATE jobs SET state=CASE WHEN state='running' THEN 'paused' ELSE state END, progress=CASE WHEN state='running' THEN json_remove(json_set(progress,'$.pauseReason','restart'),'$.autoResume') ELSE json_remove(progress,'$.autoResume') END WHERE state='running' OR (state='paused' AND json_extract(progress,'$.autoResume') IS NOT NULL)")
+      await run(`UPDATE jobs
+        SET state=CASE WHEN state='running' THEN 'paused' ELSE state END,
+            progress=CASE
+              WHEN state='running' THEN json_remove(json_set(progress,'$.pauseReason','restart'),'$.autoResume','$.yieldWait')
+              ELSE json_remove(progress,'$.autoResume','$.yieldWait')
+            END
+        WHERE state='running'
+           OR (state IN ('paused','queued','partial') AND (
+             json_extract(progress,'$.autoResume') IS NOT NULL
+             OR json_extract(progress,'$.yieldWait') IS NOT NULL
+           ))`)
     },
     async checkpoint(id, state, progress, { retake = false } = {}) {
       const completedAt = state === 'completed' ? Date.now() : null
@@ -620,19 +874,7 @@ export async function openLibrary(root, { audioLimit: initialAudioLimit = AUDIO_
         await tx([sql(update, params),
           sql("UPDATE jobs SET state='paused',progress=json_set(progress,'$.error',?) WHERE state='queued' AND json_extract(spec,'$.purpose')='generate'", [progress.error])])
       } else if (state === 'completed') {
-        await tx([
-          sql(update, params),
-          sql(`UPDATE chapters SET voice_dirty=0, accepted_plan_sig=NULL, accepted_job_id=NULL
-            WHERE id=(SELECT chapter FROM jobs WHERE id=?
-              AND json_extract(spec,'$.purpose')='generate'
-              AND json_extract(spec,'$.only') IS NULL
-              AND coalesce(json_array_length(spec,'$.ranges'), 0) = 0
-              AND coalesce(json_array_length(spec,'$.partIds'), 0) = 0
-              AND coalesce(json_extract(spec,'$.retake'), 0) = 0
-              AND coalesce(json_array_length(progress,'$.ranges'), 0) = 0
-              AND coalesce(json_array_length(progress,'$.partIds'), 0) = 0)
-            AND rev=(SELECT rev FROM jobs WHERE id=?)`, [id, id]),
-        ])
+        return command('completeJob', { id, progress, completedAt }, true)
       } else await run(update, ...params)
     },
     // Writes progress only while the job is still in the state the caller read.
@@ -647,10 +889,12 @@ export async function openLibrary(root, { audioLimit: initialAudioLimit = AUDIO_
       if (!job) throw new Error('JOB_STATE_CHANGED')
       return unpack(job)
     },
-    async transition(id, from, to, priority = null) {
+    async transition(id, from, to, priority = null, expectedJob = null) {
+      const guard = expectedJob ? ' AND chapter=? AND rev=? AND json(spec)=json(?) AND json(progress)=json(?)' : ''
+      const args = expectedJob ? [expectedJob.chapter, expectedJob.rev, json(expectedJob.spec), json(expectedJob.progress)] : []
       const completedAt = to === 'completed' ? Date.now() : null
-      const job = await get('UPDATE jobs SET state=?,priority=coalesce(?,priority),completed_at=CASE WHEN ?=\'completed\' THEN coalesce(completed_at,?) ELSE completed_at END WHERE id=? AND state=? RETURNING *',
-        to, priority, to, completedAt, id, from)
+      const job = await get("UPDATE jobs SET state=?,priority=coalesce(?,priority),completed_at=CASE WHEN ?='completed' THEN coalesce(completed_at, MAX(?, coalesce((SELECT json_extract(c.playback,'$.audioClearedAt') FROM chapters c WHERE c.id=jobs.chapter), 0) + 1)) ELSE completed_at END WHERE id=? AND state=?" + guard + " RETURNING *",
+        to, priority, to, completedAt, id, from, ...args)
       if (!job) throw new Error('JOB_STATE_CHANGED')
       return unpack(job)
     },
@@ -701,7 +945,7 @@ export async function openLibrary(root, { audioLimit: initialAudioLimit = AUDIO_
     listEffectiveLexicon: bookId => command('listEffectiveLexicon', { bookId }, 'read'),
     upsertLexicon: entry => command('upsertLexicon', entry, true),
     deleteLexicon: id => command('deleteLexicon', { id }, true),
-    consumeProposalAndApplyScriptPatch: ({ id, session }) => command('consumeProposalAndApplyScriptPatch', { id, session }, true),
+    consumeProposalAndApplyScriptPatch: args => command('consumeProposalAndApplyScriptPatch', args, true),
     consumeProposalAndApplyLexicon: ({ id, session }) => command('consumeProposalAndApplyLexicon', { id, session }, true),
     consumeProposalAndAppendChapters: ({ id, session }) => command('consumeProposalAndAppendChapters', { id, session }, true),
     consumeProposalAndAddNote: ({ id, session }) => command('consumeProposalAndAddNote', { id, session }, true),
@@ -776,18 +1020,25 @@ export async function openLibrary(root, { audioLimit: initialAudioLimit = AUDIO_
     keyMeta: () => command('keyMeta'),
     setKeyMeta: account => command('setKeyMeta', { account }, true),
     clearKeyMeta: () => command('clearKeyMeta', {}, true),
-    async clearAudio({ chapter, book }) {
-      const selector = chapter ? 'id=?' : 'book=?'
-      const id = chapter ?? book
-      await tx([
-        sql('UPDATE jobs SET state=\'cancelled\' WHERE chapter IN (SELECT id FROM chapters WHERE ' + selector + ') AND state IN (\'queued\',\'paused\',\'running\')', [id]),
-        sql('UPDATE chapters SET rev=rev+1 WHERE ' + selector, [id]),
-        sql('DELETE FROM audio WHERE chapter IN (SELECT id FROM chapters WHERE ' + selector + ')', [id]),
-        sql('DELETE FROM audio_takes WHERE chapter IN (SELECT id FROM chapters WHERE ' + selector + ')', [id]),
-      ])
+    clearAudio: args => command('clearAudioScope', args ?? {}, true),
+    inspectChapterAudioScope: chapter => command('inspectChapterAudioScope', { chapter }, 'read'),
+    inspectChapterGuardBlocking: chapter => command('inspectChapterGuardBlocking', { chapter }, 'read'),
+    async replaceChapterAudio(args) {
+      const res = await command('replaceChapterAudio', args, true, args?.receipt)
+      if (args?.receipt) {
+        const payload = res?.result ?? res
+        const liveJob = payload?.jobId ? (await this.job(payload.jobId).catch(() => null)) : null
+        return {
+          ...payload,
+          ...(liveJob ? { job: liveJob } : {}),
+          replay: Boolean(res?.replay),
+        }
+      }
+      return { ...res, replay: false }
     },
     async playback(id, value, expected) {
-      const body = value && typeof value === 'object' && !Object.hasOwn(value, 'start') ? { ...value, start: null } : value
+      const hasPosition = Boolean(value && typeof value === 'object' && (Object.hasOwn(value, 'n') || Object.hasOwn(value, 'job')))
+      const body = value && typeof value === 'object' && hasPosition && !Object.hasOwn(value, 'start') ? { ...value, start: null } : value
       if (expected === undefined) return run("UPDATE chapters SET playback=json_patch(coalesce(playback,'{}'),?),playback_rev=playback_rev+1 WHERE id=?", json(body), id)
       const row = await get(`UPDATE chapters SET playback=json_patch(coalesce(playback,'{}'),?),playback_rev=playback_rev+1
         WHERE id=? AND playback_rev=? RETURNING playback_rev revision`, json(body), id, expected)

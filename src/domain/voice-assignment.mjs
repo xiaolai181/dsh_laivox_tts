@@ -1,4 +1,5 @@
 import { hasSpeakable, isSeparator } from './segment.mjs'
+import { readAutoBinding } from './book-voice-config.mjs'
 
 // Which voice each role ends up with, explicit or automatic. Shared by the host
 // (planning, audio keys) and the client (the role board shows the same result).
@@ -201,8 +202,26 @@ function assignByAge(parts, roles, catalog, engine, variant, narratorDefault = n
     : preferred.find(voice => voice.isDefault === true) ?? null
   if (laivox && (!narratorAuto || !usableVoice(narratorAuto))) narratorAuto = preferred.find(usableVoice) ?? narratorAuto
   const narratorId = narratorAuto?.id || preferred[0].id
-  const voices = new Map([[NARRATOR_ID, narratorChoice(narrator, engine, narratorId, narratorDefault, catalog)]])
-  const used = new Set(isPinnedToOtherEngine(narrator, engine) ? [] : [narratorId])
+  const narratorBound = readAutoBinding(narrator.voices, engine)
+  const narratorExplicit = explicitEngineVoice(narrator, engine)
+  const narratorResolved = narratorExplicit
+    ? narratorExplicit
+    : (narratorBound ? narratorBound.voiceId : narratorChoice(narrator, engine, narratorId, narratorDefault, catalog))
+  const voices = new Map([[NARRATOR_ID, narratorResolved]])
+  const used = new Set(
+    isPinnedToOtherEngine(narrator, engine)
+      ? []
+      : (narratorBound ? (narratorBound.engine === engine ? [narratorBound.voiceId] : []) : [narratorId]),
+  )
+  // 第一遍先锁定所有已确认固化的 autoBindings，确保增删改其他角色、跨引擎指定或目录重排不造成洗牌。
+  for (const role of roles) {
+    if (role.id === NARRATOR_ID) continue
+    if (explicitEngineVoice(role, engine) || isPinnedToOtherEngine(role, engine)) continue
+    const bound = readAutoBinding(role.voices, engine)
+    if (!bound) continue
+    voices.set(role.id, bound.voiceId)
+    if (bound.engine === engine && (!laivox || LAIVOX_META.has(bound.voiceId))) used.add(bound.voiceId)
+  }
   for (const role of roles) {
     if (role.id === NARRATOR_ID) continue
     if (isPinnedToOtherEngine(role, engine)) continue
@@ -212,6 +231,7 @@ function assignByAge(parts, roles, catalog, engine, variant, narratorDefault = n
       if (!laivox || LAIVOX_META.has(explicit)) used.add(explicit)
       continue
     }
+    if (voices.has(role.id)) continue
     const gender = normalizeGender(role.gender)
     const band = roleBand(role)
     let candidates = gender ? preferred.filter(voice => describe(voice).gender === gender) : preferred

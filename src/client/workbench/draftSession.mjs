@@ -63,6 +63,8 @@ export function saveDraft(key, snapshot, generation = null) {
       body: snapshot?.body ?? null,
       script: snapshot?.script ?? null,
       roles: encodeRoles(snapshot?.roles),
+      ...(snapshot?.pendingSave ? { pendingSave: true } : {}),
+      ...(snapshot?.pendingRoleBook ? { pendingRoleBook: true } : {}),
     }))
     return true
   } catch {
@@ -80,6 +82,8 @@ export function loadDraft(key) {
       body: parsed.body ?? null,
       script: parsed.script ?? null,
       roles: decodeRoles(parsed.roles),
+      pendingSave: Boolean(parsed.pendingSave),
+      pendingRoleBook: Boolean(parsed.pendingRoleBook),
       at: parsed.at ?? 0,
     }
   } catch {
@@ -92,4 +96,41 @@ export function clearDraft(key) {
   if (!store || typeof key !== 'string' || !key) return
   bump(key)
   try { store.removeItem(key) } catch { /* session storage may be blocked */ }
+}
+
+function collectBookDraftKeys(store, bookId, profile, windowId) {
+  if (!store || !bookId || !windowId) return []
+  const prefix = ['lv-draft', profile, windowId, bookId, ''].join(':')
+  const matched = []
+  try {
+    for (let i = 0; i < store.length; i++) {
+      const k = store.key(i)
+      if (typeof k === 'string' && k.startsWith(prefix)) matched.push(k)
+    }
+  } catch { /* session storage may be blocked */ }
+  return matched
+}
+
+export function clearBookRoleDrafts(bookId, { profile = 'local', windowId = draftWindowId() } = {}) {
+  const store = storage()
+  const keys = collectBookDraftKeys(store, bookId, profile, windowId)
+  for (const k of keys) {
+    try {
+      const parsed = JSON.parse(store.getItem(k) || 'null')
+      if (!parsed || (!parsed.body && !parsed.script)) {
+        clearDraft(k)
+      } else if (parsed.roles != null) {
+        const nextGen = bump(k)
+        store.setItem(k, JSON.stringify({ ...parsed, gen: nextGen, roles: null }))
+      }
+    } catch {
+      clearDraft(k)
+    }
+  }
+}
+
+export function clearBookDrafts(bookId, { profile = 'local', windowId = draftWindowId() } = {}) {
+  const store = storage()
+  const keys = collectBookDraftKeys(store, bookId, profile, windowId)
+  for (const k of keys) clearDraft(k)
 }

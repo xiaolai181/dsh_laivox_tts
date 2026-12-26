@@ -3,7 +3,7 @@ import React, { useCallback, useEffect, useState, useSyncExternalStore } from 'r
 import { explain, get, post } from '../api.mjs'
 import { Icon } from '../components/Icon.jsx'
 import { clearLastChapter, lastChapter } from '../workbench/state.mjs'
-import { dockDismissed, dockHeadline, dockKeys, dockView, formatOffset, jobLine, readingName } from './dockModel.mjs'
+import { dockDismissed, dockHeadline, dockKeys, dockView, formatOffset, jobLine, readingName, shouldShowDockLiveFallback } from './dockModel.mjs'
 import { ListenButton } from './ListenButton.jsx'
 import { ProposalConfirm } from './ProposalConfirm.jsx'
 
@@ -35,28 +35,27 @@ function JobRow({ job, open, resume, cancel, busy, now }) {
 // same geometry), expanded in place to confirm proposals and follow jobs.
 // mode (setting): 'auto' also offers "continue listening"; 'active' only for
 // proposals, imports and jobs; 'never' hides the bar. × hides what is on it now.
-export function NovelDock({ session, open, openWorkbench, manage, preview, listen, player, feed, actions, mode = 'auto', dismissals }) {
+export function NovelDock({ session, open, openWorkbench, manage, preview, listen, player, feed, actions, mode = 'auto', capsuleMode = 'auto', dismissals }) {
   const subscribe = useCallback(listener => feed.subscribe(session, listener), [feed, session])
   const snapshotOf = useCallback(() => feed.getSnapshot(session), [feed, session])
   const snapshot = useSyncExternalStore(subscribe, snapshotOf)
   const playback = useSyncExternalStore(player.subscribe, player.getSnapshot)
-  const [grantBook, setGrantBook] = useState(null)
-  useEffect(() => {
-    const chapterId = playback.chapter || lastChapter()
-    if (!chapterId) { setGrantBook(null); return undefined }
-    const controller = new AbortController()
-    get('chapter', { id: chapterId }, controller.signal).then(value => {
-      if (value?.book) setGrantBook({ id: value.book, title: value.bookTitle ?? '' })
-    }).catch(() => {})
-    return () => controller.abort()
-  }, [playback.chapter])
   const [resume, setResume] = useState(null)
   const [error, setError] = useState('')
   const [busy, setBusy] = useState(false)
   const [expanded, setExpanded] = useState(false)
   const [now, setNow] = useState(() => Date.now())
   const [, setClosed] = useState(0)
+  const [liveDismissed, setLiveDismissed] = useState(false)
+  const prevPhaseRef = React.useRef(playback.phase)
   const actionInFlight = React.useRef(false)
+  useEffect(() => {
+    const prev = prevPhaseRef.current
+    prevPhaseRef.current = playback.phase
+    if (!['playing', 'buffering'].includes(prev) && ['playing', 'buffering'].includes(playback.phase)) {
+      setLiveDismissed(false)
+    }
+  }, [playback.phase])
   const live = playback.chapter && playback.title ? playback : null
   const view = dockView({ ...snapshot, resume: live?.job || mode !== 'auto' ? null : resume, error })
   const idle = mode === 'auto' && Boolean(snapshot) && !(snapshot.jobs?.length) && !(snapshot.proposals?.length) && !(snapshot.imports?.length) && !live
@@ -106,17 +105,24 @@ export function NovelDock({ session, open, openWorkbench, manage, preview, liste
     </div>{body}</div></div>
   if (snapshot.unreachable) return dockDismissed(['unreachable'], dismissals?.get(session)) ? null : shell(<>{glyph}<span className="lv-hdock-count">LaiVox · <span className="lv-hmeta">{t("暂时连不上插件")}</span></span>
     <button className="lv-hbtn" onClick={() => feed.retry(session)}>{t("重试")}</button></>, null, ['unreachable'])
-  if (view.empty && (!grantBook || live)) return null
-  if (view.empty && grantBook) {
-    return shell(<>{glyph}<span className="lv-hdock-count">LaiVox · <span className="lv-hmeta">{t('允许本会话阅读《{title}》', { title: grantBook.title || t('当前书籍') })}</span></span></>,
-      <div className="lv-hdock-body"><div className="lv-hdock-row">
+  if (view.empty) {
+    if (!shouldShowDockLiveFallback({ mode, capsuleMode, live, viewEmpty: true, liveDismissed })) return null
+    const playingNow = ['playing', 'buffering'].includes(playback.phase)
+    const disabledPlay = (playback.settled && !playback.segments?.some(row => row.ready)) || playback.phase === 'blocked'
+    const closeLive = () => {
+      if (playingNow) player.pause()
+      setLiveDismissed(true)
+    }
+    return <div className="lv-host lv-hdock" role="region" aria-label={t("小说配音（LaiVox）")}>
+      <div className="lv-hdock-panel"><div className="lv-hdock-head">
+        {glyph}
+        <span className="lv-hdock-count">{readingName({ title: live.title, bookTitle: live.bookTitle })}</span>
         <span className="lv-hactions">
-          <button className="lv-hbtn" disabled={busy} onClick={() => settle(() => post('library/grant-book', { session, book: grantBook.id }))}>{t('授权阅读')}</button>
-          <button className="lv-hbtn" disabled={busy} onClick={() => settle(() => post('library/grant-book', { session, book: grantBook.id, notes: true }))}>{t('授权笔记')}</button>
-          <button className="lv-hbtn" disabled={busy} onClick={() => settle(() => post('library/grant-book', { session, book: grantBook.id, spoilers: true }))}>{t('授权剧透')}</button>
-          <button className="lv-hbtn" disabled={busy} onClick={() => settle(() => post('library/grant-book', { session, book: grantBook.id, revoke: true }))}>{t('撤销授权')}</button>
+          <button className="lv-hbtn" disabled={disabledPlay} onClick={() => player.toggle()}>{playingNow ? t('暂停') : t('播放')}</button>
         </span>
-      </div></div>, ['grant', grantBook.id])
+        <button className="lv-hbtn lv-hclose" aria-label={playingNow ? t('暂停并关闭播放器') : t('关闭播放器')} title={playingNow ? t('暂停并关闭') : t('关闭')} onClick={closeLive}><Icon name="X" size={14}/></button>
+      </div></div>
+    </div>
   }
   const keys = dockKeys(view)
   if (dockDismissed(keys, dismissals?.get(session))) return null
@@ -146,15 +152,6 @@ export function NovelDock({ session, open, openWorkbench, manage, preview, liste
         <span className="lv-hactions"><button className="lv-hbtn" onClick={manage}>{t("在对话片段中管理")}</button></span></div>}
       {hidden > 0 && <div className="lv-hdock-row"><span className="lv-hgrow lv-hmeta">{t("还有") + " "}{hidden}{" " + t("章")}</span>
         <span className="lv-hactions"><button className="lv-hbtn" onClick={openWorkbench}>{t("在工作台查看")}</button></span></div>}
-      {grantBook && <div className="lv-hdock-row">
-        <span className="lv-hgrow lv-hmeta">{t('允许本会话阅读《{title}》', { title: grantBook.title || t('当前书籍') })}</span>
-        <span className="lv-hactions">
-          <button className="lv-hbtn" disabled={busy} onClick={() => settle(() => post('library/grant-book', { session, book: grantBook.id }))}>{t('授权阅读')}</button>
-          <button className="lv-hbtn" disabled={busy} onClick={() => settle(() => post('library/grant-book', { session, book: grantBook.id, notes: true }))}>{t('授权笔记')}</button>
-          <button className="lv-hbtn" disabled={busy} onClick={() => settle(() => post('library/grant-book', { session, book: grantBook.id, spoilers: true }))}>{t('授权剧透')}</button>
-          <button className="lv-hbtn" disabled={busy} onClick={() => settle(() => post('library/grant-book', { session, book: grantBook.id, revoke: true }))}>{t('撤销授权')}</button>
-        </span>
-      </div>}
     </div>}
     {error && <div className="lv-hdock-row"><span className="lv-halert" role="alert">{displayText(error)}</span></div>}
   </>, keys)

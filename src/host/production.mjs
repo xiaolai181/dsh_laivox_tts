@@ -103,11 +103,11 @@ export function createProductionService(library, gatewayFor, { registry = defaul
     }
   }
 
-  async function save(body, signal, legacy = false) {
+  async function save(body, signal, legacy = false, impactContext = null) {
     const receipt = legacy ? null : receiptFor('save', body)
     if (receipt) {
       const previous = await library.operation(receipt.id, receipt)
-      if (previous) return enrichSaveReceipt(previous)
+      if (previous) return enrichSaveReceipt(previous, signal, impactContext)
     }
     const { id, book, base, patch } = body
     if ((id != null && typeof id !== 'string') || (book != null && typeof book !== 'string') ||
@@ -120,13 +120,20 @@ export function createProductionService(library, gatewayFor, { registry = defaul
     if (!Array.isArray(roles) || roles.length > 500 || (!id && (roles.length || patch.editorial !== undefined))) throw new Error('INVALID_INPUT')
     await checkVoices(roles, signal)
     signal?.throwIfAborted()
+    const rawAllow = body?.allowCancelPaused
+    if (rawAllow !== undefined && rawAllow !== null && rawAllow !== false && rawAllow !== true && rawAllow !== 'clean' && rawAllow !== 'safe-synth') {
+      throw new Error('INVALID_INPUT')
+    }
+    const allowCancelPaused = rawAllow === 'safe-synth' ? 'safe-synth' : rawAllow === 'clean' ? 'clean' : rawAllow === true
+    const confirmedPausedJobIds = Array.isArray(body?.confirmedPausedJobIds) ? body.confirmedPausedJobIds : null
+    const confirmedPausedJobs = Array.isArray(body?.confirmedPausedJobs) ? body.confirmedPausedJobs : null
     const saved = await library.saveProduction({ id, book, base, patch: {
       ...patch, roles, ...(patch.text === undefined ? {} : { text: checkedText(patch.text) }),
-    }, newId: randomUUID(), newBookId: randomUUID(), receipt, legacy, allowCancelPaused: body?.allowCancelPaused === true })
-    return enrichSaveReceipt(saved, signal)
+    }, newId: randomUUID(), newBookId: randomUUID(), receipt, legacy, allowCancelPaused, confirmedPausedJobIds, confirmedPausedJobs })
+    return enrichSaveReceipt(saved, signal, impactContext)
   }
 
-  async function enrichSaveReceipt(saved, signal) {
+  async function enrichSaveReceipt(saved, signal, impactContext = null) {
     if (!saved?.id) return saved
     let result = saved
     try {
@@ -145,18 +152,29 @@ export function createProductionService(library, gatewayFor, { registry = defaul
     } catch {}
     if (computeImpact && Array.isArray(saved.changedRoleNames) && saved.changedRoleNames.length) {
       try {
-        const impact = await computeImpact(saved, signal)
+        const hasNarratorOnly = Array.isArray(saved.changedRoleNames)
+          && saved.changedRoleNames.length === 1
+          && saved.changedRoleNames[0] === '旁白'
+        const explicitImpactMode = impactContext?.mode === 'reading' || impactContext?.mode === 'multi'
+          ? impactContext.mode
+          : null
+        const impactInput = explicitImpactMode
+          ? { ...saved, mode: explicitImpactMode }
+          : (hasNarratorOnly ? saved : { ...saved, mode: saved.mode ?? 'multi' })
+        const impact = await computeImpact(impactInput, signal)
         if (impact) result = { ...result, impact }
       } catch {
         const affected = Array.isArray(saved.affectedChapterIds) ? saved.affectedChapterIds : []
-        const otherChaptersCount = affected.filter(cid => cid !== saved.id).length
         result = {
           ...result,
           impact: {
+            currentChapterHasBaseline: null,
+            scopeUnknown: true,
             currentChapterLines: null,
             currentChapterReused: null,
             affectedChapterIds: affected,
-            otherChaptersCount,
+            otherChapterIds: [],
+            otherChaptersCount: 0,
             changedRoleNames: saved.changedRoleNames,
             canInstantSwitch: false,
           },

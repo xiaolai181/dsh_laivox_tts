@@ -60,6 +60,11 @@ export function optionSnapshot(input) {
     ...(input?.autoAdoptEditorial !== undefined ? { autoAdoptEditorial: input.autoAdoptEditorial === true } : {}),
     ...(typeof input?.expectedImpactSig === 'string' && input.expectedImpactSig ? { expectedImpactSig: input.expectedImpactSig } : {}),
     ...(input?.editorialProvider !== undefined ? { editorialProvider: normalizeEditorialProvider(input.editorialProvider) } : {}),
+    ...(typeof input?.castReviewPolicy === 'string' && input.castReviewPolicy ? { castReviewPolicy: input.castReviewPolicy } : {}),
+    ...(typeof input?.reviewSig === 'string' && input.reviewSig ? { reviewSig: input.reviewSig } : {}),
+    ...(typeof input?.effectivePlanSig === 'string' && input.effectivePlanSig ? { effectivePlanSig: input.effectivePlanSig } : {}),
+    ...(typeof input?.redoSalt === 'string' && input.redoSalt.trim() ? { redoSalt: input.redoSalt.trim() } : {}),
+    ...(input?.autoConfirmed !== undefined ? { autoConfirmed: input.autoConfirmed === true } : {}),
   }
 }
 

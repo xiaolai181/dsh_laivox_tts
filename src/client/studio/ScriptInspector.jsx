@@ -76,10 +76,12 @@ export function ScriptInspector({
   const [pronTerm, setPronTerm] = useState('')
   const [pronAlias, setPronAlias] = useState('')
   const [fragmentsOpen, setFragmentsOpen] = useState(false)
+  const [pendingHistoryVoice, setPendingHistoryVoice] = useState(null)
   const bodyRef = useRef(null)
 
   useEffect(() => {
     setFragmentsOpen(false)
+    setPendingHistoryVoice(null)
   }, [part?.id])
 
   useEffect(() => {
@@ -143,7 +145,7 @@ export function ScriptInspector({
 
   return <aside className="lv-inspector" aria-label={t('段落检查器')}>
     <header className="lv-inspector-head">
-      <div>
+      <div className="lv-inline">
         <strong>{t('第 {v1} 段检查器', { v1: number })}</strong>
         {facts?.status && <small className="lv-script-status">{facts.status}</small>}
       </div>
@@ -212,11 +214,12 @@ export function ScriptInspector({
         {onNewRole && <button type="button" className="lv-subtle" disabled={readOnly} onClick={() => onNewRole(part)}>{t('＋新角色')}</button>}
       </div>
       <div className="lv-inspector-voice">
-        <small>{t('当前音色：')}{lineVoice?.(part.roleId)}</small>
+        <small>{t('本书音色：')}{lineVoice?.(part.roleId)}</small>
         {canPickVoice?.(part.roleId) && <button type="button" className="lv-link" disabled={busy} onClick={() => onPickVoice?.(part.roleId)}>
-          {t('更换音色')}
+          {t('更换此角色在本书的音色')}
         </button>}
       </div>
+      <small className="lv-muted">{t('音色修改应用于本书该角色；仅「重新合成」作用于本句。')}</small>
       {effectiveVoice?.engine === 'laivox' && keyMissing && <small className="lv-error" role="status">
         {t('当前角色使用 LaiVox，需先连接 LaiVox 或更换此角色音色。')}{' '}
         {openSettings && <button type="button" className="lv-link" onClick={() => openSettings('laivox')}>{t('去连接 LaiVox')}</button>}
@@ -358,7 +361,7 @@ export function ScriptInspector({
                     <div className="lv-inline">
                       <button type="button" className="lv-subtle" onClick={() => onPreviewTake?.(item.key)}><Icon name="Play"/>{" " + t('试听')}</button>
                       {onSwitchHistoryVoice && (
-                        <button type="button" className="lv-subtle" disabled={!check.usable || busy} title={check.usable ? t('切回此音色') : check.reason} onClick={() => void onSwitchHistoryVoice(item)}>
+                        <button type="button" className="lv-subtle" disabled={!check.usable || busy} title={check.usable ? t('切回此音色（影响本书该角色）') : check.reason} onClick={() => setPendingHistoryVoice(item)}>
                           {t('切回此音色')}
                         </button>
                       )}
@@ -366,6 +369,17 @@ export function ScriptInspector({
                   </div>
                 )
               })}
+              {pendingHistoryVoice && <div className="lv-take-confirm" role="alert">
+                <small>{t('切回「{name}」将更新该角色在本书的配音配置，影响本书所有引用该角色的章节。', { name: pendingHistoryVoice.voiceName || pendingHistoryVoice.voiceId || t('该音色') })}</small>
+                <div className="lv-inline">
+                  <button type="button" className="lv-primary" disabled={busy} onClick={() => {
+                    const target = pendingHistoryVoice
+                    setPendingHistoryVoice(null)
+                    void onSwitchHistoryVoice(target)
+                  }}>{t('确认切回')}</button>
+                  <button type="button" className="lv-subtle" onClick={() => setPendingHistoryVoice(null)}>{t('取消')}</button>
+                </div>
+              </div>}
             </div>
           )}
         </>}

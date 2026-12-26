@@ -134,3 +134,7 @@ export function dockKeys(view) {
 export function dockDismissed(keys, dismissed) {
   return Boolean(dismissed) && keys.length > 0 && keys.every(key => dismissed.has(key))
 }
+
+export function shouldShowDockLiveFallback({ mode = 'auto', capsuleMode = 'auto', live = null, viewEmpty = false, liveDismissed = false } = {}) {
+  return Boolean(viewEmpty && mode === 'auto' && capsuleMode === 'never' && live?.chapter && live?.title && live?.job && !liveDismissed)
+}

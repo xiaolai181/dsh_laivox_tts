@@ -11,6 +11,7 @@ export function sceneFromWorkbench({ page, panel, reason }) {
   if (panel === 'laivox') return { sheet: 'settings', focus: 'laivox' }
   if (panel === 'settings') return { sheet: 'settings' }
   if (panel === 'roles') return { scene: 'studio', studioTab: 'roles' }
+  if (panel === 'casting') return { sheet: 'casting' }
   if (panel === 'script') return { scene: 'studio', studioTab: 'script' }
   return {}
 }
@@ -28,21 +29,28 @@ export function restoreFallback({ wasBooting, booting, hasChapter, chosen, creat
   return wasBooting && !booting && !hasChapter && !chosen && !creating ? 'library' : null
 }
 
-// Smart default landing sub-tab in studio: jump straight to script when lines/cast/audio exist.
+// Smart default landing sub-tab in studio: jump straight to script only when script/cast/annotations exist.
 export function defaultStudioTab(chapter, draft) {
   const state = draft ?? chapter?.editorial
   const hasScript = Boolean(
     (state?.version === 3 && Array.isArray(state?.lines) && state.lines.length > 0) ||
     state?.cast ||
-    Object.keys(state?.annotations ?? {}).length > 0 ||
-    (Array.isArray(chapter?.media) && chapter.media.length > 0)
+    Object.keys(state?.annotations ?? {}).length > 0
   )
   return hasScript ? 'script' : 'text'
 }
 
 export function useScene(w, memory) {
+  if (!(memory.studioTabByChapter instanceof Map)) memory.studioTabByChapter = new Map()
   const [scene, updateScene] = useState(() => initialScene(memory.scene, w.booting))
-  const [studioTab, setStudioTab] = useState(() => defaultStudioTab(w.chapter, w.scriptDraft))
+  const [studioTab, updateStudioTab] = useState(() => {
+    const remembered = w.chapter?.id ? memory.studioTabByChapter.get(w.chapter.id) : null
+    return remembered || defaultStudioTab(w.chapter, w.scriptDraft)
+  })
+  function setStudioTab(next) {
+    if (w.chapter?.id && next) memory.studioTabByChapter.set(w.chapter.id, next)
+    updateStudioTab(next)
+  }
   const [sheet, setSheet] = useState(null)
   const [focus, setFocus] = useState(null)
   const [railOpen, setRailOpen] = useState(false)
@@ -52,7 +60,8 @@ export function useScene(w, memory) {
   const [immersive, updateImmersive] = useState(memory.immersive !== false)
   function setScene(value, options = {}) {
     if (value === 'studio' && scene !== 'studio' && !options.keepStudioTab) {
-      setStudioTab(defaultStudioTab(w.chapter, w.scriptDraft))
+      const remembered = w.chapter?.id ? memory.studioTabByChapter.get(w.chapter.id) : null
+      setStudioTab(remembered || defaultStudioTab(w.chapter, w.scriptDraft))
     }
     const apply = () => { memory.scene = value; updateScene(value) }
     if (document.startViewTransition && !matchMedia('(prefers-reduced-motion: reduce)').matches) {

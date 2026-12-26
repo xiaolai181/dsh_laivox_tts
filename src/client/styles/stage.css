@@ -14,9 +14,18 @@
 .lv-stage[data-immersive-stage=true] .lv-production[data-listen-collapsed=true] { margin-top:10px; padding:6px 12px; background:color-mix(in srgb, var(--lv-surface-2) 65%, transparent); border-color:transparent; }
 .lv-stage[data-immersive-stage=true] .lv-production[data-listen-collapsed=true] .lv-production-facts { flex:1 1 auto; }
 .lv-stage[data-immersive-stage=true] .lv-production[data-listen-collapsed=true] .lv-production-main { gap:4px 10px; }
-.lv-stage[data-immersive-stage=true] .lv-production[data-listen-collapsed=true] .lv-production-actions { flex:none; gap:4px; }
+.lv-stage[data-immersive-stage=true] .lv-production[data-listen-collapsed=true] .lv-production-actions { flex:0 1 auto; min-width:0; flex-wrap:wrap; gap:6px; }
 .lv-stage[data-immersive-stage=true] .lv-production[data-listen-collapsed=true] .lv-production-done { white-space:nowrap; }
 .lv-stage[data-immersive-stage=true] .lv-production[data-listen-collapsed=true] .lv-production-actions button { white-space:nowrap; }
+.lv-script-ready { margin-top:16px; padding:14px 16px; display:grid; gap:8px; border:1px solid var(--lv-line); border-radius:var(--lv-r-m); background:var(--lv-bg); }
+.lv-script-ready-main { display:flex; align-items:center; justify-content:space-between; gap:12px 16px; flex-wrap:wrap; min-width:0; }
+.lv-script-ready-info { display:grid; gap:6px; min-width:0; flex:1 1 260px; }
+.lv-script-ready-title { display:inline-flex; align-items:center; gap:6px; font-size:14px; color:var(--lv-ink); }
+.lv-script-ready-title svg { color:var(--lv-ok); flex:none; }
+.lv-script-ready-steps { gap:4px 8px; }
+.lv-script-ready-actions { display:flex; align-items:center; gap:8px; flex-wrap:wrap; min-width:0; }
+.lv-script-ready-hint { font-size:12.5px; color:var(--lv-ink-mute); }
+.lv-script-ready-error { font-size:12.5px; color:var(--lv-danger); }
 .lv-stage[data-immersive-stage=true] .lv-immersive { margin:auto; padding:16px 0 28px; }
 .lv-immersive { width:100%; max-width:720px; margin:28px auto 32px; display:flex; flex-direction:column; gap:12px; }
 .lv-ui .lv-line-button { display:block; width:100%; min-height:0; border:0; background:transparent; padding:0; text-align:left; font:var(--lv-prose); color:var(--lv-ink-dim); border-radius:0; }
@@ -97,7 +106,7 @@
 .lv-production-status { display:flex; align-items:center; gap:12px; flex-wrap:wrap; font-size:12px; color:var(--lv-ink-mute); border-top:1px solid var(--lv-line); padding-top:8px; }
 .lv-production-status[data-paused=true]>span { color:var(--lv-warn); }
 .lv-production-status details { flex-basis:100%; }
-@container (max-width:759px) { .lv-production-main { gap:10px; } .lv-production-options { order:3; flex-basis:100%; } .lv-production-mode { flex:1; } .lv-production-mode button { flex:1; } .lv-production-hint { text-align:left; } }
+@container (max-width:759px) { .lv-production-main { gap:10px; } .lv-production-options { order:3; flex-basis:100%; } .lv-production-mode { flex:1 1 100%; display:flex; } .lv-production-mode button { flex:1; white-space:nowrap; } .lv-production-hint { text-align:left; } }
 
 /* Listen-along: the word being spoken and the sentence in the full text. */
 .lv-ui .lv-current-line .lv-read { color:var(--lv-ink); }
@@ -158,4 +167,9 @@
 .lv-channel-fault-detail { margin:0; color:var(--lv-ink-mute); font-size:12px; overflow-wrap:anywhere; }
 .lv-channel-fault-actions { gap:6px; }
 .lv-instant-confirm { max-width:640px; margin:16px auto 0; display:flex; align-items:center; justify-content:space-between; gap:10px; flex-wrap:wrap; padding:10px 14px; border:1px solid var(--lv-accent-border); border-radius:var(--lv-r-m); background:var(--lv-elevated); box-shadow:var(--lv-shadow-card); font-size:13px; color:var(--lv-ink); }
+.lv-attention-bar { border-color:color-mix(in srgb, var(--lv-warn) 45%, var(--lv-line)); }
+.lv-zero-recovery { max-width:640px; margin:16px auto 0; display:flex; align-items:center; justify-content:space-between; gap:12px; flex-wrap:wrap; padding:14px 16px; border:1px solid var(--lv-line); border-radius:var(--lv-r-m); background:var(--lv-surface); box-shadow:var(--lv-shadow-card); }
+.lv-zero-recovery-copy { display:grid; gap:3px; min-width:0; }
+.lv-zero-recovery-copy strong { font-size:14px; color:var(--lv-ink); }
+.lv-zero-recovery-copy small { font-size:12.5px; color:var(--lv-ink-dim); }
 @media (prefers-reduced-motion:reduce) { .lv-live-queued-dot { animation:none; } }
